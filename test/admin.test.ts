@@ -1,0 +1,160 @@
+import { env, exports } from "cloudflare:workers";
+import { applyD1Migrations } from "cloudflare:test";
+import type { D1Migration } from "cloudflare:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AdminConfig, CreatedRouterKey } from "../src/admin/contracts";
+import { decryptCredential, hashRouterKey } from "../src/credentials";
+import type { EncryptedCredential } from "../src/credentials";
+import app from "../src/index";
+
+const origin = "https://router.test";
+const testEnv = env as Cloudflare.Env & { TEST_MIGRATIONS: D1Migration[] };
+const validAuth = `Basic ${btoa("admin:test-admin-password")}`;
+const wrongUser = `Basic ${btoa("other:test-admin-password")}`;
+const wrongPass = `Basic ${btoa("admin:wrong-password")}`;
+const malformed = "Basic not-valid-base64!!!";
+const fetchMock = vi.fn<typeof fetch>();
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, testEnv.TEST_MIGRATIONS);
+});
+
+beforeEach(async () => {
+  fetchMock.mockReset().mockImplementation(async (url) => {
+    if (String(url) === "https://api.openai.com/v1/chat/completions") return Response.json({
+      id: "chatcmpl_test", object: "chat.completion", created: 1, model: "openai-real",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    });
+    throw new Error("Unexpected upstream URL");
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  await env.DB.batch(["models", "provider_accounts", "router_keys"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+function admin(path: string, { auth = validAuth, origin: sender = origin, method = "GET", body }: {
+  auth?: string; origin?: string; method?: string; body?: object;
+} = {}) {
+  const headers = new Headers({ Origin: sender });
+  if (auth) headers.set("Authorization", auth);
+  if (body) headers.set("Content-Type", "application/json");
+  return exports.default.fetch(`${origin}/admin${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
+}
+
+async function addAccount(label: string, key: string) {
+  const response = await admin("/api/accounts", { method: "POST", body: { label, provider: "openai", apiKey: key } });
+  expect(response.status).toBe(201);
+  return (await response.json<{ id: string }>()).id;
+}
+
+async function config() {
+  const response = await admin("/api/config");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+  return response.json<AdminConfig>();
+}
+
+describe("admin dashboard", () => {
+  it("fails closed without ADMIN_PASSWORD and rejects missing or invalid Basic credentials", async () => {
+    const off = await app.request(`${origin}/admin`, undefined, { ...env, ADMIN_PASSWORD: "" });
+    expect(off.status).toBe(503);
+    for (const auth of ["", "Bearer token", wrongUser, wrongPass, malformed]) {
+      const page = await admin("", { auth });
+      expect(page.status).toBe(401);
+      expect(page.headers.get("WWW-Authenticate")).toContain("Basic realm=");
+      expect((await admin("/api/config", { auth })).status).toBe(401);
+    }
+    expect((await exports.default.fetch(`${origin}/index.html`)).status).toBe(404);
+  });
+
+  it("serves only signed-in browser requests for the real Vite HTML and assets", async () => {
+    const response = await admin("");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toContain("text/html");
+    expect(response.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+    const html = await response.text();
+    expect(html).toContain("Routing console | Anyrouter");
+    const assets = [...html.matchAll(/(?:src|href)="\/admin(\/assets\/[^\"]+)"/g)].map(([, asset]) => asset!);
+    expect(assets.length).toBeGreaterThanOrEqual(2);
+    for (const path of assets) {
+      expect((await admin(path, { auth: "" })).status).toBe(401);
+      expect((await exports.default.fetch(`${origin}${path}`)).status).toBe(404);
+      const authorized = await admin(path);
+      expect(authorized.status).toBe(200);
+      await authorized.body?.cancel();
+    }
+  });
+
+  it("rejects cross-origin mutations even when the Access token is valid", async () => {
+    const body = { label: "do not create", provider: "openai", apiKey: "fake-provider-key" };
+    const response = await admin("/api/accounts", { method: "POST", body, origin: "https://other.test" });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: { code: "invalid_origin" } });
+    expect((await config()).accounts).toEqual([]);
+  });
+
+  it("encrypts new provider credentials, rotates with a fresh nonce and never lists plaintext", async () => {
+    const id = await addAccount("OpenAI primary", "fake-initial-provider-key");
+    const query = env.DB.prepare("SELECT iv, ciphertext FROM provider_credentials WHERE account_id = ?").bind(id);
+    const state = await query.first<EncryptedCredential>();
+    expect(state).not.toBeNull();
+    expect(await decryptCredential(env.ADMIN_CREDENTIALS_KEY, id, state!)).toBe("fake-initial-provider-key");
+    await expect(decryptCredential(env.ADMIN_CREDENTIALS_KEY, "another-account", state!)).rejects.toThrow();
+    expect(JSON.stringify(await config())).not.toContain("fake-initial-provider-key");
+    const rotated = await admin(`/api/accounts/${id}`, { method: "PATCH", body: { apiKey: "fake-replacement-key", enabled: false } });
+    expect(rotated.status).toBe(200);
+    const latest = await query.first<EncryptedCredential>();
+    expect(latest?.iv).not.toBe(state?.iv);
+    expect(await decryptCredential(env.ADMIN_CREDENTIALS_KEY, id, latest!)).toBe("fake-replacement-key");
+    expect((await config()).accounts).toEqual([{
+      id, label: "OpenAI primary", provider: "openai", enabled: false, credentialSource: "encrypted",
+    }]);
+    expect((await admin(`/api/accounts/${id}`, { method: "DELETE" })).status).toBe(204);
+    expect(await query.first()).toBeNull();
+  });
+
+  it("saves combo order atomically and routes using the dashboard credential", async () => {
+    const a = await addAccount("A", "fake-key-a");
+    const b = await addAccount("B", "fake-key-b");
+    const id = "test/combo";
+    const path = `/api/combos/${encodeURIComponent(id)}`;
+    const routes = [{ accountId: a, upstreamModel: "model-a" }, { accountId: b, upstreamModel: "model-b" }];
+    expect((await admin("/api/combos", { method: "POST", body: { id, enabled: true, routes } })).status).toBe(201);
+    expect((await admin(`/api/accounts/${a}`, { method: "DELETE" })).status).toBe(409);
+    const reversed = [...routes].reverse();
+    expect((await admin(path, { method: "PUT", body: { enabled: true, routes: reversed } })).status).toBe(200);
+    expect((await admin(path, { method: "PUT", body: { enabled: false, routes: [{ accountId: "missing", upstreamModel: "broken" }] } })).status).toBe(409);
+    expect((await config()).combos).toEqual([{ id, enabled: true, routes: reversed }]);
+    const newKey = await admin("/api/keys", { method: "POST", body: { label: "test" } });
+    const { secret } = await newKey.json<CreatedRouterKey>();
+    const completion = await exports.default.fetch(`${origin}/v1/chat/completions`, {
+      method: "POST", headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: id, messages: [{ role: "user", content: "Hi" }] }),
+    });
+    expect(completion.status).toBe(200);
+    expect(await completion.json()).toMatchObject({ model: id });
+    const upstream = fetchMock.mock.calls.find(([url]) => String(url).includes("api.openai.com"));
+    expect(new Headers(upstream?.[1]?.headers).get("Authorization")).toBe("Bearer fake-key-b");
+    expect(JSON.parse(String(upstream?.[1]?.body))).toMatchObject({ model: "model-b" });
+    expect((await admin(path, { method: "DELETE" })).status).toBe(204);
+    expect((await config()).combos).toEqual([]);
+  });
+
+  it("issues one-time router keys, persists only their hashes and revokes API access", async () => {
+    const response = await admin("/api/keys", { method: "POST", body: { label: "Client", expiresInDays: 7 } });
+    expect(response.status).toBe(201);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const { key, secret } = await response.json<CreatedRouterKey>();
+    expect(secret).toMatch(/^ar_[0-9a-f]{64}$/);
+    expect(key.expiresAt).toBeGreaterThan(key.createdAt);
+    expect(await env.DB.prepare("SELECT key_hash FROM router_keys WHERE id = ?").bind(key.id).first("key_hash"))
+      .toBe(await hashRouterKey(secret));
+    expect((await config()).keys).toEqual([key]);
+    const headers = { Authorization: `Bearer ${secret}` };
+    expect((await exports.default.fetch(`${origin}/v1/models`, { headers })).status).toBe(200);
+    expect((await admin(`/api/keys/${key.id}`, { method: "DELETE" })).status).toBe(204);
+    expect((await exports.default.fetch(`${origin}/v1/models`, { headers })).status).toBe(401);
+    expect((await config()).keys[0]?.revokedAt).toBeGreaterThan(0);
+  });
+});

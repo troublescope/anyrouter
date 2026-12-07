@@ -1,0 +1,46 @@
+import type { EventSourceMessage } from "eventsource-parser";
+import type { ChatRequest } from "../api/chat-schema";
+
+export type ProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes";
+
+export interface ProviderCall {
+  input: ChatRequest;
+  upstreamModel: string;
+  created: number;
+}
+
+export interface StreamPacket {
+  chunks: object[];
+  done?: true;
+}
+
+export type EventMapper = (event: EventSourceMessage) => StreamPacket | undefined;
+
+export interface ProviderAdapter {
+  request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };
+  completion(body: unknown, call: ProviderCall): object;
+  stream(call: ProviderCall): EventMapper;
+}
+
+export class UpstreamError extends Error {
+  constructor(readonly status = 502, readonly retryAfter: string | null = null) {
+    super(`Upstream failure (${status})`);
+  }
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// HTTP 200 can still contain a provider error, particularly on SSE connections.
+export function checkPayloadError(body: unknown, event?: string): void {
+  const record = isRecord(body) ? body : {};
+  if (event !== "error" && record.type !== "error" && !record.error) return;
+  const error = isRecord(record.error) ? record.error : record;
+  const labels = [error.type, error.code];
+  if (labels.some((label) => label === "rate_limit_error" || label === "rate_limit_exceeded" || label === "insufficient_quota")) {
+    throw new UpstreamError(429);
+  }
+  if (labels.includes("overloaded_error")) throw new UpstreamError(529);
+  throw new UpstreamError();
+}

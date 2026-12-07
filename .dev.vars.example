@@ -1,0 +1,7 @@
+# Copy to .dev.vars. Add keys only for the accounts you want to use.
+PROVIDER_API_KEYS='{"openai-primary":"","anthropic-primary":""}'
+# To test credential storage, set this to 32 random bytes encoded as base64. Never reuse a production key.
+ADMIN_CREDENTIALS_KEY=''
+# /admin remains closed until ADMIN_PASSWORD is set.
+ADMIN_USERNAME='admin'
+ADMIN_PASSWORD=''

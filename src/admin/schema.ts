@@ -1,0 +1,29 @@
+import { z } from "zod";
+
+const label = z.string().trim().min(1).max(100);
+const apiKey = z.string().trim().min(1).max(4096).regex(/^[\x21-\x7e]+$/);
+const provider = z.enum(["openai", "anthropic", "openrouter", "agentrouter", "opencode", "freepi", "fortytwo", "megaseek", "nvidia", "numes"]);
+export const alias = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
+
+export const createAccountSchema = z.strictObject({ label, provider, apiKey, enabled: z.boolean().default(true) });
+export const updateAccountSchema = z.strictObject({ label, apiKey, enabled: z.boolean() }).partial()
+  .refine((value) => Object.keys(value).length > 0);
+
+const routes = z.array(z.strictObject({
+  accountId: z.string().min(1).max(100),
+  upstreamModel: z.string().trim().min(1).max(200),
+})).min(1).max(8).refine((targets) =>
+  new Set(targets.map(({ accountId, upstreamModel }) => JSON.stringify([accountId, upstreamModel]))).size === targets.length,
+{ message: "Remove duplicate targets" });
+
+export const updateComboSchema = z.strictObject({ enabled: z.boolean(), routes });
+export const createComboSchema = updateComboSchema.extend({ id: alias });
+export const createKeySchema = z.strictObject({ label, expiresInDays: z.int().min(1).max(3650).optional() });
+export const freepiPollSchema = z.strictObject({
+  sessionId: z.string().min(1).max(256),
+  pollSecret: z.string().min(1).max(256).optional(),
+  accountId: z.string().min(1).max(100).optional(),
+  label,
+  enabled: z.boolean().default(true),
+});
+export const firecrawlKeySchema = z.strictObject({ apiKey });

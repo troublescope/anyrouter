@@ -1,0 +1,50 @@
+import type { AdminConfig, CreatedRouterKey } from "../../src/admin/contracts";
+
+async function request<T>(path: string, { body, ...options }: { method?: string; body?: object; signal?: AbortSignal } = {}): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/admin/api${path}`, {
+      ...options,
+      headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: "same-origin", cache: "no-store", redirect: "error",
+    });
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    throw new Error("Could not reach the admin API. If your Access session expired, reload this page and sign in again.");
+  }
+  if (!response.ok) {
+    const data: { error?: { message?: string; param?: string } } | null = await response.json().catch(() => null);
+    const message = data?.error?.message ?? `Admin request failed (${response.status})`;
+    throw new Error(data?.error?.param ? `${message} (${data.error.param})` : message);
+  }
+  return response.status === 204 ? undefined as T : response.json();
+}
+
+export const loadConfig = (signal?: AbortSignal) => request<AdminConfig>("/config", { signal });
+export const saveAccount = (id: string | undefined, body: object) => request<{ id: string }>(
+  id ? `/accounts/${encodeURIComponent(id)}` : "/accounts", { method: id ? "PATCH" : "POST", body },
+);
+export const saveCombo = (id: string | undefined, body: object) => request<{ id: string }>(
+  id ? `/combos/${encodeURIComponent(id)}` : "/combos", { method: id ? "PUT" : "POST", body },
+);
+export interface FreePiDeviceSession {
+  sessionId: string;
+  userCode: string;
+  verificationUri: string;
+  interval: number;
+  expiresIn: number;
+  pollSecret?: string;
+}
+
+export type FreePiPollResult =
+  | { status: "complete"; accountId: string }
+  | { status: "pending" }
+  | { status: "slow_down"; interval?: number };
+
+export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
+export const startFreePiAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST" });
+export const pollFreePiAuth = (body: object, signal?: AbortSignal) => request<FreePiPollResult>("/freepi/poll", { method: "POST", body, signal });
+export const saveFirecrawlKey = (apiKey: string) => request<{ configured: boolean }>("/settings/firecrawl", { method: "PUT", body: { apiKey } });
+export const clearFirecrawlKey = () => request<void>("/settings/firecrawl", { method: "DELETE" });
+export const remove = (resource: "accounts" | "combos" | "keys", id: string) => request<void>(`/${resource}/${encodeURIComponent(id)}`, { method: "DELETE" });
