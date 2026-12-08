@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const label = z.string().trim().min(1).max(100);
 const apiKey = z.string().trim().min(1).max(4096).regex(/^[\x21-\x7e]+$/);
-const provider = z.enum(["openai", "anthropic", "openrouter", "agentrouter", "opencode", "freepi", "fortytwo", "megaseek", "nvidia", "numes"]);
+const provider = z.enum(["openai", "anthropic", "openrouter", "agentrouter", "opencode", "freepi", "fortytwo", "megaseek", "nvidia", "numes", "antigravity"]);
 export const alias = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
 
 export const createAccountSchema = z.strictObject({ label, provider, apiKey, enabled: z.boolean().default(true) });
@@ -22,6 +22,12 @@ export const createKeySchema = z.strictObject({ label, expiresInDays: z.int().mi
 export const freepiPollSchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   pollSecret: z.string().min(1).max(256).optional(),
+  accountId: z.string().min(1).max(100).optional(),
+  label,
+  enabled: z.boolean().default(true),
+});
+export const antigravityPollSchema = z.strictObject({
+  code: z.string().min(1).max(4096),
   accountId: z.string().min(1).max(100).optional(),
   label,
   enabled: z.boolean().default(true),

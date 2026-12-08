@@ -31,9 +31,24 @@ export async function executeProvider(
     const headers = new Headers(upstream.headers);
     headers.set("Content-Type", "application/json");
     headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
-    const response = await fetch(upstream.url, {
+    let response = await fetch(upstream.url, {
       method: "POST", headers, signal, redirect: "error", body: JSON.stringify(upstream.body),
     });
+    if (!response.ok) {
+      // Provider-specific self-recovery (e.g. FreePi session lease): release, then retry once.
+      const errorBody = await response.clone().text().catch(() => null);
+      const retry = adapter.recover
+        ? await adapter.recover(call, apiKey, response.status, errorBody).catch(() => false)
+        : false;
+      if (!retry) throw new UpstreamError(response.status, response.headers.get("Retry-After"));
+      const retriedUpstream = adapter.request(call, apiKey);
+      const retryHeaders = new Headers(retriedUpstream.headers);
+      retryHeaders.set("Content-Type", "application/json");
+      retryHeaders.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
+      response = await fetch(retriedUpstream.url, {
+        method: "POST", headers: retryHeaders, signal, redirect: "error", body: JSON.stringify(retriedUpstream.body),
+      });
+    }
     if (!response.ok) throw new UpstreamError(response.status, response.headers.get("Retry-After"));
     const mediaType = response.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
     if (!call.input.stream) {

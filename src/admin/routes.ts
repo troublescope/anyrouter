@@ -10,7 +10,8 @@ import type { ProviderName } from "../providers/types";
 import { readProviderKeys } from "../storage";
 import { protectAdmin } from "./access";
 import type { RouterKey } from "./contracts";
-import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, updateAccountSchema, updateComboSchema } from "./schema";
+import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, antigravityPollSchema, updateAccountSchema, updateComboSchema } from "./schema";
+import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
 import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, writeCombo } from "./store";
 
 export const admin = new Hono<{ Bindings: Env }>();
@@ -225,6 +226,47 @@ admin.post("/api/freepi/poll", async (c) => {
   return c.json({ status: "pending" });
 });
 
+admin.get("/api/antigravity/login", async (c) => {
+  return c.redirect(buildAntigravityAuthUrl(ANTIGRAVITY_REDIRECT_URI, crypto.randomUUID()));
+});
+
+admin.post("/api/antigravity/poll", async (c) => {
+  const { code, accountId, label, enabled } = await parseBody(c.req.raw, antigravityPollSchema);
+  let tokens;
+  try {
+    tokens = await exchangeAntigravityCode(code, ANTIGRAVITY_REDIRECT_URI);
+  } catch (error) {
+    throw new AdminError(502, "antigravity_upstream_error", `Could not exchange Antigravity code: ${error instanceof Error ? error.message : "network error"}`);
+  }
+  const discovered: { email?: string; projectId?: string } = await discoverAntigravityAccount(tokens.accessToken).catch(() => ({}));
+  const bundle = JSON.stringify({
+    accessToken: tokens.accessToken,
+    ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}),
+    ...(discovered.projectId ? { projectId: discovered.projectId } : {}),
+    ...(discovered.email ? { email: discovered.email } : {}),
+  });
+  const finalLabel = discovered.email && label === "Antigravity" ? discovered.email : label;
+  const db = c.env.DB;
+  if (accountId) {
+    const credential = await secureCredential(c.env, accountId, bundle);
+    const [updated] = await db.batch([
+      db.prepare("UPDATE provider_accounts SET label = ?, enabled = ? WHERE id = ? AND provider = 'antigravity'")
+        .bind(finalLabel, Number(enabled), accountId),
+      replaceCredential(db, accountId, credential),
+    ]);
+    if (!updated?.meta.changes) return notFound("Antigravity provider account not found");
+    return c.json({ status: "complete", accountId });
+  }
+  const id = crypto.randomUUID();
+  const credential = await secureCredential(c.env, id, bundle);
+  await db.batch([
+    db.prepare("INSERT INTO provider_accounts (id, label, provider, secret_ref, enabled) VALUES (?, ?, 'antigravity', ?, ?)")
+      .bind(id, finalLabel, id, Number(enabled)),
+    replaceCredential(db, id, credential),
+  ]);
+  return c.json({ status: "complete", accountId: id }, 201);
+});
+
 admin.put("/api/settings/firecrawl", async (c) => {
   const { apiKey } = await parseBody(c.req.raw, firecrawlKeySchema);
   const credential = await secureCredential(c.env, FIRECRAWL_CREDENTIAL_ID, apiKey);
@@ -262,7 +304,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
 
   const adapter = adapters[row.provider];
   if (!adapter.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
-  const { url, headers } = adapter.models(apiKey);
+  const { url, headers } = await adapter.models(apiKey);
   const startedAt = Date.now();
   try {
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });

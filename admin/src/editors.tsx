@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import type { FormEvent, ReactNode } from "react";
 import { ArrowDown, ArrowUp, Copy, Plus, X } from "lucide-react";
 import type { Combo, ComboTarget, ProviderAccount } from "../../src/admin/contracts";
-import { pollFreePiAuth, startFreePiAuth } from "./api";
+import { pollAntigravityAuth, pollFreePiAuth, startFreePiAuth } from "./api";
 import type { FreePiDeviceSession } from "./api";
 
 export const providerName = {
@@ -16,6 +16,7 @@ export const providerName = {
   megaseek: "MegaSeek",
   nvidia: "NVIDIA Build",
   numes: "Numes",
+  antigravity: "Antigravity",
 } as const;
 type EditorProps = { busy: boolean; onClose: () => void; onSave: (body: object) => void };
 
@@ -70,6 +71,33 @@ export function AccountEditor({ account, busy, onClose, onSave, onFreePiComplete
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState("");
   const [copiedCode, setCopiedCode] = useState(false);
+  const [agCode, setAgCode] = useState("");
+  const [agBusy, setAgBusy] = useState(false);
+
+  async function beginAntigravityLogin() {
+    window.open("/admin/api/antigravity/login", "_blank", "noopener,noreferrer");
+  }
+
+  async function submitAntigravityCode(event: FormEvent) {
+    event.preventDefault();
+    const code = agCode.trim();
+    if (!code) return;
+    setAgBusy(true);
+    setAuthError("");
+    try {
+      await pollAntigravityAuth({
+        code,
+        ...(account ? { accountId: account.id } : {}),
+        label: label.trim() || "Antigravity",
+        enabled,
+      });
+      onFreePiComplete();
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Antigravity login failed.");
+    } finally {
+      setAgBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!device) return;
@@ -171,11 +199,30 @@ export function AccountEditor({ account, busy, onClose, onSave, onFreePiComplete
         <p className="hint" role="status">Waiting for GitHub authorization…</p>
       </div>}
     </div>}
+    {provider === "antigravity" && <div className="device-auth-box">
+      <div className="device-auth-header">
+        <div>
+          <strong>Sign in with Google (Antigravity)</strong>
+          <p className="hint">Opens Google sign-in in a new tab. After approving, copy the <code>code</code> from the redirect URL (http://localhost:51121/callback?code=…) and paste it below — the page itself will fail to load, that is expected.</p>
+        </div>
+        <button type="button" className="button primary" disabled={busy || agBusy} onClick={() => void beginAntigravityLogin()}>Login with Google</button>
+      </div>
+      {authError && <p className="form-error" role="alert">{authError}</p>}
+      <form onSubmit={(event) => void submitAntigravityCode(event)}>
+        <div className="field">
+          <label htmlFor={`${id}-ag-code`}>Authorization code</label>
+          <input id={`${id}-ag-code`} name="agCode" value={agCode} onChange={(event) => setAgCode(event.target.value)}
+            placeholder="Paste the code=… value from the redirect URL" autoComplete="off" spellCheck={false} />
+        </div>
+        <button type="submit" className="button primary" disabled={busy || agBusy || !agCode.trim()}>{agBusy ? "Exchanging…" : "Exchange & save"}</button>
+      </form>
+    </div>}
+    {authError && provider !== "antigravity" && <p className="form-error" role="alert">{authError}</p>}
     <div className="field">
-      <label htmlFor={`${id}-key`}>{account ? "Replacement API key (optional)" : provider === "freepi" ? "Or paste FreePi JWT manually" : "Provider API key"}</label>
+      <label htmlFor={`${id}-key`}>{account ? "Replacement API key (optional)" : provider === "freepi" ? "Or paste FreePi JWT manually" : provider === "antigravity" ? "Or paste Antigravity credential JSON" : "Provider API key"}</label>
       <p id={`${id}-key-help`} className="hint">{account ? "Leave blank to keep the current key. Stored keys are never shown." : "Encrypted before storage. You won’t be able to view it here again."}</p>
       <input id={`${id}-key`} name="apiKey" type="password" autoComplete="new-password" spellCheck={false} autoCapitalize="none"
-        maxLength={4096} required={!account && provider !== "freepi"} aria-describedby={`${id}-key-help`} />
+        maxLength={4096} required={!account && provider !== "freepi" && provider !== "antigravity"} aria-describedby={`${id}-key-help`} />
     </div>
     <div className="choice">
       <input id={`${id}-enabled`} type="checkbox" name="enabled" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />

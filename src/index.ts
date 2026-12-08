@@ -6,6 +6,7 @@ import { errorResponse } from "./api/errors";
 import { BodyLimitError, readJson } from "./api/json";
 import { FirecrawlError, firecrawlFetch, hasFirecrawlKey, webfetchSchema } from "./firecrawl";
 import type { FirecrawlEnv } from "./firecrawl";
+import { mcp } from "./mcp";
 import { routeChat } from "./router";
 import { findRouterKey, listModels } from "./storage";
 
@@ -95,6 +96,7 @@ app.post("/v1/webfetch", async (c) => {
 });
 
 app.get("/admin/", protectAdmin, (c) => c.redirect("/admin", 308));
+app.route("/mcp", mcp);
 app.route("/admin", admin);
 
 app.notFound(() => errorResponse(404, "not_found", "Route not found"));

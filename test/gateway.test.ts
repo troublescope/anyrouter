@@ -323,4 +323,56 @@ describe("gateway", () => {
       state.storage.sql.exec("SELECT until_ms, status FROM cooldown").one());
     expect(persisted).toEqual({ until_ms: until, status: 429 });
   });
+
+  it("shapes FreePi requests like the free-pi CLI (session, client version, turn)", async () => {
+    const freepiId = crypto.randomUUID();
+    await env.DB.prepare("INSERT INTO provider_accounts (id, provider, secret_ref) VALUES (?, 'freepi', 'test-freepi')")
+      .bind(freepiId).run();
+    const completionsUrl = "https://api.freepi.ai/v1/chat/completions";
+    const clientVersionUrl = "https://api.freepi.ai/client-version";
+    upstream.mockImplementation(async (url) => {
+      if (String(url) === clientVersionUrl) {
+        return Response.json({ min: "0.6.28", latest: "0.6.32", models: [{ id: "particle" }] });
+      }
+      return Response.json({
+        id: "chatcmpl_fp", model: "deepseek-v4-flash", object: "chat.completion", created: 1,
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      });
+    });
+
+    const first = await chat("freepi/particle");
+    expect(first.status).toBe(200);
+    await first.text();
+    const followUp = await chat("freepi/particle", { messages: [
+      ...messages,
+      { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "call_1", content: "sunny" },
+    ] });
+    expect(followUp.status).toBe(200);
+    await followUp.text();
+    const nextTurn = await chat("freepi/particle", { messages: [...messages, { role: "user", content: "second" }] });
+    expect(nextTurn.status).toBe(200);
+    await nextTurn.text();
+
+    const calls = upstream.mock.calls.filter(([url]) => String(url) === completionsUrl);
+    expect(calls).toHaveLength(3);
+    const header = (index: number, name: string) => new Headers(calls[index]?.[1]?.headers).get(name);
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    expect(header(0, "Authorization")).toBe("Bearer fake-freepi");
+    expect(header(0, "x-client-version")).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(header(0, "x-ad-context")).toBe("none");
+    const sessionId = header(0, "x-session-id");
+    expect(sessionId).toMatch(uuid);
+    expect(header(1, "x-session-id")).toBe(sessionId);
+    expect(header(2, "x-session-id")).toBe(sessionId);
+    const turnId = header(0, "x-turn-id");
+    expect(turnId).toMatch(uuid);
+    expect(header(1, "x-turn-id")).toBe(turnId);
+    expect(header(2, "x-turn-id")).not.toBe(turnId);
+    for (const absent of ["x-client-os", "x-client-arch", "x-gravity-context", "x-freepi-ad-token"]) {
+      expect(header(0, absent)).toBeNull();
+    }
+    const body = JSON.parse(calls[0]?.[1]?.body as string);
+    expect(body).toMatchObject({ model: "particle", messages });
+  });
 });

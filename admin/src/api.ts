@@ -45,6 +45,7 @@ export type FreePiPollResult =
 export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
 export const startFreePiAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST", body: {} });
 export const pollFreePiAuth = (body: object, signal?: AbortSignal) => request<FreePiPollResult>("/freepi/poll", { method: "POST", body, signal });
+export const pollAntigravityAuth = (body: object, signal?: AbortSignal) => request<{ status: "complete"; accountId: string }>("/antigravity/poll", { method: "POST", body, signal });
 export interface AccountTestResult {
   ok: boolean;
   status: number;

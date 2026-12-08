@@ -52,10 +52,7 @@ export const openai = createOpenAICompatibleAdapter("https://api.openai.com/v1/c
 export const openrouter = createOpenAICompatibleAdapter("https://openrouter.ai/api/v1/chat/completions");
 export const agentrouter = createOpenAICompatibleAdapter("https://agentrouter.org/v1/chat/completions");
 export const opencode = createOpenAICompatibleAdapter("https://opencode.ai/zen/v1/chat/completions");
-export const freepi = createOpenAICompatibleAdapter(
-  "https://api.freepi.ai/v1/chat/completions",
-  "https://api.freepi.ai/client-version",
-);
+// freepi lives in ./freepi (dedicated adapter: CLI-shaped headers/session/turn).
 export const fortytwo = createOpenAICompatibleAdapter("https://api.fortytwo.network/v1/chat/completions");
 export const megaseek = createOpenAICompatibleAdapter("https://api.megaseek.dev/v1/chat/completions");
 export const nvidia = createOpenAICompatibleAdapter("https://integrate.api.nvidia.com/v1/chat/completions");

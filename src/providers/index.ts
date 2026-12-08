@@ -1,5 +1,7 @@
 import { anthropic } from "./anthropic";
-import { agentrouter, fortytwo, freepi, megaseek, numes, nvidia, openai, opencode, openrouter } from "./openai";
+import { antigravity } from "./antigravity";
+import { freepi } from "./freepi";
+import { agentrouter, fortytwo, megaseek, numes, nvidia, openai, opencode, openrouter } from "./openai";
 import type { ProviderAdapter, ProviderName } from "./types";
 
 export const adapters = {
@@ -13,4 +15,5 @@ export const adapters = {
   megaseek,
   nvidia,
   numes,
+  antigravity,
 } satisfies Record<ProviderName, ProviderAdapter>;

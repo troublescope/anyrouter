@@ -6,7 +6,7 @@ export default defineConfig(async () => ({
     wrangler: { configPath: "./wrangler.toml" },
     miniflare: {
       bindings: {
-        PROVIDER_API_KEYS: JSON.stringify({ "test-openai": "fake-openai", "test-anthropic": "fake-anthropic" }),
+        PROVIDER_API_KEYS: JSON.stringify({ "test-openai": "fake-openai", "test-anthropic": "fake-anthropic", "test-freepi": "fake-freepi" }),
         ADMIN_CREDENTIALS_KEY: "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY=",
         ADMIN_USERNAME: "admin",
         ADMIN_PASSWORD: "test-admin-password",

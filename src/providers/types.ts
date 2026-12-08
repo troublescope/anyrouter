@@ -1,12 +1,14 @@
 import type { EventSourceMessage } from "eventsource-parser";
 import type { ChatRequest } from "../api/chat-schema";
 
-export type ProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes";
+export type ProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "antigravity";
 
 export interface ProviderCall {
   input: ChatRequest;
   upstreamModel: string;
   created: number;
+  /** Provider account serving the request; adapters may key per-account state (e.g. FreePi session id) on it. */
+  accountId?: string;
 }
 
 export interface StreamPacket {
@@ -18,7 +20,12 @@ export type EventMapper = (event: EventSourceMessage) => StreamPacket | undefine
 
 export interface ProviderAdapter {
   request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };
-  models?(apiKey: string): { url: string; headers: HeadersInit };
+  models?(apiKey: string): { url: string; headers: HeadersInit } | Promise<{ url: string; headers: HeadersInit }>; 
+  /**
+   * Optional recovery for a rejected upstream response (non-blocking clone of its body).
+   * Return true to retry the request once (e.g. FreePi concurrent-session lease reset).
+   */
+  recover?(call: ProviderCall, apiKey: string, status: number, errorBody: string | null): Promise<boolean>;
   completion(body: unknown, call: ProviderCall): object;
   stream(call: ProviderCall): EventMapper;
 }

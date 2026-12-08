@@ -1,5 +1,6 @@
 import { decryptCredential } from "./credentials";
 import { adapters } from "./providers";
+import { noteFreePiClientVersion } from "./providers/freepi";
 import type { ProviderName } from "./providers/types";
 import { readProviderKeys } from "./storage";
 import type { RouteTarget } from "./storage";
@@ -42,11 +43,14 @@ async function fetchAccountModels(env: Env, row: AccountCredentialRow, apiKey: s
   const cached = await env.SEARCH_CACHE.get<string[]>(cacheKey, "json").catch(() => null);
   if (Array.isArray(cached)) return cached;
 
-  const { url, headers } = adapter.models(apiKey);
+  const { url, headers } = await adapter.models(apiKey);
   try {
     const res = await fetch(url, { headers, signal: AbortSignal.timeout(5_000), redirect: "follow" });
     if (!res.ok) return [];
-    const ids = parseProviderModelIds(await res.json());
+    const payload: unknown = await res.json();
+    // /client-version also carries the current CLI version and cost arm FreePi requests must echo.
+    if (row.provider === "freepi") noteFreePiClientVersion(payload, apiKey);
+    const ids = parseProviderModelIds(payload);
     if (ids.length) {
       await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(ids), { expirationTtl: CATALOG_TTL_SECONDS }).catch(() => {});
     }
