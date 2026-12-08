@@ -3,6 +3,7 @@ import { discoverPrefixedModels } from "../catalog";
 import type { EncryptedCredential } from "../credentials";
 import { FIRECRAWL_SETTING_KEY, hasFirecrawlKey } from "../firecrawl";
 import type { FirecrawlEnv } from "../firecrawl";
+import { providerNames } from "../providers";
 import { readProviderKeys } from "../storage";
 
 type AccountRow = Omit<ProviderAccount, "enabled" | "credentialSource"> & {
@@ -73,6 +74,7 @@ export async function listAdminConfig(env: Env): Promise<AdminConfig> {
       cooldownUntilMs: cooldowns[index]?.until_ms ?? null,
       cooldownStatus: cooldowns[index]?.status ?? null,
     })),
+    providers: providerNames,
     combos: [...byModel.values()],
     keys: keys.results,
     firecrawlConfigured,

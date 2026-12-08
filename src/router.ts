@@ -74,7 +74,7 @@ async function runSearchLoop(
   };
 
   for (let round = 0; round < 3; round++) {
-    const response = await executeProvider(adapters[provider], { input: current, upstreamModel, created, accountId }, apiKey, signal, onStreamError);
+    const response = await executeProvider(adapters[provider]!, { input: current, upstreamModel, created, accountId }, apiKey, signal, onStreamError);
     const data = await response.json<CompletionPayload>();
     const assistant = data.choices?.[0]?.message;
     const calls = assistant?.tool_calls?.filter((call) => firecrawlNames.has(call.function.name)) ?? [];
@@ -95,7 +95,7 @@ async function runSearchLoop(
     };
   }
 
-  return executeProvider(adapters[provider], { input: current, upstreamModel, created, accountId }, apiKey, signal, onStreamError);
+  return executeProvider(adapters[provider]!, { input: current, upstreamModel, created, accountId }, apiKey, signal, onStreamError);
 }
 
 export interface RouteChatMeta {
@@ -226,7 +226,7 @@ export async function routeChat(
       const response = input.search === "auto" && !input.stream
         ? await runSearchLoop(env as FirecrawlEnv, target.provider, target.account_id, target.upstream_model, input, created, apiKey, signal,
           async (error) => { await recordFailure(error, "stream"); })
-        : await executeProvider(adapters[target.provider], { input, upstreamModel: target.upstream_model, created, accountId: target.account_id },
+        : await executeProvider(adapters[target.provider]!, { input, upstreamModel: target.upstream_model, created, accountId: target.account_id },
           apiKey, signal, async (error) => { await recordFailure(error, "stream"); }, onStreamUsage);
       const metrics = !input.stream
         ? extractUsageMetrics(

@@ -1,7 +1,10 @@
 import type { EventSourceMessage } from "eventsource-parser";
 import type { ChatRequest } from "../api/chat-schema";
 
-export type ProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "antigravity";
+/** Built-in provider ids shipped with this codebase. The DB column is free-form (migration 0011);
+ * a new provider is an adapter registered in providers/index.ts — no migration needed. */
+export type BuiltInProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "antigravity";
+export type ProviderName = string;
 
 export interface ProviderCall {
   input: ChatRequest;

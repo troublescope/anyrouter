@@ -60,8 +60,8 @@ function FormFooter({ busy, onClose, button }: { busy: boolean; onClose: () => v
   </div>;
 }
 
-export function AccountEditor({ account, busy, onClose, onSave, onFreePiComplete }: EditorProps & {
-  account?: ProviderAccount; onFreePiComplete: () => void;
+export function AccountEditor({ account, busy, onClose, onSave, onFreePiComplete, providers }: EditorProps & {
+  account?: ProviderAccount; onFreePiComplete: () => void; providers?: string[];
 }) {
   const id = useId();
   const [provider, setProvider] = useState(account?.provider ?? "openai");
@@ -171,10 +171,10 @@ export function AccountEditor({ account, busy, onClose, onSave, onFreePiComplete
     </div>
     {!account && <fieldset className="choice-group">
       <legend>Provider</legend>
-      {Object.entries(providerName).map(([value, name]) => <div className="choice" key={value}>
+      {[...new Set([...(providers ?? []), ...Object.keys(providerName), provider])].map((value) => <div className="choice" key={value}>
         <input id={`${id}-${value}`} type="radio" name="provider" value={value} required
           checked={provider === value} onChange={() => { setProvider(value as ProviderAccount["provider"]); setDevice(null); setAuthError(""); }} />
-        <label htmlFor={`${id}-${value}`}>{name}</label>
+        <label htmlFor={`${id}-${value}`}>{providerName[value as keyof typeof providerName] ?? value}</label>
       </div>)}
     </fieldset>}
     {provider === "freepi" && <div className="device-auth-box">

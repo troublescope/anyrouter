@@ -38,7 +38,7 @@ export function parseProviderModelIds(payload: unknown): string[] {
 
 async function fetchAccountModels(env: Env, row: AccountCredentialRow, apiKey: string): Promise<string[]> {
   const adapter = adapters[row.provider];
-  if (!adapter.models) return [];
+  if (!adapter?.models) return [];
   const cacheKey = `catalog:v1:${row.provider}:${row.account_id}`;
   const cached = await env.SEARCH_CACHE.get<string[]>(cacheKey, "json").catch(() => null);
   if (Array.isArray(cached)) return cached;

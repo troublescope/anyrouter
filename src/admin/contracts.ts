@@ -57,6 +57,7 @@ export interface UsageLogEntry {
 
 export interface AdminConfig {
   accounts: ProviderAccount[];
+  providers: string[];
   combos: Combo[];
   keys: RouterKey[];
   firecrawlConfigured: boolean;

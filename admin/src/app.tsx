@@ -265,7 +265,7 @@ export function App() {
             const isCooling = Boolean(account.cooldownUntilMs && account.cooldownUntilMs > Date.now());
             return <li key={account.id} className="row">
               <div className="row-content"><h3>{account.label}</h3>
-                <p>{providerName[account.provider]} <span className="meta-divider" /> {credentialLabel[account.credentialSource]}
+                <p>{providerName[account.provider as keyof typeof providerName] ?? account.provider} <span className="meta-divider" /> {credentialLabel[account.credentialSource]}
                   {probe && <> <span className="meta-divider" /> {probe.ok ? `OK · ${probe.latencyMs}ms · ${probe.modelCount} models` : `Error: ${probe.error ?? `HTTP ${probe.status}`}`}</>}
                 </p></div>
               <Status active={state.active} warn={state.warn}>{state.label}</Status>
@@ -364,7 +364,7 @@ export function App() {
     </main>
     {panel && <Modal title={title} description={description} busy={busy} onClose={close}>
       {formError && <p className="form-error" role="alert">{formError}</p>}
-      {panel.type === "account" && <AccountEditor account={panel.account} busy={busy} onClose={close}
+      {panel.type === "account" && <AccountEditor account={panel.account} busy={busy} onClose={close} providers={config?.providers}
         onFreePiComplete={() => { setNotice("FreePi account connected via GitHub."); setPanel(null); void reload(); }}
         onSave={(body) => void mutate(() => saveAccount(panel.account?.id, body), "Provider account saved.")} />}
       {panel.type === "combo" && <ComboEditor combo={panel.combo} accounts={config?.accounts ?? []} busy={busy} onClose={close}

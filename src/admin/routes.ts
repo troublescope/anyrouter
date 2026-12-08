@@ -62,6 +62,7 @@ admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env)));
 
 admin.post("/api/accounts", async (c) => {
   const { label, provider, enabled, apiKey } = await parseBody(c.req.raw, createAccountSchema);
+  if (!(provider in adapters)) throw new AdminError(400, "unknown_provider", `No adapter registered for provider '${provider}'`);
   const id = crypto.randomUUID();
   const db = c.env.DB;
   const credential = await secureCredential(c.env, id, apiKey);
@@ -303,7 +304,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
   if (!apiKey) return errorResponse(400, "missing_key", "No API key is configured for this account");
 
   const adapter = adapters[row.provider];
-  if (!adapter.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
+  if (!adapter?.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
   const { url, headers } = await adapter.models(apiKey);
   const startedAt = Date.now();
   try {

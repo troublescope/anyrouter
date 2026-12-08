@@ -2,7 +2,9 @@ import { z } from "zod";
 
 const label = z.string().trim().min(1).max(100);
 const apiKey = z.string().trim().min(1).max(4096).regex(/^[\x21-\x7e]+$/);
-const provider = z.enum(["openai", "anthropic", "openrouter", "agentrouter", "opencode", "freepi", "fortytwo", "megaseek", "nvidia", "numes", "antigravity"]);
+// Provider ids are validated against the adapter registry at the route layer;
+// the DB column is free-form so new adapters need no migration.
+const provider = z.string().trim().regex(/^[a-z][a-z0-9_-]{0,31}$/, "Unknown provider");
 export const alias = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
 
 export const createAccountSchema = z.strictObject({ label, provider, apiKey, enabled: z.boolean().default(true) });
