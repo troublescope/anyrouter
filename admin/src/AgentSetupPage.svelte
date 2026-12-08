@@ -327,7 +327,7 @@
 <section class="workspace-section">
 
   <div class="setup-controls">
-    <div class="field" style="min-inline-size: 240px; flex: 1;">
+    <div class="field" style="min-inline-size: min(100%, 240px); flex: 1;">
       <label for="setup-model">Model or combo</label>
       <select id="setup-model" bind:value={selectedModel}>
         {#if availableModels.length === 0}
@@ -340,7 +340,7 @@
       </select>
     </div>
 
-    <div class="field" style="min-inline-size: 260px; flex: 1.2;">
+    <div class="field" style="min-inline-size: min(100%, 260px); flex: 1.2;">
       <label for="setup-test-key">Router key for connection test (not saved)</label>
       <div class="copy-row">
         <input

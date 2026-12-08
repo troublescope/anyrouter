@@ -68,7 +68,7 @@
       {/each}
     </ul>
     {#if filtered.length > limit}
-      <div class="model-more" style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+      <div class="model-more" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
         <span class="hint">Showing {limit} of {filtered.length} matching models</span>
         <button type="button" class="button quiet" onclick={() => { limit += 50; }}>Show 50 more</button>
       </div>

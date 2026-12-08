@@ -247,7 +247,7 @@
       <div class="topo-col-label">Client</div>
       <div class={`topo-node${activeLog ? " active" : ""}`} bind:this={clientEl}>
         <div class="topo-node-head">
-          <span class="topo-node-title mono">/v1/chat/completions</span>
+          <span class="topo-node-title">Anyrouter Gateway</span>
           <span class="status-dot accent"></span>
         </div>
         <div class="topo-node-meta">
@@ -328,7 +328,7 @@
       {#if selectedLog}
         Inspecting request {selectedLog.requestId.slice(0, 8)} ({selectedLog.requestedModel} → {selectedLog.upstreamModel ?? "—"})
       {:else}
-        Click a log row below to trace a specific request
+        Select a log row below to trace a request
       {/if}
     </span>
     <span class="mono">

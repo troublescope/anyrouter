@@ -160,10 +160,10 @@
       <span class="brand-tag">v1</span>
     </div>
 
-    <button type="button" class="cmd-trigger" onclick={() => { cmdOpen = true; }}>
+    <button type="button" class="cmd-trigger" onclick={() => { cmdOpen = true; }} aria-label="Jump or search">
       <span class="cmd-trigger-left">
         <Search size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span>Jump or search</span>
+        <span class="cmd-trigger-text">Jump or search</span>
       </span>
       <span class="keycap">Ctrl K</span>
     </button>
@@ -222,12 +222,12 @@
     </nav>
 
     <div class="rail-footer-group">
-      <button type="button" class="button quiet rail-theme-btn" onclick={toggleColorScheme}>
-        <span class="theme-to-light"><Sun size={16} strokeWidth={1.5} aria-hidden="true" /> Light mode</span>
-        <span class="theme-to-dark"><Moon size={16} strokeWidth={1.5} aria-hidden="true" /> Dark mode</span>
+      <button type="button" class="button quiet rail-theme-btn" onclick={toggleColorScheme} title="Toggle color theme" aria-label="Toggle color theme">
+        <span class="theme-to-light"><Sun size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Light mode</span></span>
+        <span class="theme-to-dark"><Moon size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Dark mode</span></span>
       </button>
-      <button type="button" class="button quiet rail-theme-btn" onclick={handleLogout}>
-        <LogOut size={16} strokeWidth={1.5} aria-hidden="true" /> Clear cache / Logout
+      <button type="button" class="button quiet rail-theme-btn" onclick={handleLogout} title="Clear cache / Logout" aria-label="Clear cache / Logout">
+        <LogOut size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Clear cache / Logout</span>
       </button>
       <div class="rail-meta">
         <span class="rail-auth-label">

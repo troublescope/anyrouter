@@ -197,7 +197,7 @@
   <div class="panel-header">
     <div>
       <h2>Live request log</h2>
-      <p>Latest {config.recentLogs.length} requests from D1 usage_logs · click a row to trace route</p>
+      <p>Latest {config.recentLogs.length} requests · tap a row to trace</p>
     </div>
     {#if selectedLog}
       <button type="button" class="button quiet" onclick={() => { selectedLog = null; }}>
@@ -211,12 +211,12 @@
       <table class="log-table">
         <thead>
           <tr>
-            <th>Time</th>
+            <th class="col-time">Time</th>
             <th>Model</th>
             <th>Provider / Upstream</th>
             <th class="num-col">Latency</th>
-            <th class="num-col">Tokens</th>
-            <th class="num-col">Cost</th>
+            <th class="num-col col-tokens">Tokens</th>
+            <th class="num-col col-cost">Cost</th>
             <th class="num-col">Status</th>
           </tr>
         </thead>
@@ -228,14 +228,15 @@
               class={isSelected ? "selected" : ""}
               onclick={() => { selectedLog = isSelected ? null : entry; }}
             >
-              <td class="mono muted">{formatTime(entry.createdAt)}</td>
-              <td>
-                <code style="font-size: 12px;">{entry.requestedModel}</code>
+              <td class="mono muted col-time">{formatTime(entry.createdAt)}</td>
+              <td class="log-model-cell">
+                <code class="log-model-code">{entry.requestedModel}</code>
                 {#if entry.streamed}
                   <span class="status-chip log-chip-inline">SSE</span>
                 {/if}
+                <span class="log-mobile-meta mono">{formatTime(entry.createdAt)}</span>
               </td>
-              <td>
+              <td class="log-provider-cell">
                 <span>{entry.provider ?? "—"}</span>
                 {#if entry.upstreamModel}
                   <span class="log-upstream">
@@ -244,10 +245,10 @@
                 {/if}
               </td>
               <td class="num-col">{formatLatency(entry.latencyMs)}</td>
-              <td class="num-col">
+              <td class="num-col col-tokens">
                 {entry.promptTokens !== null || entry.completionTokens !== null ? totalTok.toLocaleString() : "—"}
               </td>
-              <td class="num-col">
+              <td class="num-col col-cost">
                 {entry.costUsdMicros !== null ? formatUsd(entry.costUsdMicros) : "—"}
               </td>
               <td class="num-col">
