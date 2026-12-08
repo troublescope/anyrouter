@@ -28,7 +28,7 @@ beforeEach(async () => {
     throw new Error("Unexpected upstream URL");
   });
   vi.stubGlobal("fetch", fetchMock);
-  await env.DB.batch(["models", "provider_accounts", "router_keys"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
+  await env.DB.batch(["provider_models", "models", "provider_accounts", "router_keys"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -156,5 +156,55 @@ describe("admin dashboard", () => {
     expect((await admin(`/api/keys/${key.id}`, { method: "DELETE" })).status).toBe(204);
     expect((await exports.default.fetch(`${origin}/v1/models`, { headers })).status).toBe(401);
     expect((await config()).keys[0]?.revokedAt).toBeGreaterThan(0);
+  });
+  it("lists, picks, and re-edits the active models of an account", async () => {
+    const id = await addAccount("OpenAI padded", "fake-openai-key");
+    fetchMock.mockImplementation(async (url) => {
+      if (String(url) === "https://api.openai.com/v1/models") {
+        return Response.json({ data: [{ id: "gpt-a" }, { id: "gpt-b" }] });
+      }
+      throw new Error(`Unexpected upstream URL ${String(url)}`);
+    });
+
+    const initial = await admin(`/api/accounts/${id}/models`);
+    expect(initial.status).toBe(200);
+    expect(await initial.json()).toMatchObject({
+      configured: false,
+      models: [{ id: "gpt-a", enabled: true, custom: false }, { id: "gpt-b", enabled: true, custom: false }],
+    });
+
+    const saved = await admin(`/api/accounts/${id}/models`, { method: "PUT", body: { models: [
+      { id: "gpt-a", enabled: true },
+      { id: "gpt-b", enabled: false },
+      { id: "custom-x", enabled: true },
+    ] } });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, count: 3, enabledCount: 2 });
+
+    const after = await admin(`/api/accounts/${id}/models`);
+    expect(await after.json()).toMatchObject({
+      configured: true,
+      models: [
+        { id: "gpt-a", enabled: true },
+        { id: "gpt-b", enabled: false },
+        { id: "custom-x", enabled: true, custom: true },
+      ],
+    });
+    const rows = await env.DB.prepare("SELECT model_id, enabled FROM provider_models WHERE account_id = ? ORDER BY model_id").bind(id).all();
+    expect(rows.results).toEqual([
+      { model_id: "custom-x", enabled: 1 },
+      { model_id: "gpt-a", enabled: 1 },
+      { model_id: "gpt-b", enabled: 0 },
+    ]);
+
+    // Re-editing replaces the selection wholesale.
+    const emptied = await admin(`/api/accounts/${id}/models`, { method: "PUT", body: { models: [{ id: "gpt-b", enabled: true }] } });
+    expect(emptied.status).toBe(200);
+    const final = await admin(`/api/accounts/${id}/models`);
+    expect(await final.json()).toMatchObject({
+      configured: true,
+      models: [{ id: "gpt-a", enabled: false }, { id: "gpt-b", enabled: true }],
+    });
+    expect((await admin(`/api/accounts/${crypto.randomUUID()}/models`)).status).toBe(404);
   });
 });

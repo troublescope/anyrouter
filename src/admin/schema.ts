@@ -34,4 +34,10 @@ export const antigravityPollSchema = z.strictObject({
   label,
   enabled: z.boolean().default(true),
 });
+export const providerModelsSchema = z.strictObject({
+  models: z.array(z.strictObject({
+    id: z.string().trim().min(1).max(500),
+    enabled: z.boolean(),
+  })).max(2000),
+});
 export const firecrawlKeySchema = z.strictObject({ apiKey });

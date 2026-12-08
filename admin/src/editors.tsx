@@ -2,7 +2,8 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import type { FormEvent, ReactNode } from "react";
 import { ArrowDown, ArrowUp, Copy, Plus, X } from "lucide-react";
 import type { Combo, ComboTarget, ProviderAccount } from "../../src/admin/contracts";
-import { pollAntigravityAuth, pollFreePiAuth, startFreePiAuth } from "./api";
+import { fetchAccountModels, pollAntigravityAuth, pollFreePiAuth, startFreePiAuth } from "./api";
+import type { ProviderModelSelection } from "./api";
 import type { FreePiDeviceSession } from "./api";
 
 export const providerName = {
@@ -233,6 +234,83 @@ export function AccountEditor({ account, busy, onClose, onSave, onFreePiComplete
 }
 
 type DraftRoute = ComboTarget & { rowId: number };
+
+export function ProviderModelsEditor({ account, busy, onClose, onSave }: Omit<EditorProps, "onSave"> & { account: ProviderAccount; onSave: (models: { id: string; enabled: boolean }[]) => void }) {
+  const id = useId();
+  const [entries, setEntries] = useState<ProviderModelSelection[]>([]);
+  const [configured, setConfigured] = useState(false);
+  const [catalogOk, setCatalogOk] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [search, setSearch] = useState("");
+  const [customId, setCustomId] = useState("");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    fetchAccountModels(account.id, controller.signal)
+      .then((result) => {
+        setEntries(result.models);
+        setConfigured(result.configured);
+        setCatalogOk(result.catalogOk);
+      })
+      .catch((err) => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : "Could not load models."); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [account.id]);
+
+  const visible = entries.filter((e) => !search || e.id.toLowerCase().includes(search.toLowerCase()));
+  const activeCount = entries.filter((e) => e.enabled).length;
+
+  function toggle(modelId: string, enabled: boolean) {
+    setEntries((prev) => prev.map((e) => e.id === modelId ? { ...e, enabled } : e));
+  }
+  function setAll(enabled: boolean) {
+    setEntries((prev) => prev.map((e) => ({ ...e, enabled })));
+  }
+  function addCustom() {
+    const modelId = customId.trim();
+    if (!modelId || entries.some((e) => e.id === modelId)) return;
+    setEntries((prev) => [...prev, { id: modelId, enabled: true, custom: true }]);
+    setCustomId("");
+  }
+
+  return <form className="editor" aria-label="Provider models" method="post"
+    onSubmit={(event) => submitForm(event, () => onSave(entries.map(({ id: modelId, enabled }) => ({ id: modelId, enabled }))))}>
+    <p className="hint" role="status">
+      {loading ? "Loading catalog…" : configured
+        ? `${activeCount} of ${entries.length} models active. Only active models are listed and routable for this account. Combos referencing this account keep their own routes.`
+        : "No selection saved yet: every catalog model is active. Uncheck models and save to restrict this account."}
+      {!catalogOk && !loading ? " Catalog could not be fetched (check the account key); only saved models are shown." : ""}
+    </p>
+    {error && <p className="form-error" role="alert">{error}</p>}
+    <div className="field">
+      <label htmlFor={`${id}-search`}>Filter models</label>
+      <input id={`${id}-search`} name="search" type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Type to filter…" />
+    </div>
+    <div className="choice-row">
+      <button type="button" className="button" onClick={() => setAll(true)}>Enable all</button>
+      <button type="button" className="button" onClick={() => setAll(false)}>Disable all</button>
+      <span className="hint">{activeCount} active</span>
+    </div>
+    <div className="model-pick-list" role="list">
+      {loading ? <p className="hint">Loading…</p> : visible.length ? visible.map((entry) => (
+        <label className="choice" key={entry.id} role="listitem">
+          <input type="checkbox" checked={entry.enabled} onChange={(event) => toggle(entry.id, event.target.checked)} />
+          <code>{entry.id}</code>{entry.custom ? <span className="hint">(custom)</span> : null}
+        </label>
+      )) : <p className="hint">No models match.</p>}
+    </div>
+    <div className="field">
+      <label htmlFor={`${id}-custom`}>Add model manually</label>
+      <div className="choice-row">
+        <input id={`${id}-custom`} name="custom" value={customId} onChange={(event) => setCustomId(event.target.value)} placeholder="Upstream model id, e.g. gemini-3.1-flash-image" />
+        <button type="button" className="button" disabled={!customId.trim()} onClick={addCustom}>Add</button>
+      </div>
+    </div>
+    <FormFooter busy={busy} onClose={onClose} button="Save model selection" />
+  </form>;
+}
 
 export function ComboEditor({ combo, accounts, busy, onClose, onSave }: EditorProps & { combo?: Combo; accounts: ProviderAccount[] }) {
   const id = useId();

@@ -2,13 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import { Activity, ArrowRight, Copy, GitBranch, Globe, KeyRound, Layers3, Moon, Plus, RefreshCw, Search, Server, ShieldCheck, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import type { AdminConfig, Combo, CreatedRouterKey, ProviderAccount, RouterKey } from "../../src/admin/contracts";
-import { clearFirecrawlKey, createKey, loadConfig, remove, resetAccountCooldown, saveAccount, saveCombo, saveFirecrawlKey, testAccount } from "./api";
+import { clearFirecrawlKey, createKey, loadConfig, remove, resetAccountCooldown, saveAccount, saveAccountModels, saveCombo, saveFirecrawlKey, testAccount } from "./api";
 import type { AccountTestResult } from "./api";
-import { AccountEditor, ComboEditor, FirecrawlEditor, KeyEditor, Modal, RevealKey, providerName } from "./editors";
+import { AccountEditor, ComboEditor, FirecrawlEditor, ProviderModelsEditor, KeyEditor, Modal, RevealKey, providerName } from "./editors";
 
 type Resource = "accounts" | "combos" | "keys";
 type Panel = { type: "account"; account?: ProviderAccount } | { type: "combo"; combo?: Combo } |
-  { type: "key" } | { type: "issued"; value: CreatedRouterKey } | { type: "firecrawl" } |
+  { type: "account-models"; account: ProviderAccount } | { type: "key" } | { type: "issued"; value: CreatedRouterKey } | { type: "firecrawl" } |
   { type: "remove"; resource: Resource; id: string; name: string };
 
 const credentialLabel = { encrypted: "Encrypted key", "worker-secret": "Worker secret", missing: "No key" } as const;
@@ -65,6 +65,7 @@ function panelInfo(panel: Panel): [string, string] {
   switch (panel.type) {
     case "account": return panel.account ? ["Edit provider account", `Update ${panel.account.label} without revealing its key.`]
       : ["Add provider account", "Connect a supported provider with your own API key."];
+    case "account-models": return ["Active models", `Choose which ${panel.account.label} models are listed and routable. Editable any time.`];
     case "combo": return [panel.combo ? "Edit model combo" : "Create model combo", "Set the alias and put its upstream targets in priority order."];
     case "key": return ["Create router key", "This key can call every enabled alias through /v1."];
     case "issued": return ["Save your router key", "Copy this key now and store it somewhere safe. It won’t be shown again."];
@@ -274,6 +275,7 @@ export function App() {
                   <button type="button" className="button" disabled={testingId === account.id} onClick={() => void runAccountTest(account.id)}>
                     {testingId === account.id ? "Testing…" : "Test"}
                   </button>
+                  <button type="button" className="button" onClick={() => open({ type: "account-models", account })}>Models</button>
                   {isCooling && <button type="button" className="button" onClick={() => void clearCooldown(account.id)}>Reset</button>}
                 </>}
                 onEdit={() => open({ type: "account", account })}
@@ -367,6 +369,8 @@ export function App() {
       {panel.type === "account" && <AccountEditor account={panel.account} busy={busy} onClose={close} providers={config?.providers}
         onFreePiComplete={() => { setNotice("FreePi account connected via GitHub."); setPanel(null); void reload(); }}
         onSave={(body) => void mutate(() => saveAccount(panel.account?.id, body), "Provider account saved.")} />}
+      {panel.type === "account-models" && <ProviderModelsEditor account={panel.account} busy={busy} onClose={close}
+        onSave={(models) => void mutate(() => saveAccountModels(panel.account.id, models), "Model selection saved.")} />}
       {panel.type === "combo" && <ComboEditor combo={panel.combo} accounts={config?.accounts ?? []} busy={busy} onClose={close}
         onSave={(body) => void mutate(() => saveCombo(panel.combo?.id, body), "Model combo saved.")} />}
       {panel.type === "key" && <KeyEditor busy={busy} onClose={close}

@@ -77,6 +77,7 @@ beforeEach(async () => {
   openaiId = crypto.randomUUID();
   anthropicId = crypto.randomUUID();
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM provider_models"),
     env.DB.prepare("DELETE FROM models"),
     env.DB.prepare("DELETE FROM provider_accounts"),
     env.DB.prepare("DELETE FROM router_keys"),
@@ -308,6 +309,37 @@ describe("gateway", () => {
     expect(frames).not.toContain("[DONE]");
     expect(upstream).toHaveBeenCalledTimes(1);
     expect(await env.ACCOUNT_COOLDOWN.getByName(openaiId).getCooldown()).toMatchObject({ status: 502 });
+  });
+
+  it("routes only the provider models selected as active for an account", async () => {
+    const freepiId = crypto.randomUUID();
+    await env.DB.prepare("INSERT INTO provider_accounts (id, provider, secret_ref) VALUES (?, 'freepi', 'test-freepi')")
+      .bind(freepiId).run();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO provider_models (account_id, model_id, enabled) VALUES (?, 'particle', 0)").bind(freepiId),
+      env.DB.prepare("INSERT INTO provider_models (account_id, model_id, enabled) VALUES (?, 'glm-5.3-flash', 1)").bind(freepiId),
+    ]);
+    upstream.mockImplementation(async (url) => {
+      if (String(url) === "https://api.freepi.ai/client-version") {
+        return Response.json({ min: "0.6.28", latest: "0.6.32", models: [{ id: "particle" }, { id: "glm-5.3-flash" }] });
+      }
+      return Response.json({
+        id: "chatcmpl_fp", model: "upstream", object: "chat.completion", created: 1,
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      });
+    });
+
+    const disabled = await chat("freepi/particle");
+    expect(disabled.status).toBe(404);
+    await disabled.text();
+    const completions = () => upstream.mock.calls.filter(([url]) => String(url) === "https://api.freepi.ai/v1/chat/completions");
+    expect(completions()).toHaveLength(0);
+
+    const enabled = await chat("freepi/glm-5.3-flash");
+    expect(enabled.status).toBe(200);
+    await enabled.text();
+    expect(completions()).toHaveLength(1);
+    expect(JSON.parse(completions()[0]?.[1]?.body as string)).toMatchObject({ model: "glm-5.3-flash" });
   });
 
   it("keeps independent, persistent cooldown rows and does not shorten an existing cooldown", async () => {

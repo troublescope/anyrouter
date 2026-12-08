@@ -10,7 +10,7 @@ import type { ProviderName } from "../providers/types";
 import { readProviderKeys } from "../storage";
 import { protectAdmin } from "./access";
 import type { RouterKey } from "./contracts";
-import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, antigravityPollSchema, updateAccountSchema, updateComboSchema } from "./schema";
+import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, antigravityPollSchema, providerModelsSchema, updateAccountSchema, updateComboSchema } from "./schema";
 import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
 import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, writeCombo } from "./store";
 
@@ -286,6 +286,64 @@ admin.post("/api/accounts/:id/reset-cooldown", async (c) => {
   if (!exists) return notFound("Provider account not found");
   await c.env.ACCOUNT_COOLDOWN.getByName(id).clearCooldown();
   return c.json({ ok: true });
+});
+
+async function loadAccountRow(c: { env: Env; req: { param: (name: string) => string } }) {
+  const id = c.req.param("id");
+  return { id, row: await c.env.DB.prepare(`SELECT a.id, a.provider, a.secret_ref, k.iv, k.ciphertext
+    FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
+    .bind(id).first<{ id: string; provider: ProviderName; secret_ref: string; iv: string | null; ciphertext: string | null }>() };
+}
+
+async function loadAccountKey(env: Env, id: string, row: { secret_ref: string; iv: string | null; ciphertext: string | null }): Promise<string | undefined> {
+  if (row.iv && row.ciphertext) {
+    try { return await decryptCredential(env.ADMIN_CREDENTIALS_KEY, id, { iv: row.iv, ciphertext: row.ciphertext }); } catch { return undefined; }
+  }
+  try { return readProviderKeys(env.PROVIDER_API_KEYS).get(row.secret_ref); } catch { return undefined; }
+}
+
+admin.get("/api/accounts/:id/models", async (c) => {
+  const { id, row } = await loadAccountRow(c);
+  if (!row) return notFound("Provider account not found");
+  const { results: saved } = await c.env.DB.prepare("SELECT model_id, enabled FROM provider_models WHERE account_id = ? ORDER BY model_id")
+    .bind(id).all<{ model_id: string; enabled: number }>();
+  const savedMap = new Map(saved.map((r) => [r.model_id, r.enabled === 1]));
+  const configured = saved.length > 0;
+
+  let catalog: string[] = [];
+  let catalogOk = false;
+  const adapter = adapters[row.provider];
+  const apiKey = await loadAccountKey(c.env, id, row);
+  if (adapter?.models && apiKey) {
+    try {
+      const { url, headers } = await adapter.models(apiKey);
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
+      if (res.ok) {
+        catalog = parseProviderModelIds(await res.json().catch(() => ({})));
+        catalogOk = true;
+      }
+    } catch { /* catalog unavailable: saved selection still returned */ }
+  }
+  const models = [
+    ...catalog.map((modelId) => ({ id: modelId, enabled: configured ? savedMap.get(modelId) ?? false : true, custom: false })),
+    ...saved.filter((r) => !catalog.includes(r.model_id)).map((r) => ({ id: r.model_id, enabled: r.enabled === 1, custom: true })),
+  ];
+  return c.json({ models, configured, catalogOk });
+});
+
+admin.put("/api/accounts/:id/models", async (c) => {
+  const id = c.req.param("id");
+  const { models } = await parseBody(c.req.raw, providerModelsSchema);
+  const exists = await c.env.DB.prepare("SELECT id FROM provider_accounts WHERE id = ?").bind(id).first<string>("id");
+  if (!exists) return notFound("Provider account not found");
+  const unique = [...new Map(models.map((m) => [m.id, m.enabled])).entries()];
+  const statements = [c.env.DB.prepare("DELETE FROM provider_models WHERE account_id = ?").bind(id)];
+  for (const [modelId, enabled] of unique) {
+    statements.push(c.env.DB.prepare("INSERT INTO provider_models (account_id, model_id, enabled) VALUES (?, ?, ?)")
+      .bind(id, modelId, Number(enabled)));
+  }
+  await c.env.DB.batch(statements);
+  return c.json({ ok: true, count: unique.length, enabledCount: unique.filter(([, e]) => e).length });
 });
 
 admin.post("/api/accounts/:id/test", async (c) => {

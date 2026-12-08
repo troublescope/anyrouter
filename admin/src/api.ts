@@ -57,5 +57,10 @@ export interface AccountTestResult {
 export const saveFirecrawlKey = (apiKey: string) => request<{ configured: boolean }>("/settings/firecrawl", { method: "PUT", body: { apiKey } });
 export const clearFirecrawlKey = () => request<void>("/settings/firecrawl", { method: "DELETE" });
 export const testAccount = (id: string) => request<AccountTestResult>(`/accounts/${encodeURIComponent(id)}/test`, { method: "POST", body: {} });
+export interface ProviderModelSelection { id: string; enabled: boolean; custom: boolean }
+export const fetchAccountModels = (id: string, signal?: AbortSignal) =>
+  request<{ models: ProviderModelSelection[]; configured: boolean; catalogOk: boolean }>(`/accounts/${encodeURIComponent(id)}/models`, { signal });
+export const saveAccountModels = (id: string, models: { id: string; enabled: boolean }[]) =>
+  request<{ ok: boolean; count: number; enabledCount: number }>(`/accounts/${encodeURIComponent(id)}/models`, { method: "PUT", body: { models } });
 export const resetAccountCooldown = (id: string) => request<{ ok: boolean }>(`/accounts/${encodeURIComponent(id)}/reset-cooldown`, { method: "POST", body: {} });
 export const remove = (resource: "accounts" | "combos" | "keys", id: string) => request<void>(`/${resource}/${encodeURIComponent(id)}`, { method: "DELETE" });

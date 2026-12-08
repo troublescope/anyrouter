@@ -36,12 +36,24 @@ export function parseProviderModelIds(payload: unknown): string[] {
   return ids;
 }
 
+/**
+ * Apply the per-account model selection (provider_models): no rows = every
+ * catalog model active; rows exist = only enabled rows are active.
+ */
+async function filterSelectedModels(db: D1Database, accountId: string, ids: string[]): Promise<string[]> {
+  const { results } = await db.prepare("SELECT model_id, enabled FROM provider_models WHERE account_id = ?")
+    .bind(accountId).all<{ model_id: string; enabled: number }>().catch(() => ({ results: [] as { model_id: string; enabled: number }[] }));
+  if (!results.length) return ids;
+  const enabled = new Set(results.filter((r) => r.enabled === 1).map((r) => r.model_id));
+  return ids.filter((id) => enabled.has(id));
+}
+
 async function fetchAccountModels(env: Env, row: AccountCredentialRow, apiKey: string): Promise<string[]> {
   const adapter = adapters[row.provider];
   if (!adapter?.models) return [];
   const cacheKey = `catalog:v1:${row.provider}:${row.account_id}`;
   const cached = await env.SEARCH_CACHE.get<string[]>(cacheKey, "json").catch(() => null);
-  if (Array.isArray(cached)) return cached;
+  if (Array.isArray(cached)) return filterSelectedModels(env.DB, row.account_id, cached);
 
   const { url, headers } = await adapter.models(apiKey);
   try {
@@ -54,7 +66,7 @@ async function fetchAccountModels(env: Env, row: AccountCredentialRow, apiKey: s
     if (ids.length) {
       await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(ids), { expirationTtl: CATALOG_TTL_SECONDS }).catch(() => {});
     }
-    return ids;
+    return filterSelectedModels(env.DB, row.account_id, ids);
   } catch {
     return [];
   }
@@ -110,7 +122,26 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
     WHERE a.provider = ? AND a.enabled = 1 ORDER BY a.created_at, a.id`).bind(prefix).all<AccountCredentialRow>();
   if (!results.length) return null;
 
-  return results.map(({ account_id, provider, secret_ref, iv, ciphertext }) => ({
+  // Per-account model selection gates prefixed routing too: an account with
+  // selection rows only serves its enabled models (combos are unaffected).
+  const accountIds = results.map((r) => r.account_id);
+  const placeholders = accountIds.map(() => "?").join(", ");
+  const { results: selection } = await db.prepare(
+    `SELECT account_id, model_id, enabled FROM provider_models WHERE account_id IN (${placeholders})`,
+  ).bind(...accountIds).all<{ account_id: string; model_id: string; enabled: number }>()
+    .catch(() => ({ results: [] as { account_id: string; model_id: string; enabled: number }[] }));
+  const selectedByAccount = new Map<string, Set<string>>();
+  for (const row of selection) {
+    if (!selectedByAccount.has(row.account_id)) selectedByAccount.set(row.account_id, new Set());
+    if (row.enabled === 1) selectedByAccount.get(row.account_id)!.add(row.model_id);
+  }
+  const gated = results.filter((r) => {
+    const enabled = selectedByAccount.get(r.account_id);
+    return !enabled || enabled.has(upstreamModel);
+  });
+  if (!gated.length) return null;
+
+  return gated.map(({ account_id, provider, secret_ref, iv, ciphertext }) => ({
     account_id,
     provider,
     secret_ref,

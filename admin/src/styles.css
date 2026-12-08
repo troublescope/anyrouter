@@ -233,6 +233,10 @@
   .choice { display: flex; align-items: center; gap: 0.5rem; }
   .choice input { inline-size: 1.05rem; block-size: 1.05rem; margin: 0; }
   .choice label { display: flex; align-items: center; min-block-size: 2.75rem; cursor: pointer; }
+  .model-pick-list { display: grid; gap: 0.35rem; max-block-size: 22rem; overflow-y: auto; border: 1px solid var(--line); border-radius: 0.4rem; padding: 0.6rem 0.75rem; }
+  .model-pick-list .choice { min-inline-size: 0; }
+  .model-pick-list code { overflow-wrap: anywhere; }
+  .choice-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
   .route-drafts { padding: 0; list-style: none; display: grid; gap: 0.65rem; margin-block: 0.65rem; }
   .draft { min-inline-size: 0; border: 1px solid var(--line); border-radius: 0.36rem; padding: 0.65rem; background: var(--paper); }
   .draft-actions { display: flex; gap: 0.25rem; }
