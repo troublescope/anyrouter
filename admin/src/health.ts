@@ -29,14 +29,19 @@ export function getProviderHealth(
     return { health: "dead", label: `Cooldown ${sec}s` };
   }
   if (testResult && !testResult.ok) return { health: "dead", label: `Error ${testResult.status}` };
-  if (testResult && testResult.latencyMs >= 1500) return { health: "warn", label: `Slow ${testResult.latencyMs}ms` };
+  if (testResult && testResult.latencyMs >= 1500) return { health: "warn", label: `Slow ${formatLatency(testResult.latencyMs)}` };
 
   const latestForProvider = recentLogs?.find((l) => l.provider === account.provider);
   if (latestForProvider && latestForProvider.httpStatus >= 500) {
     return { health: "dead", label: `HTTP ${latestForProvider.httpStatus}` };
   }
   if (latestForProvider && latestForProvider.latencyMs >= 3000) {
-    return { health: "warn", label: `Slow ${latestForProvider.latencyMs}ms` };
+    return { health: "warn", label: `Slow ${formatLatency(latestForProvider.latencyMs)}` };
   }
-  return { health: "ok", label: testResult ? `Healthy ${testResult.latencyMs}ms` : "Healthy" };
+  return { health: "ok", label: testResult ? `Healthy ${formatLatency(testResult.latencyMs)}` : "Healthy" };
+}
+
+export function formatLatency(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.round(ms)}ms`;
 }

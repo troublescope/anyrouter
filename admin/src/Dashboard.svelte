@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { AdminConfig, UsageLogEntry } from "../../src/admin/contracts";
   import type { AccountTestResult } from "./api";
+  import { formatLatency } from "./health";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import TopologyHero from "./TopologyHero.svelte";
 
@@ -44,7 +45,20 @@
   let chronological = $derived(config.recentLogs.toReversed());
 
   // Sparkline series derived strictly from real recentLogs
-  let reqSeries = $derived(chronological.map((_, idx) => idx + 1));
+  let reqSeries = $derived.by(() => {
+    if (chronological.length === 0) return [];
+    if (chronological.length === 1) return [0, 1];
+    const bucketCount = 12;
+    const minTs = chronological[0]!.createdAt;
+    const maxTs = chronological[chronological.length - 1]!.createdAt;
+    const span = Math.max(1, maxTs - minTs);
+    const buckets = new Array<number>(bucketCount).fill(0);
+    for (const entry of chronological) {
+      const idx = Math.min(bucketCount - 1, Math.floor(((entry.createdAt - minTs) / span) * (bucketCount - 1)));
+      buckets[idx]! += 1;
+    }
+    return buckets;
+  });
   let latencySeries = $derived(chronological.map((l) => l.latencyMs));
   let errorSeries = $derived(chronological.map((l) => (l.httpStatus >= 400 ? 1 : 0)));
   let spendSeries = $derived(chronological.map((l) => l.costUsdMicros ?? 0));
@@ -116,9 +130,9 @@
       <span class="stat-scope">last {chronological.length}</span>
     </div>
     <div class="stat-main">
-      <div class="stat-value">{config.usageSummary.avgLatencyMs}ms</div>
+      <div class="stat-value">{formatLatency(config.usageSummary.avgLatencyMs)}</div>
       <div class="stat-sub">
-        {chronological.length ? `last ${chronological[chronological.length - 1]!.latencyMs}ms` : "No samples"}
+        {chronological.length ? `last ${formatLatency(chronological[chronological.length - 1]!.latencyMs)}` : "No samples"}
       </div>
     </div>
     <svg class="sparkline" viewBox="0 0 240 36" preserveAspectRatio="none" aria-hidden="true">
@@ -229,7 +243,7 @@
                   </span>
                 {/if}
               </td>
-              <td class="num-col">{entry.latencyMs}ms</td>
+              <td class="num-col">{formatLatency(entry.latencyMs)}</td>
               <td class="num-col">
                 {entry.promptTokens !== null || entry.completionTokens !== null ? totalTok.toLocaleString() : "—"}
               </td>

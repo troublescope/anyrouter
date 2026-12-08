@@ -2,7 +2,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import type { AdminConfig, UsageLogEntry } from "../../src/admin/contracts";
   import type { AccountTestResult } from "./api";
-  import { getProviderHealth, type ProviderHealth } from "./health";
+  import { formatLatency, getProviderHealth, type ProviderHealth } from "./health";
 
   interface Props {
     config: AdminConfig;
@@ -27,16 +27,11 @@
   let comboEls: Record<string, HTMLElement | null> = {};
   let providerEls: Record<string, HTMLElement | null> = {};
 
-  let selectedComboId = $state<string | null>(null);
   let edges = $state<EdgePath[]>([]);
+  let svgWidth = $state(0);
+  let svgHeight = $state(0);
 
   let activeLog = $derived(selectedLog ?? config.recentLogs[0] ?? null);
-  let activeComboId = $derived(
-    selectedComboId ??
-      (activeLog && config.combos.some((c) => c.id === activeLog.requestedModel)
-        ? activeLog.requestedModel
-        : config.combos[0]?.id ?? null),
-  );
 
   let accountMap = $derived(new Map(config.accounts.map((a) => [a.id, a])));
   let healthMap = $derived(
@@ -44,117 +39,147 @@
       config.accounts.map((a) => [a.id, getProviderHealth(a, testResults[a.id], config.recentLogs)]),
     ),
   );
-  let visibleCombos = $derived(config.combos.slice(0, 4));
-  let visibleAccounts = $derived(config.accounts.slice(0, 6));
+
+  // Single traced path derived strictly from activeLog so header, highlighted node, and bright line always match.
+  let tracedCombo = $derived(
+    activeLog ? config.combos.find((c) => c.id === activeLog.requestedModel) ?? null : null,
+  );
+  let tracedRouteMatch = $derived.by(() => {
+    if (!activeLog) return { accountId: null as string | null, isFallback: false };
+    if (tracedCombo) {
+      const exactIdx = tracedCombo.routes.findIndex(
+        (r) => accountMap.get(r.accountId)?.provider === activeLog.provider && r.upstreamModel === activeLog.upstreamModel,
+      );
+      const idx = exactIdx >= 0
+        ? exactIdx
+        : tracedCombo.routes.findIndex((r) => accountMap.get(r.accountId)?.provider === activeLog.provider);
+      if (idx >= 0) {
+        return { accountId: tracedCombo.routes[idx]!.accountId, isFallback: idx > 0 };
+      }
+      return { accountId: null, isFallback: false };
+    }
+    const directAcc = config.accounts.find((a) => a.provider === activeLog.provider) ?? null;
+    return { accountId: directAcc?.id ?? null, isFallback: false };
+  });
+  let tracedAccountId = $derived(tracedRouteMatch.accountId);
+  let tracedEdgeState = $derived<EdgePath["state"]>(
+    !activeLog
+      ? "idle"
+      : activeLog.httpStatus >= 400
+        ? "dead"
+        : tracedRouteMatch.isFallback
+          ? "fallback"
+          : "active",
+  );
+
+  let visibleCombos = $derived.by(() => {
+    const base = config.combos.slice(0, 4);
+    if (tracedCombo && !base.some((c) => c.id === tracedCombo.id)) {
+      return [...base.slice(0, 3), tracedCombo];
+    }
+    return base;
+  });
+  let visibleAccounts = $derived.by(() => {
+    const base = config.accounts.slice(0, 6);
+    if (tracedAccountId && !base.some((a) => a.id === tracedAccountId)) {
+      const target = accountMap.get(tracedAccountId);
+      if (target) return [...base.slice(0, 5), target];
+    }
+    return base;
+  });
   let activeKeysCount = $derived(
     config.keys.filter(
       (k) => k.revokedAt === null && (k.expiresAt === null || k.expiresAt * 1000 > Date.now()),
     ).length,
   );
 
+  function bezier(x1: number, y1: number, x2: number, y2: number) {
+    const dx = (x2 - x1) * 0.5;
+    return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+  }
+
   function computeEdges() {
     if (!stageEl || !clientEl) return;
     const stageRect = stageEl.getBoundingClientRect();
     const scrollLeft = stageEl.scrollLeft;
+    const scrollTop = stageEl.scrollTop;
+    svgWidth = stageEl.clientWidth;
+    svgHeight = stageEl.clientHeight;
 
     const rel = (el: HTMLElement) => {
       const r = el.getBoundingClientRect();
       return {
         left: r.left - stageRect.left + scrollLeft,
         right: r.right - stageRect.left + scrollLeft,
-        cy: r.top - stageRect.top + r.height / 2,
+        cy: r.top - stageRect.top + scrollTop + r.height / 2,
       };
     };
 
     const cPos = rel(clientEl);
     const next: EdgePath[] = [];
-    const animateFlow = Boolean(livePulse || selectedLog);
+    const animateFlow = Boolean(livePulse);
 
     if (visibleCombos.length > 0) {
       for (const combo of visibleCombos) {
         const comboEl = comboEls[combo.id];
         if (!comboEl) continue;
         const mPos = rel(comboEl);
-        const isComboActive = combo.id === activeComboId || activeLog?.requestedModel === combo.id;
-        const dx = (mPos.left - cPos.right) * 0.5;
-        const dClient = `M ${cPos.right} ${cPos.cy} C ${cPos.right + dx} ${cPos.cy}, ${mPos.left - dx} ${mPos.cy}, ${mPos.left} ${mPos.cy}`;
-
-        const firstRoute = combo.routes[0];
-        const firstDead = firstRoute ? healthMap.get(firstRoute.accountId)?.health === "dead" : false;
+        const isTracedCombo = tracedCombo?.id === combo.id;
 
         next.push({
           key: `client-${combo.id}`,
-          d: dClient,
-          state: isComboActive ? (firstDead ? "fallback" : "active") : "idle",
-          animate: isComboActive && animateFlow,
+          d: bezier(cPos.right, cPos.cy, mPos.left, mPos.cy),
+          state: isTracedCombo ? tracedEdgeState : "idle",
+          animate: isTracedCombo && animateFlow && tracedEdgeState !== "dead",
         });
 
         combo.routes.forEach((route, idx) => {
           const provEl = providerEls[route.accountId];
           if (!provEl) return;
           const pPos = rel(provEl);
-          const rdx = (pPos.left - mPos.right) * 0.5;
-          const dRoute = `M ${mPos.right} ${mPos.cy} C ${mPos.right + rdx} ${mPos.cy}, ${pPos.left - rdx} ${pPos.cy}, ${pPos.left} ${pPos.cy}`;
-
-          const h = healthMap.get(route.accountId)?.health ?? "off";
-          const account = accountMap.get(route.accountId);
-          const matchesActiveProvider =
-            isComboActive &&
-            activeLog &&
-            account?.provider === activeLog.provider &&
-            route.upstreamModel === activeLog.upstreamModel;
-
-          let state: EdgePath["state"] = "idle";
-          if (h === "dead") {
-            state = "dead";
-          } else if (matchesActiveProvider) {
-            state = idx > 0 || firstDead ? "fallback" : "active";
-          } else if (isComboActive && firstDead && idx === 1 && h !== "off") {
-            state = "fallback";
-          } else if (isComboActive && idx === 0 && h !== "off") {
-            state = "active";
-          }
+          const isTracedEdge = isTracedCombo && tracedAccountId === route.accountId;
 
           next.push({
             key: `${combo.id}-${route.accountId}-${idx}`,
-            d: dRoute,
-            state,
-            animate: (state === "active" || state === "fallback") && animateFlow,
+            d: bezier(mPos.right, mPos.cy, pPos.left, pPos.cy),
+            state: isTracedEdge ? tracedEdgeState : "idle",
+            animate: isTracedEdge && animateFlow && tracedEdgeState !== "dead",
           });
         });
       }
-    } else if (directHubEl) {
-      const mPos = rel(directHubEl);
-      const dx = (mPos.left - cPos.right) * 0.5;
-      next.push({
-        key: "client-direct-hub",
-        d: `M ${cPos.right} ${cPos.cy} C ${cPos.right + dx} ${cPos.cy}, ${mPos.left - dx} ${mPos.cy}, ${mPos.left} ${mPos.cy}`,
-        state: activeLog ? "active" : "idle",
-        animate: Boolean(activeLog && animateFlow),
-      });
 
+      // Direct route (not via a combo): draw straight from Client to that provider
+      if (activeLog && !tracedCombo && tracedAccountId) {
+        const provEl = providerEls[tracedAccountId];
+        if (provEl) {
+          const pPos = rel(provEl);
+          next.push({
+            key: `direct-trace-${tracedAccountId}`,
+            d: bezier(cPos.right, cPos.cy, pPos.left, pPos.cy),
+            state: tracedEdgeState,
+            animate: animateFlow && tracedEdgeState !== "dead",
+          });
+        }
+      }
+    } else if (directHubEl) {
       if (visibleAccounts.length > 0) {
         for (const account of visibleAccounts) {
           const provEl = providerEls[account.id];
           if (!provEl) continue;
           const pPos = rel(provEl);
-          const rdx = (pPos.left - mPos.right) * 0.5;
-          const d = `M ${mPos.right} ${mPos.cy} C ${mPos.right + rdx} ${mPos.cy}, ${pPos.left - rdx} ${pPos.cy}, ${pPos.left} ${pPos.cy}`;
-          const isMatch = activeLog?.provider === account.provider;
-          const h = healthMap.get(account.id)?.health ?? "off";
+          const isTracedDirect = Boolean(activeLog && !tracedCombo && tracedAccountId === account.id);
           next.push({
             key: `direct-${account.id}`,
-            d,
-            state: h === "dead" ? "dead" : isMatch ? "active" : "idle",
-            animate: isMatch && animateFlow && h !== "dead",
+            d: bezier(cPos.right, cPos.cy, pPos.left, pPos.cy),
+            state: isTracedDirect ? tracedEdgeState : "idle",
+            animate: isTracedDirect && animateFlow && tracedEdgeState !== "dead",
           });
         }
       } else if (noProviderEl) {
         const pPos = rel(noProviderEl);
-        const rdx = (pPos.left - mPos.right) * 0.5;
         next.push({
           key: "direct-empty",
-          d: `M ${mPos.right} ${mPos.cy} C ${mPos.right + rdx} ${mPos.cy}, ${pPos.left - rdx} ${pPos.cy}, ${pPos.left} ${pPos.cy}`,
+          d: bezier(cPos.right, cPos.cy, pPos.left, pPos.cy),
           state: "idle",
           animate: false,
         });
@@ -165,12 +190,12 @@
   }
 
   $effect(() => {
-    // Recompute whenever config, selection, or pulse changes
     config;
-    activeComboId;
     activeLog;
+    tracedCombo;
+    tracedAccountId;
     livePulse;
-    tick().then(() => computeEdges());
+    tick().then(() => requestAnimationFrame(() => computeEdges()));
   });
 
   let observer: ResizeObserver | undefined;
@@ -195,7 +220,7 @@
       <h2>Routing topology</h2>
       {#if activeLog}
         <span class="topo-trace-meta">
-          {activeLog.requestedModel} → {activeLog.provider ?? "—"} ({activeLog.latencyMs}ms)
+          {activeLog.requestedModel} → {activeLog.provider ?? "—"} ({formatLatency(activeLog.latencyMs)})
         </span>
       {/if}
     </div>
@@ -206,8 +231,8 @@
     </div>
   </div>
 
-  <div class="topology-stage" bind:this={stageEl}>
-    <svg class="topology-svg" aria-hidden="true">
+  <div class="topology-stage" bind:this={stageEl} onscroll={computeEdges}>
+    <svg class="topology-svg" width={svgWidth} height={svgHeight} aria-hidden="true">
       {#each edges as edge (edge.key)}
         <g>
           <path d={edge.d} class={`topo-edge ${edge.state}`} />
@@ -220,7 +245,7 @@
 
     <div class="topo-col">
       <div class="topo-col-label">Client</div>
-      <div class="topo-node active" bind:this={clientEl}>
+      <div class={`topo-node${activeLog ? " active" : ""}`} bind:this={clientEl}>
         <div class="topo-node-head">
           <span class="topo-node-title mono">/v1/chat/completions</span>
           <span class="status-dot accent"></span>
@@ -236,28 +261,27 @@
       <div class="topo-col-label">Combos ({config.combos.length})</div>
       {#if visibleCombos.length > 0}
         {#each visibleCombos as combo (combo.id)}
-          {@const isSelected = combo.id === activeComboId}
-          {@const firstDead = combo.routes[0] && healthMap.get(combo.routes[0].accountId)?.health === "dead"}
-          <button
-            type="button"
+          {@const isTraced = tracedCombo?.id === combo.id}
+          {@const isFallback = isTraced && tracedEdgeState === "fallback"}
+          <div
             bind:this={comboEls[combo.id]}
-            class={`topo-node clickable${isSelected ? " active" : ""}${firstDead ? " fallback" : ""}`}
-            onclick={() => { selectedComboId = combo.id; }}
+            class={`topo-node${isTraced ? (isFallback ? " fallback" : " active") : ""}`}
           >
             <div class="topo-node-head">
               <span class="topo-node-title mono">{combo.id}</span>
-              <span class={`status-dot ${combo.enabled ? (firstDead ? "warn" : "ok") : ""}`}></span>
+              <span class={`status-dot ${combo.enabled ? (isFallback ? "warn" : "ok") : ""}`}></span>
             </div>
             <div class="topo-route-pills">
               {#each combo.routes as route, idx (`${route.accountId}-${idx}`)}
                 {@const acc = accountMap.get(route.accountId)}
                 {@const h = healthMap.get(route.accountId)?.health ?? "off"}
-                <span class={`topo-hop${h === "dead" ? " dead" : idx === 0 && h === "ok" ? " active" : ""}`}>
+                {@const isActiveHop = isTraced && tracedAccountId === route.accountId}
+                <span class={`topo-hop${h === "dead" ? " dead" : isActiveHop ? " active" : ""}`}>
                   {idx + 1}. {acc?.label ?? "Unknown"}
                 </span>
               {/each}
             </div>
-          </button>
+          </div>
         {/each}
       {:else}
         <div class="topo-node" bind:this={directHubEl}>
@@ -275,10 +299,10 @@
       {#if visibleAccounts.length > 0}
         {#each visibleAccounts as account (account.id)}
           {@const info = healthMap.get(account.id) ?? { health: "off" as ProviderHealth, label: "Disabled" }}
-          {@const isServing = activeLog?.provider === account.provider}
+          {@const isTraced = tracedAccountId === account.id}
           <div
             bind:this={providerEls[account.id]}
-            class={`topo-node${info.health === "dead" ? " dead" : isServing ? " active" : ""}`}
+            class={`topo-node${info.health === "dead" ? " dead" : isTraced ? (tracedEdgeState === "fallback" ? " fallback" : " active") : ""}`}
           >
             <div class="topo-node-head">
               <span class="topo-node-title">{account.label}</span>
@@ -304,7 +328,7 @@
       {#if selectedLog}
         Inspecting request {selectedLog.requestId.slice(0, 8)} ({selectedLog.requestedModel} → {selectedLog.upstreamModel ?? "—"})
       {:else}
-        Click a combo or log row to trace its route
+        Click a log row below to trace a specific request
       {/if}
     </span>
     <span class="mono">
