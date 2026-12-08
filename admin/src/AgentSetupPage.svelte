@@ -2,16 +2,19 @@
   import { ArrowRight, Copy, KeyRound, Play } from "lucide-svelte";
   import type { AdminConfig, CreatedRouterKey } from "../../src/admin/contracts";
   import { createKey } from "./api";
+  import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
   interface Props {
     config: AdminConfig;
+    header: HeaderProps;
     onReload: (notice?: string) => Promise<void>;
     onNavigateSkills: () => void;
     onNotify: (message: string) => void;
   }
 
-  let { config, onReload, onNavigateSkills, onNotify }: Props = $props();
+  let { config, header, onReload, onNavigateSkills, onNotify }: Props = $props();
 
   type ToolId = "opencode" | "cline" | "roocode" | "continue" | "aider" | "codex" | "claude";
 
@@ -41,6 +44,11 @@
   let keyError = $state("");
   let issuedKey = $state<CreatedRouterKey | null>(null);
   let copiedSecret = $state(false);
+  let issuedInputEl: HTMLInputElement | undefined = $state();
+
+  async function copyIssuedSecret(secret: string) {
+    if (await copyText(secret, issuedInputEl)) copiedSecret = true;
+  }
 
   // Test connection (uses user-provided or just-created key in memory only; never persisted)
   let testKey = $state("");
@@ -291,31 +299,32 @@
   }
 </script>
 
+<PageHeader
+  title="Agent setup"
+  description={`Configure coding tools to route through ${baseUrl}`}
+  {...header}
+>
+  {#snippet actions()}
+    <button type="button" class="button quiet" onclick={onNavigateSkills}>
+      <span>WebFetch skill</span>
+      <ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" />
+    </button>
+    <button
+      type="button"
+      class="button primary"
+      onclick={() => {
+        keyLabel = "";
+        keyError = "";
+        issuedKey = null;
+        keyModalOpen = true;
+      }}
+    >
+      <KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> Create router key
+    </button>
+  {/snippet}
+</PageHeader>
+
 <section class="workspace-section">
-  <div class="section-heading">
-    <div>
-      <h2>Agent setup</h2>
-      <p>Copy-paste configuration for coding tools using <code class="mono">{baseUrl}</code></p>
-    </div>
-    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-      <button type="button" class="button quiet" onclick={onNavigateSkills}>
-        <span>WebFetch skill</span>
-        <ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        class="button primary"
-        onclick={() => {
-          keyLabel = "";
-          keyError = "";
-          issuedKey = null;
-          keyModalOpen = true;
-        }}
-      >
-        <KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> Create router key
-      </button>
-    </div>
-  </div>
 
   <div class="setup-controls">
     <div class="field" style="min-inline-size: 240px; flex: 1;">
@@ -419,28 +428,36 @@
   <Modal
     title={issuedKey ? "Save your router key" : "Create router key"}
     description={issuedKey
-      ? "Copy this key now and store it in ANYROUTER_API_KEY. It will not be shown again."
+      ? "Copy this key now. You won't be able to see it again."
       : "Issue a Bearer key for your coding tool."}
     busy={keyBusy}
+    persistent={Boolean(issuedKey)}
     error={keyError}
-    onClose={() => { keyModalOpen = false; }}
+    onClose={() => { if (!issuedKey) keyModalOpen = false; }}
   >
     {#if issuedKey}
       <div class="editor">
         <div class="copy-row">
-          <input type="text" readonly class="key-value" value={issuedKey.secret} aria-label="Router API key" />
+          <input
+            bind:this={issuedInputEl}
+            type="text"
+            readonly
+            class="key-value"
+            value={issuedKey.secret}
+            aria-label="Router API key"
+            onfocus={(e) => e.currentTarget.select()}
+          />
           <button
             type="button"
             class="button primary"
-            onclick={() => {
-              void navigator.clipboard?.writeText(issuedKey!.secret).then(() => { copiedSecret = true; });
-            }}
+            onclick={() => { if (issuedKey) void copyIssuedSecret(issuedKey.secret); }}
           >
             <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedSecret ? "Copied" : "Copy"}
           </button>
         </div>
+        <p class="muted">Store this key in <code>ANYROUTER_API_KEY</code>. It has also been filled into the connection test field above for this session.</p>
         <div class="form-actions">
-          <button type="button" class="button" onclick={() => { keyModalOpen = false; }}>Done</button>
+          <button type="button" class="button" onclick={() => { keyModalOpen = false; issuedKey = null; }}>Done</button>
         </div>
       </div>
     {:else}

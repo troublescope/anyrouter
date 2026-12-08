@@ -1,15 +1,17 @@
 <script lang="ts">
   import type { AdminConfig, UsageLogEntry } from "../../src/admin/contracts";
   import type { AccountTestResult } from "./api";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import TopologyHero from "./TopologyHero.svelte";
 
   interface Props {
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
     livePulse: boolean;
+    header: HeaderProps;
   }
 
-  let { config, testResults, livePulse }: Props = $props();
+  let { config, testResults, livePulse, header }: Props = $props();
   let selectedLog = $state<UsageLogEntry | null>(null);
 
   function formatUsd(micros: number) {
@@ -75,6 +77,12 @@
     return "dead";
   }
 </script>
+
+<PageHeader
+  title="Control room"
+  description="Live routing topology, telemetry sparklines, and request stream"
+  {...header}
+/>
 
 <div class="dashboard-stack">
 <TopologyHero {config} {testResults} {selectedLog} {livePulse} />

@@ -5,12 +5,14 @@
     ANYROUTER_WEBFETCH_SKILL_NAME,
     renderWebFetchSkill,
   } from "../../src/skills/webfetch";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
   interface Props {
+    header: HeaderProps;
     onNotify: (message: string) => void;
   }
 
-  let { onNotify }: Props = $props();
+  let { header, onNotify }: Props = $props();
 
   let shellTab = $state<"bash" | "powershell">("bash");
   let copiedKey = $state<"" | "link" | "install" | "prompt">("");
@@ -50,13 +52,13 @@
   }
 </script>
 
+<PageHeader
+  title="Skills"
+  description="Share or install AnyRouter agent skills from this gateway"
+  {...header}
+/>
+
 <section class="workspace-section">
-  <div class="section-heading">
-    <div>
-      <h2>Skills</h2>
-      <p>Share or install AnyRouter agent skills from this gateway</p>
-    </div>
-  </div>
 
   <article class="skill-card">
     <div class="skill-card-head">

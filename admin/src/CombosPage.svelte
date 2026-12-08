@@ -4,14 +4,16 @@
   import { remove, saveCombo, type AccountTestResult } from "./api";
   import ComboModal from "./ComboModal.svelte";
   import Modal from "./Modal.svelte";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
   interface Props {
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
+    header: HeaderProps;
     onReload: (notice?: string) => Promise<void>;
   }
 
-  let { config, testResults, onReload }: Props = $props();
+  let { config, testResults, header, onReload }: Props = $props();
 
   type Panel =
     | { type: "add" }
@@ -59,12 +61,12 @@
   }
 </script>
 
-<section class="workspace-section">
-  <div class="section-heading">
-    <div>
-      <h2>Model combos</h2>
-      <p>Drag route targets to reorder fallback priority or edit targets</p>
-    </div>
+<PageHeader
+  title="Model combos"
+  description="Configure fallback aliases and drag route targets to reorder priority"
+  {...header}
+>
+  {#snippet actions()}
     <button
       type="button"
       class="button primary"
@@ -73,7 +75,10 @@
     >
       <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Create combo
     </button>
-  </div>
+  {/snippet}
+</PageHeader>
+
+<section class="workspace-section">
 
   {#if config.combos.length > 0}
     <ul class="rows">

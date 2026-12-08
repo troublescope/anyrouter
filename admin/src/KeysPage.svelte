@@ -2,14 +2,17 @@
   import { Copy, Plus } from "lucide-svelte";
   import type { AdminConfig, CreatedRouterKey, RouterKey } from "../../src/admin/contracts";
   import { createKey, remove } from "./api";
+  import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
   interface Props {
     config: AdminConfig;
+    header: HeaderProps;
     onReload: (notice?: string) => Promise<void>;
   }
 
-  let { config, onReload }: Props = $props();
+  let { config, header, onReload }: Props = $props();
 
   type Panel =
     | { type: "create" }
@@ -22,6 +25,11 @@
   let busy = $state(false);
   let error = $state("");
   let copiedSecret = $state(false);
+  let keyInputEl: HTMLInputElement | undefined = $state();
+
+  async function copyIssuedSecret(secret: string) {
+    if (await copyText(secret, keyInputEl)) copiedSecret = true;
+  }
 
   function keyStatus(k: RouterKey) {
     if (k.revokedAt !== null) return "Revoked";
@@ -84,12 +92,12 @@
   }
 </script>
 
-<section class="workspace-section">
-  <div class="section-heading">
-    <div>
-      <h2>Router keys</h2>
-      <p>Issue Bearer keys for clients calling <code>/v1</code></p>
-    </div>
+<PageHeader
+  title="Router keys"
+  description="Issue and revoke Bearer keys for /v1 clients"
+  {...header}
+>
+  {#snippet actions()}
     <button
       type="button"
       class="button primary"
@@ -102,7 +110,10 @@
     >
       <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Create key
     </button>
-  </div>
+  {/snippet}
+</PageHeader>
+
+<section class="workspace-section">
 
   {#if config.keys.length > 0}
     <ul class="rows">
@@ -161,22 +172,28 @@
     </form>
   </Modal>
 {:else if panel?.type === "issued"}
+  {@const issued = panel.created}
   <Modal
     title="Save your router key"
-    description="Copy this key now and store it somewhere safe. It will not be shown again."
-    onClose={() => { panel = null; }}
+    description="Copy this key now. You won't be able to see it again."
+    persistent={true}
+    onClose={() => {}}
   >
     <div class="editor">
       <div class="copy-row">
-        <input type="text" readonly class="key-value" value={panel.created.secret} aria-label="Router API key" />
+        <input
+          bind:this={keyInputEl}
+          type="text"
+          readonly
+          class="key-value"
+          value={issued.secret}
+          aria-label="Router API key"
+          onfocus={(e) => e.currentTarget.select()}
+        />
         <button
           type="button"
           class="button primary"
-          onclick={() => {
-            void navigator.clipboard?.writeText(panel!.type === "issued" ? panel!.created.secret : "").then(() => {
-              copiedSecret = true;
-            });
-          }}
+          onclick={() => void copyIssuedSecret(issued.secret)}
         >
           <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedSecret ? "Copied" : "Copy"}
         </button>

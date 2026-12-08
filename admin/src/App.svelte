@@ -9,7 +9,6 @@
     Layers3,
     LogOut,
     Moon,
-    RefreshCw,
     Search,
     Server,
     ShieldCheck,
@@ -25,6 +24,7 @@
   import Dashboard from "./Dashboard.svelte";
   import KeysPage from "./KeysPage.svelte";
   import ModelsPage from "./ModelsPage.svelte";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import ProvidersPage from "./ProvidersPage.svelte";
   import SkillsPage from "./SkillsPage.svelte";
   import WebFetchPage from "./WebFetchPage.svelte";
@@ -139,16 +139,13 @@
     clearTimeout(noticeTimer);
   });
 
-  const pageTitles: Record<PageId, [string, string]> = {
-    dashboard: ["Control room", "Live routing topology, telemetry sparklines, and request stream"],
-    accounts: ["Provider accounts", "Manage upstream credentials, test latency, and reset cooldowns"],
-    models: ["Discovered models", "Auto-discovered provider models cached for 5 minutes"],
-    combos: ["Model combos", "Configure fallback aliases and upstream route priority"],
-    keys: ["Router keys", "Issue and revoke Bearer keys for /v1 clients"],
-    webfetch: ["WebFetch & Search", "Firecrawl API configuration for /v1/webfetch"],
-    skills: ["Skills", "Install or share AnyRouter agent skills"],
-    setup: ["Agent setup", "Configure coding tools to route through AnyRouter"],
-  };
+  const headerProps: HeaderProps = $derived({
+    liveEnabled,
+    refreshing,
+    notice,
+    onToggleLive: () => { liveEnabled = !liveEnabled; },
+    onRefresh: () => void reload(),
+  });
 </script>
 
 <div class="shell">
@@ -242,45 +239,34 @@
   </aside>
 
   <main class="content" id="content" tabindex="-1">
-    <header class="topbar">
-      <div>
-        <h1>{pageTitles[activePage][0]}</h1>
-        <div class="topbar-sub">
-          <span>{pageTitles[activePage][1]}</span>
+    {#if !config}
+      <PageHeader
+        title="Control room"
+        description="Live routing topology, telemetry sparklines, and request stream"
+        {...headerProps}
+      />
+      {#if loadError}
+        <div class="error-panel">
+          <p role="alert">{loadError}</p>
+          <button type="button" class="button" onclick={() => void reload()}>Retry</button>
         </div>
-      </div>
-      <div class="topbar-actions">
-        <button type="button" class="live-pill" onclick={() => { liveEnabled = !liveEnabled; }}>
-          <span class={`status-dot ${liveEnabled ? "ok" : ""}`}></span>
-          <span>{liveEnabled ? "Live 5s" : "Paused"}</span>
-        </button>
-        <button type="button" class="button" disabled={refreshing} onclick={() => void reload()}>
-          <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{refreshing ? "Syncing…" : "Refresh"}</span>
-        </button>
-      </div>
-    </header>
-
-    {#if notice}
-      <p role="status" class="notice visible-notice">{notice}</p>
-    {/if}
-
-    {#if loadError}
-      <div class="error-panel">
-        <p role="alert">{loadError}</p>
-        <button type="button" class="button" onclick={() => void reload()}>Retry</button>
-      </div>
-    {/if}
-
-    {#if !config && !loadError}
-      <div class="loading">Loading control room configuration…</div>
-    {:else if config}
+      {:else}
+        <div class="loading">Loading control room configuration…</div>
+      {/if}
+    {:else}
+      {#if loadError}
+        <div class="error-panel" style="margin-block-end: 16px;">
+          <p role="alert">{loadError}</p>
+          <button type="button" class="button" onclick={() => void reload()}>Retry</button>
+        </div>
+      {/if}
       {#if activePage === "dashboard"}
-        <Dashboard {config} {testResults} {livePulse} />
+        <Dashboard {config} {testResults} {livePulse} header={headerProps} />
       {:else if activePage === "accounts"}
         <ProvidersPage
           {config}
           {testResults}
+          header={headerProps}
           refreshingModels={refreshing}
           onRefreshModels={async () => { await reload(false, { refresh: true }); showNotice("Provider model catalogs refreshed."); }}
           onTestResult={(accountId, result) => { testResults = { ...testResults, [accountId]: result }; }}
@@ -289,21 +275,23 @@
       {:else if activePage === "models"}
         <ModelsPage
           {config}
-          {refreshing}
+          header={headerProps}
+          refreshing={refreshing}
           onRefresh={async () => { await reload(false, { refresh: true }); showNotice("Model catalog refreshed from upstream."); }}
           onCopyModel={copyModel}
         />
       {:else if activePage === "combos"}
-        <CombosPage {config} {testResults} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        <CombosPage {config} {testResults} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "keys"}
-        <KeysPage {config} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        <KeysPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "webfetch"}
-        <WebFetchPage {config} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        <WebFetchPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "skills"}
-        <SkillsPage onNotify={showNotice} />
+        <SkillsPage header={headerProps} onNotify={showNotice} />
       {:else if activePage === "setup"}
         <AgentSetupPage
           {config}
+          header={headerProps}
           onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }}
           onNavigateSkills={() => { activePage = "skills"; }}
           onNotify={showNotice}

@@ -1,15 +1,17 @@
 <script lang="ts">
-  import { Copy, RefreshCw } from "lucide-svelte";
+  import { Copy } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
   interface Props {
     config: AdminConfig;
+    header: HeaderProps;
     refreshing?: boolean;
     onRefresh: () => Promise<void>;
     onCopyModel: (modelId: string) => void;
   }
 
-  let { config, refreshing = false, onRefresh, onCopyModel }: Props = $props();
+  let { config, header, refreshing = false, onRefresh, onCopyModel }: Props = $props();
 
   let filter = $state("");
   let limit = $state(50);
@@ -27,31 +29,30 @@
   }
 </script>
 
+<PageHeader
+  title="Discovered models"
+  description="Call any model directly with its provider prefix (KV cached 1h)"
+  {...header}
+  {refreshing}
+  onRefresh={() => void onRefresh()}
+>
+  {#snippet meta()}
+    {#if config.staleProviders?.length}
+      <span class="status-chip warn">Stale ({config.staleProviders.join(", ")})</span>
+    {/if}
+  {/snippet}
+  {#snippet actions()}
+    <input
+      type="search"
+      class="model-search"
+      bind:value={filter}
+      placeholder="Filter models"
+      aria-label="Filter discovered models"
+    />
+  {/snippet}
+</PageHeader>
+
 <section class="workspace-section">
-  <div class="section-heading">
-    <div>
-      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-        <h2>Discovered models</h2>
-        {#if config.staleProviders?.length}
-          <span class="status-chip warn">Stale ({config.staleProviders.join(", ")})</span>
-        {/if}
-      </div>
-      <p>Call any model directly with its provider prefix (KV cached 1h)</p>
-    </div>
-    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-      <input
-        type="search"
-        class="model-search"
-        bind:value={filter}
-        placeholder="Filter models"
-        aria-label="Filter discovered models"
-      />
-      <button type="button" class="button" disabled={refreshing} onclick={() => void onRefresh()}>
-        <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span>{refreshing ? "Refreshing…" : "Refresh"}</span>
-      </button>
-    </div>
-  </div>
 
   {#if filtered.length > 0}
     <ul class="rows model-list">

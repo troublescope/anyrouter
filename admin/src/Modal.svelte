@@ -6,24 +6,28 @@
     title: string;
     description: string;
     busy?: boolean;
+    persistent?: boolean;
     error?: string;
     onClose: () => void;
     children: Snippet;
   }
 
-  let { title, description, busy = false, error = "", onClose, children }: Props = $props();
+  let { title, description, busy = false, persistent = false, error = "", onClose, children }: Props = $props();
   let dialogEl: HTMLDialogElement | undefined = $state();
+  let unmounting = false;
+  const lockClose = $derived(busy || persistent);
 
   onMount(() => {
     dialogEl?.showModal();
     return () => {
+      unmounting = true;
       if (dialogEl?.open) dialogEl.close();
     };
   });
   const supportsClosedBy = typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype;
 
   function handleBackdropClick(event: MouseEvent) {
-    if (busy || supportsClosedBy || !dialogEl || event.target !== dialogEl) return;
+    if (lockClose || supportsClosedBy || !dialogEl || event.target !== dialogEl) return;
     const rect = dialogEl.getBoundingClientRect();
     const inside =
       rect.top <= event.clientY &&
@@ -36,22 +40,24 @@
 
 <dialog
   bind:this={dialogEl}
-  closedby={busy ? "none" : "any"}
+  closedby={lockClose ? "none" : "any"}
   onclick={handleBackdropClick}
-  onclose={onClose}
-  oncancel={(e) => { if (busy) e.preventDefault(); }}
+  onclose={() => { if (!unmounting) onClose(); }}
+  oncancel={(e) => { if (lockClose) e.preventDefault(); }}
 >
   <div class="modal-heading">
     <h1>{title}</h1>
-    <button
-      type="button"
-      class="button icon-button quiet"
-      disabled={busy}
-      aria-label="Close dialog"
-      onclick={() => dialogEl?.close()}
-    >
-      <X size={16} strokeWidth={1.5} aria-hidden="true" />
-    </button>
+    {#if !persistent}
+      <button
+        type="button"
+        class="button icon-button quiet"
+        disabled={busy}
+        aria-label="Close dialog"
+        onclick={() => dialogEl?.close()}
+      >
+        <X size={16} strokeWidth={1.5} aria-hidden="true" />
+      </button>
+    {/if}
   </div>
   <p class="muted dialog-description">{description}</p>
   {#if error}

@@ -3,13 +3,15 @@
   import type { AdminConfig } from "../../src/admin/contracts";
   import { addFirecrawlKey, clearFirecrawlKey, deleteFirecrawlKey } from "./api";
   import Modal from "./Modal.svelte";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
   interface Props {
     config: AdminConfig;
+    header: HeaderProps;
     onReload: (notice?: string) => Promise<void>;
   }
 
-  let { config, onReload }: Props = $props();
+  let { config, header, onReload }: Props = $props();
 
   let open = $state(false);
   let label = $state("");
@@ -70,35 +72,33 @@
   }
 </script>
 
-<section class="workspace-section">
-  <div class="section-heading">
-    <div>
-      <h2>WebFetch &amp; Search</h2>
-      <p>
-        Scrape and search public web pages via Firecrawl (<code>/v1/webfetch</code> and <code>search=auto</code>).
-        Multiple keys automatically rotate and fail over on rate limits or errors.
-      </p>
-    </div>
-    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-      {#if firecrawlKeys.some((k) => k.source === "encrypted")}
-        <button type="button" class="button quiet-danger" disabled={busy} onclick={() => void handleClearAll()}>
-          Clear stored keys
-        </button>
-      {/if}
-      <button
-        type="button"
-        class="button primary"
-        onclick={() => {
-          label = "";
-          apiKey = "";
-          error = "";
-          open = true;
-        }}
-      >
-        <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add Firecrawl key
+<PageHeader
+  title="WebFetch & Search"
+  description="Firecrawl API configuration for /v1/webfetch and auto search with multi-key failover"
+  {...header}
+>
+  {#snippet actions()}
+    {#if firecrawlKeys.some((k) => k.source === "encrypted")}
+      <button type="button" class="button quiet-danger" disabled={busy} onclick={() => void handleClearAll()}>
+        Clear stored keys
       </button>
-    </div>
-  </div>
+    {/if}
+    <button
+      type="button"
+      class="button primary"
+      onclick={() => {
+        label = "";
+        apiKey = "";
+        error = "";
+        open = true;
+      }}
+    >
+      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add Firecrawl key
+    </button>
+  {/snippet}
+</PageHeader>
+
+<section class="workspace-section">
 
   {#if firecrawlKeys.length > 0}
     <ul class="rows">

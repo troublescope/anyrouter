@@ -5,18 +5,20 @@
   import AccountModal from "./AccountModal.svelte";
   import ProviderModelsModal from "./ProviderModelsModal.svelte";
   import Modal from "./Modal.svelte";
+  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import { getProviderHealth, providerLabels } from "./health";
 
   interface Props {
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
+    header: HeaderProps;
     refreshingModels?: boolean;
     onRefreshModels: () => Promise<void>;
     onTestResult: (accountId: string, result: AccountTestResult) => void;
     onReload: (notice?: string) => Promise<void>;
   }
 
-  let { config, testResults, refreshingModels = false, onRefreshModels, onTestResult, onReload }: Props = $props();
+  let { config, testResults, header, refreshingModels = false, onRefreshModels, onTestResult, onReload }: Props = $props();
 
   type Panel =
     | { type: "add" }
@@ -75,22 +77,23 @@
   }
 </script>
 
+<PageHeader
+  title="Provider accounts"
+  description="Connect upstream API keys or OAuth accounts and verify latency"
+  {...header}
+>
+  {#snippet actions()}
+    <button type="button" class="button" disabled={refreshingModels} onclick={() => void onRefreshModels()}>
+      <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
+      <span>{refreshingModels ? "Refreshing…" : "Refresh models"}</span>
+    </button>
+    <button type="button" class="button primary" onclick={() => { panel = { type: "add" }; }}>
+      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add provider
+    </button>
+  {/snippet}
+</PageHeader>
+
 <section class="workspace-section">
-  <div class="section-heading">
-    <div>
-      <h2>Provider accounts</h2>
-      <p>Connect upstream API keys or OAuth accounts and verify latency</p>
-    </div>
-    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-      <button type="button" class="button" disabled={refreshingModels} onclick={() => void onRefreshModels()}>
-        <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span>{refreshingModels ? "Refreshing…" : "Refresh models"}</span>
-      </button>
-      <button type="button" class="button primary" onclick={() => { panel = { type: "add" }; }}>
-        <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add provider
-      </button>
-    </div>
-  </div>
 
   {#if config.accounts.length > 0}
     <ul class="rows">

@@ -151,6 +151,8 @@ describe("admin dashboard", () => {
     expect(await env.DB.prepare("SELECT key_hash FROM router_keys WHERE id = ?").bind(key.id).first("key_hash"))
       .toBe(await hashRouterKey(secret));
     expect((await config()).keys).toEqual([key]);
+    expect(JSON.stringify(await config())).not.toContain(secret);
+    expect(JSON.stringify(await config())).not.toContain(await hashRouterKey(secret));
     const headers = { Authorization: `Bearer ${secret}` };
     expect((await exports.default.fetch(`${origin}/v1/models`, { headers })).status).toBe(200);
     expect((await admin(`/api/keys/${key.id}`, { method: "DELETE" })).status).toBe(204);
