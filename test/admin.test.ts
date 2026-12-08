@@ -119,6 +119,22 @@ describe("admin dashboard", () => {
     expect(await favicon.text()).toContain('viewBox="0 0 64 64"');
   });
 
+  it("allows the inline theme bootstrap before CSS under the admin CSP", async () => {
+    const response = await admin("");
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    const head = html.match(/<head>([\s\S]*?)<\/head>/)?.[1] ?? "";
+    const bootstrap = /<script>([\s\S]*?)<\/script>/.exec(head);
+    if (!bootstrap) throw new Error("Expected an inline theme bootstrap in <head>");
+    expect(head.indexOf('rel="stylesheet"')).toBeGreaterThan(bootstrap.index + bootstrap[0].length);
+
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bootstrap[1]));
+    const hash = btoa(String.fromCharCode(...new Uint8Array(digest)));
+    const scriptPolicy = response.headers.get("Content-Security-Policy")?.split(";")
+      .find((directive) => directive.trim().startsWith("script-src "));
+    expect(scriptPolicy).toContain(`'sha256-${hash}'`);
+  });
+
   it("rejects cross-origin mutations even when the Access token is valid", async () => {
     const body = { label: "do not create", provider: "openai", apiKey: "fake-provider-key" };
     const response = await admin("/api/accounts", { method: "POST", body, origin: "https://other.test" });

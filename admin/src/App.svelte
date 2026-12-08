@@ -27,6 +27,9 @@
   import SkillsPage from "./SkillsPage.svelte";
   import WebFetchPage from "./WebFetchPage.svelte";
 
+  const root = document.documentElement;
+  let theme = $state<"light" | "dark">(root.dataset.theme === "dark" ? "dark" : "light");
+
   const initialCache = readAdminCache();
   let config = $state<AdminConfig | null>(initialCache ? hydrateConfigFromCache(initialCache) : null);
   let loadError = $state("");
@@ -81,25 +84,14 @@
     loadError = "Local cache cleared. Reload page to sign in again.";
   }
 
-  function setColorSchemeMeta(value: string) {
-    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
-    if (meta) meta.content = value;
-  }
-
-  function readStoredScheme(): "light" | "dark" | null {
+  function toggleTheme() {
+    theme = theme === "dark" ? "light" : "dark";
+    root.dataset.theme = theme;
     try {
-      const value = localStorage.getItem("color-scheme");
-      return value === "light" || value === "dark" ? value : null;
+      localStorage.setItem("anyrouter-theme", theme);
     } catch {
-      return null;
+      // The theme still changes for this page when storage is unavailable.
     }
-  }
-
-  function toggleColorScheme() {
-    const current = readStoredScheme() ?? "dark";
-    const target = current === "dark" ? "light" : "dark";
-    try { localStorage.setItem("color-scheme", target); } catch {}
-    setColorSchemeMeta(target);
   }
 
   function handleKeyDown(event: KeyboardEvent) {
@@ -229,10 +221,9 @@
     </nav>
 
     <div class="rail-footer-group">
-      <button type="button" class="button quiet rail-footer-btn" onclick={toggleColorScheme} title="Toggle color theme">
+      <button type="button" class="button quiet rail-footer-btn" onclick={toggleTheme} title="Toggle color theme">
         <Contrast class="rail-theme-icon" size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span class="rail-btn-label theme-label-light">Switch to light mode</span>
-        <span class="rail-btn-label theme-label-dark">Switch to dark mode</span>
+        <span class="rail-btn-label">Switch to {theme === "dark" ? "light" : "dark"} mode</span>
       </button>
       <button type="button" class="button quiet rail-footer-btn" onclick={handleLogout} title="Clear cache / Logout" aria-label="Clear cache / Logout">
         <LogOut size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Clear cache / Logout</span>

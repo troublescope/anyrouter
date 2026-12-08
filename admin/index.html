@@ -3,8 +3,23 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark light" />
-    <script>try{document.querySelector('meta[name="color-scheme"]').content=localStorage.getItem("color-scheme")??"dark"}catch{}</script>
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      {
+        let theme;
+        try {
+          theme = localStorage.getItem("anyrouter-theme");
+        } catch {
+          // Storage can be unavailable in this browser context.
+        }
+        if (theme !== "light" && theme !== "dark") {
+          theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        }
+        document.documentElement.dataset.theme = theme;
+        // Match the browser canvas before the dashboard stylesheet loads.
+        document.querySelector('meta[name="color-scheme"]').content = theme;
+      }
+    </script>
     <meta name="robots" content="noindex, nofollow" />
     <title>Control room | Anyrouter</title>
     <link rel="icon" type="image/svg+xml" href="/admin/favicon.svg" />

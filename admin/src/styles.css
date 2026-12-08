@@ -98,7 +98,7 @@
 
     --ease: cubic-bezier(0.22, 1, 0.36, 1);
 
-    /* Default to dark */
+    /* Fallback palette for browsers without light-dark(). */
     --rail: var(--rail-dark);
     --paper: var(--paper-dark);
     --surface: var(--surface-dark);
@@ -156,9 +156,7 @@
       --brand-router: light-dark(#0a6e5b, #2dd4bf);
     }
 
-    color-scheme: dark;
-    &:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
-    &:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+    color-scheme: light dark;
 
     font: 400 15px/1.5 var(--font-sans);
     color: var(--ink);
@@ -166,6 +164,9 @@
     accent-color: var(--accent);
     -webkit-font-smoothing: antialiased;
   }
+
+  :root[data-theme="dark"] { color-scheme: dark; }
+  :root[data-theme="light"] { color-scheme: light; }
 
   body { margin: 0; }
   :where(h1, h2, h3, p, ol, ul) { margin: 0; }
@@ -376,12 +377,7 @@
     transform-box: fill-box;
     transform: translateX(-50%);
   }
-  .theme-label-dark { display: none; }
-  :root:has(> head > meta[name="color-scheme"][content="light"]) {
-    .rail-theme-icon { transform: rotate(180deg); }
-    .theme-label-light { display: none; }
-    .theme-label-dark { display: inline; }
-  }
+  :root[data-theme="light"] .rail-theme-icon { transform: rotate(180deg); }
 
   .live-pill {
     display: inline-flex; align-items: center; gap: 6px;
