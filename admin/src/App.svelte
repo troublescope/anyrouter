@@ -3,15 +3,14 @@
   import {
     Activity,
     BookOpen,
+    Contrast,
     Globe,
     KeyRound,
     Layers3,
     LogOut,
-    Moon,
     Search,
     Server,
     ShieldCheck,
-    Sun,
     Wrench,
   } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
@@ -230,11 +229,12 @@
     </nav>
 
     <div class="rail-footer-group">
-      <button type="button" class="button quiet rail-theme-btn" onclick={toggleColorScheme} title="Toggle color theme" aria-label="Toggle color theme">
-        <span class="theme-to-light"><Sun size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Light mode</span></span>
-        <span class="theme-to-dark"><Moon size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Dark mode</span></span>
+      <button type="button" class="button quiet rail-footer-btn" onclick={toggleColorScheme} title="Toggle color theme">
+        <Contrast class="rail-theme-icon" size={16} strokeWidth={1.5} aria-hidden="true" />
+        <span class="rail-btn-label theme-label-light">Switch to light mode</span>
+        <span class="rail-btn-label theme-label-dark">Switch to dark mode</span>
       </button>
-      <button type="button" class="button quiet rail-theme-btn" onclick={handleLogout} title="Clear cache / Logout" aria-label="Clear cache / Logout">
+      <button type="button" class="button quiet rail-footer-btn" onclick={handleLogout} title="Clear cache / Logout" aria-label="Clear cache / Logout">
         <LogOut size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Clear cache / Logout</span>
       </button>
       <div class="rail-meta">
