@@ -43,8 +43,18 @@ export type FreePiPollResult =
   | { status: "slow_down"; interval?: number };
 
 export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
-export const startFreePiAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST" });
+export const startFreePiAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST", body: {} });
 export const pollFreePiAuth = (body: object, signal?: AbortSignal) => request<FreePiPollResult>("/freepi/poll", { method: "POST", body, signal });
+export interface AccountTestResult {
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  modelCount: number;
+  error?: string;
+}
+
 export const saveFirecrawlKey = (apiKey: string) => request<{ configured: boolean }>("/settings/firecrawl", { method: "PUT", body: { apiKey } });
 export const clearFirecrawlKey = () => request<void>("/settings/firecrawl", { method: "DELETE" });
+export const testAccount = (id: string) => request<AccountTestResult>(`/accounts/${encodeURIComponent(id)}/test`, { method: "POST", body: {} });
+export const resetAccountCooldown = (id: string) => request<{ ok: boolean }>(`/accounts/${encodeURIComponent(id)}/reset-cooldown`, { method: "POST", body: {} });
 export const remove = (resource: "accounts" | "combos" | "keys", id: string) => request<void>(`/${resource}/${encodeURIComponent(id)}`, { method: "DELETE" });

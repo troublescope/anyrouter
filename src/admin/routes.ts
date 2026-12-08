@@ -2,8 +2,12 @@ import { Hono } from "hono";
 import type { ZodType } from "zod";
 import { errorResponse } from "../api/errors";
 import { BodyLimitError, readJson } from "../api/json";
-import { encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
+import { parseProviderModelIds } from "../catalog";
+import { decryptCredential, encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
 import { FIRECRAWL_CREDENTIAL_ID } from "../firecrawl";
+import { adapters } from "../providers";
+import type { ProviderName } from "../providers/types";
+import { readProviderKeys } from "../storage";
 import { protectAdmin } from "./access";
 import type { RouterKey } from "./contracts";
 import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, updateAccountSchema, updateComboSchema } from "./schema";
@@ -129,13 +133,18 @@ admin.delete("/api/keys/:id", async (c) => {
 const FREEPI_AUTH_URL = "https://api.freepi.ai";
 
 admin.post("/api/freepi/device", async () => {
-  const res = await fetch(`${FREEPI_AUTH_URL}/auth/github/device`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ poll_secret: true }),
-    signal: AbortSignal.timeout(15_000),
-    redirect: "error",
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${FREEPI_AUTH_URL}/auth/github/device`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ poll_secret: true }),
+      signal: AbortSignal.timeout(15_000),
+      redirect: "follow",
+    });
+  } catch (error) {
+    throw new AdminError(502, "freepi_upstream_error", `Could not reach FreePi: ${error instanceof Error ? error.message : "network error"}`);
+  }
   if (!res.ok) throw new AdminError(502, "freepi_upstream_error", `FreePi device auth failed (${res.status})`);
   const device = await res.json<{
     session_id?: string; user_code?: string; verification_uri?: string; interval?: number; expires_in?: number; poll_secret?: string;
@@ -143,13 +152,18 @@ admin.post("/api/freepi/device", async () => {
   if (!device.session_id || !device.user_code || !device.verification_uri) {
     throw new AdminError(502, "freepi_upstream_error", "FreePi returned an incomplete device session");
   }
-  const consent = await fetch(`${FREEPI_AUTH_URL}/auth/consent`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ session_id: device.session_id, consent_version: "4" }),
-    signal: AbortSignal.timeout(15_000),
-    redirect: "error",
-  });
+  let consent: Response;
+  try {
+    consent = await fetch(`${FREEPI_AUTH_URL}/auth/consent`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: device.session_id, consent_version: "4" }),
+      signal: AbortSignal.timeout(15_000),
+      redirect: "follow",
+    });
+  } catch (error) {
+    throw new AdminError(502, "freepi_upstream_error", `FreePi consent request failed: ${error instanceof Error ? error.message : "network error"}`);
+  }
   if (!consent.ok) throw new AdminError(502, "freepi_upstream_error", `FreePi consent failed (${consent.status})`);
   return Response.json({
     sessionId: device.session_id,
@@ -163,13 +177,18 @@ admin.post("/api/freepi/device", async () => {
 
 admin.post("/api/freepi/poll", async (c) => {
   const { sessionId, pollSecret, accountId, label, enabled } = await parseBody(c.req.raw, freepiPollSchema);
-  const res = await fetch(`${FREEPI_AUTH_URL}/auth/token`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ session_id: sessionId, ...(pollSecret ? { poll_secret: pollSecret } : {}) }),
-    signal: AbortSignal.timeout(15_000),
-    redirect: "error",
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${FREEPI_AUTH_URL}/auth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, ...(pollSecret ? { poll_secret: pollSecret } : {}) }),
+      signal: AbortSignal.timeout(15_000),
+      redirect: "follow",
+    });
+  } catch (error) {
+    throw new AdminError(502, "freepi_upstream_error", `Could not reach FreePi token endpoint: ${error instanceof Error ? error.message : "network error"}`);
+  }
   type FreePiTokenResponse = { token?: string; status?: string; error?: string; interval?: number };
   const data = await res.json<FreePiTokenResponse>().catch((): FreePiTokenResponse => ({}));
   const status = data?.error ?? data?.status;
@@ -218,10 +237,54 @@ admin.delete("/api/settings/firecrawl", async (c) => {
   return c.body(null, 204);
 });
 
+admin.post("/api/accounts/:id/reset-cooldown", async (c) => {
+  const id = c.req.param("id");
+  const exists = await c.env.DB.prepare("SELECT id FROM provider_accounts WHERE id = ?").bind(id).first<string>("id");
+  if (!exists) return notFound("Provider account not found");
+  await c.env.ACCOUNT_COOLDOWN.getByName(id).clearCooldown();
+  return c.json({ ok: true });
+});
+
+admin.post("/api/accounts/:id/test", async (c) => {
+  const id = c.req.param("id");
+  const row = await c.env.DB.prepare(`SELECT a.id, a.provider, a.secret_ref, k.iv, k.ciphertext
+    FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
+    .bind(id).first<{ id: string; provider: ProviderName; secret_ref: string; iv: string | null; ciphertext: string | null }>();
+  if (!row) return notFound("Provider account not found");
+
+  let apiKey: string | undefined;
+  if (row.iv && row.ciphertext) {
+    apiKey = await decryptCredential(c.env.ADMIN_CREDENTIALS_KEY, id, { iv: row.iv, ciphertext: row.ciphertext });
+  } else {
+    try { apiKey = readProviderKeys(c.env.PROVIDER_API_KEYS).get(row.secret_ref); } catch {}
+  }
+  if (!apiKey) return errorResponse(400, "missing_key", "No API key is configured for this account");
+
+  const adapter = adapters[row.provider];
+  if (!adapter.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
+  const { url, headers } = adapter.models(apiKey);
+  const startedAt = Date.now();
+  try {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
+    const latencyMs = Date.now() - startedAt;
+    if (!res.ok) return c.json({ ok: false, status: res.status, latencyMs, modelCount: 0, error: `HTTP ${res.status}` });
+    const ids = parseProviderModelIds(await res.json().catch(() => ({})));
+    return c.json({ ok: true, status: res.status, latencyMs, modelCount: ids.length });
+  } catch (error) {
+    return c.json({
+      ok: false,
+      status: 502,
+      latencyMs: Date.now() - startedAt,
+      modelCount: 0,
+      error: error instanceof Error ? error.message : "Connection failed",
+    });
+  }
+});
+
 admin.onError((error) => {
   if (error instanceof AdminError) return errorResponse(error.status, error.code, error.message, { param: error.param });
   if (error.message.includes("UNIQUE constraint failed")) return errorResponse(409, "conflict", "That alias or target already exists");
   if (error.message.includes("FOREIGN KEY constraint failed")) return errorResponse(409, "stale_account", "A referenced account no longer exists. Reload the configuration and try again");
-  console.error(JSON.stringify({ message: "admin_request_failed" }));
-  return errorResponse(500, "internal_error", "Unable to save or load the admin configuration");
+  console.error(JSON.stringify({ message: "admin_request_failed", detail: error.message }));
+  return errorResponse(500, "internal_error", `Unable to save or load the admin configuration: ${error.message}`);
 });

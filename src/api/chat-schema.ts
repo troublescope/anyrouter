@@ -23,21 +23,21 @@ const toolChoice = z.union([
   z.strictObject({ type: z.literal("function"), function: z.strictObject({ name: functionName }) }),
 ]);
 const message = z.discriminatedUnion("role", [
-  z.strictObject({ role: z.enum(["user", "system", "developer"]), content }),
-  z.strictObject({
+  z.object({ role: z.enum(["user", "system", "developer"]), content }),
+  z.object({
     role: z.literal("assistant"),
     content: content.nullish(),
     refusal: z.string().nullish(),
     tool_calls: z.array(functionCall).optional(),
   }),
-  z.strictObject({ role: z.literal("tool"), content, tool_call_id: toolCallId }),
+  z.object({ role: z.literal("tool"), content, tool_call_id: toolCallId }),
 ]);
 
-export const chatSchema = z.strictObject({
+export const chatSchema = z.object({
   model: z.string().min(1).max(200),
   messages: z.array(message).min(1),
   stream: z.boolean().optional(),
-  stream_options: z.strictObject({ include_usage: z.boolean().optional() }).nullish(),
+  stream_options: z.object({ include_usage: z.boolean().optional() }).nullish(),
   tools: z.array(tool).min(1).max(128).optional(),
   tool_choice: toolChoice.optional(),
   parallel_tool_calls: z.boolean().optional(),
@@ -45,6 +45,15 @@ export const chatSchema = z.strictObject({
   max_completion_tokens: z.int().positive().optional(),
   temperature: z.number().min(0).max(2).nullish(),
   top_p: z.number().min(0).max(1).nullish(),
+  frequency_penalty: z.number().min(-2).max(2).nullish(),
+  presence_penalty: z.number().min(-2).max(2).nullish(),
+  seed: z.int().nullish(),
+  user: z.string().max(256).nullish(),
+  reasoning_effort: z.string().max(64).nullish(),
+  verbosity: z.string().max(64).nullish(),
+  response_format: z.record(z.string(), z.unknown()).nullish(),
+  store: z.boolean().nullish(),
+  metadata: z.record(z.string(), z.string()).nullish(),
   stop: z.union([z.string(), z.array(z.string()).min(1).max(4)]).nullish(),
   n: z.literal(1).nullish(),
   search: z.enum(["auto", "native", "off"]).optional(),

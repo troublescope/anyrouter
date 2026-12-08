@@ -1,5 +1,6 @@
 import type { ChatRequest } from "./api/chat-schema";
 import { errorResponse } from "./api/errors";
+import { findAutoTargets, findPrefixedTargets } from "./catalog";
 import { decryptCredential, sha256Hex } from "./credentials";
 import { FIRECRAWL_TOOLS, runFirecrawlTool } from "./firecrawl";
 import type { FirecrawlEnv } from "./firecrawl";
@@ -8,6 +9,8 @@ import { executeProvider } from "./providers/execute";
 import { UpstreamError } from "./providers/types";
 import { findTargets, readProviderKeys } from "./storage";
 import type { RouteTarget } from "./storage";
+import { extractUsageMetrics, updateUsageMetrics, writeUsageLog } from "./usage";
+import type { UpstreamUsage } from "./usage";
 
 function cooldownMs({ status, retryAfter }: UpstreamError): number {
   const fallback = status === 429 || status === 401 || status === 403 ? 60_000 :
@@ -94,10 +97,61 @@ async function runSearchLoop(
   return executeProvider(adapters[provider], { input: current, upstreamModel, created }, apiKey, signal, onStreamError);
 }
 
-export async function routeChat(env: Env, input: ChatRequest, signal: AbortSignal, requestId: string): Promise<Response> {
-  const targets = await findTargets(env.DB, input.model);
-  if (!targets) return errorResponse(404, "model_not_found", "Unknown model alias", { param: "model" });
-  if (!targets.length) return errorResponse(503, "no_provider", "No provider is enabled for this model");
+export interface RouteChatMeta {
+  routerKeyId?: string | null;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+export async function routeChat(
+  env: Env,
+  input: ChatRequest,
+  signal: AbortSignal,
+  requestId: string,
+  meta: RouteChatMeta = {},
+): Promise<Response> {
+  const startedAt = Date.now();
+  const record = (fields: {
+    accountId: string | null;
+    provider: string | null;
+    upstreamModel: string | null;
+    httpStatus: number;
+    errorCode: string | null;
+    promptTokens?: number | null;
+    completionTokens?: number | null;
+    cachedTokens?: number | null;
+    costUsdMicros?: number | null;
+  }) => {
+    const task = writeUsageLog(env.DB, {
+      requestId,
+      routerKeyId: meta.routerKeyId ?? null,
+      accountId: fields.accountId,
+      requestedModel: input.model,
+      provider: fields.provider,
+      upstreamModel: fields.upstreamModel,
+      httpStatus: fields.httpStatus,
+      errorCode: fields.errorCode,
+      streamed: Boolean(input.stream),
+      latencyMs: Date.now() - startedAt,
+      promptTokens: fields.promptTokens ?? null,
+      completionTokens: fields.completionTokens ?? null,
+      cachedTokens: fields.cachedTokens ?? null,
+      costUsdMicros: fields.costUsdMicros ?? null,
+    });
+    if (meta.waitUntil) meta.waitUntil(task);
+    else void task;
+  };
+
+  const targets = await findTargets(env.DB, input.model)
+    ?? await findPrefixedTargets(env.DB, input.model)
+    ?? await findAutoTargets(env, input.model);
+  if (!targets) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 404, errorCode: "model_not_found" });
+    return errorResponse(404, "model_not_found", "Unknown model alias", { param: "model" });
+  }
+  if (!targets.length) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 503, errorCode: "no_provider" });
+    return errorResponse(503, "no_provider", "No provider is enabled for this model");
+  }
   const orderedTargets = await orderTargetsByCacheAffinity(targets, input);
 
   let keys: ReadonlyMap<string, string> = new Map();
@@ -156,12 +210,36 @@ export async function routeChat(env: Env, input: ChatRequest, signal: AbortSigna
 
     attempted = true;
     try {
-      if (input.search === "auto" && !input.stream) {
-        return await runSearchLoop(env as FirecrawlEnv, target.provider, target.upstream_model, input, created, apiKey, signal,
-          async (error) => { await recordFailure(error, "stream"); });
-      }
-      return await executeProvider(adapters[target.provider], { input, upstreamModel: target.upstream_model, created },
-        apiKey, signal, async (error) => { await recordFailure(error, "stream"); });
+      const onStreamUsage = (usage: UpstreamUsage) => {
+        const task = updateUsageMetrics(
+          env.DB,
+          requestId,
+          extractUsageMetrics(usage, target.upstream_model),
+          Date.now() - startedAt,
+        );
+        if (meta.waitUntil) meta.waitUntil(task);
+        else void task;
+      };
+      const response = input.search === "auto" && !input.stream
+        ? await runSearchLoop(env as FirecrawlEnv, target.provider, target.upstream_model, input, created, apiKey, signal,
+          async (error) => { await recordFailure(error, "stream"); })
+        : await executeProvider(adapters[target.provider], { input, upstreamModel: target.upstream_model, created },
+          apiKey, signal, async (error) => { await recordFailure(error, "stream"); }, onStreamUsage);
+      const metrics = !input.stream
+        ? extractUsageMetrics(
+          (await response.clone().json<{ usage?: UpstreamUsage }>().catch(() => null))?.usage,
+          target.upstream_model,
+        )
+        : { promptTokens: null, completionTokens: null, cachedTokens: null, costUsdMicros: null };
+      record({
+        accountId: target.account_id,
+        provider: target.provider,
+        upstreamModel: target.upstream_model,
+        httpStatus: response.status,
+        errorCode: null,
+        ...metrics,
+      });
+      return response;
     } catch (error) {
       if (signal.aborted) return clientDisconnected();
       const failure = error instanceof UpstreamError ? error : new UpstreamError();
@@ -175,14 +253,21 @@ export async function routeChat(env: Env, input: ChatRequest, signal: AbortSigna
     ? { "Retry-After": String(Math.max(1, Math.ceil((earliest - Date.now()) / 1000))) }
     : undefined;
   if (failures.length && failures.every((status) => status === 429)) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 429, errorCode: "rate_limit_exceeded" });
     return errorResponse(429, "rate_limit_exceeded", "All available providers are rate limited", { headers });
   }
-  if (!attempted) return errorResponse(503, "no_provider", "No provider is currently available", { headers });
+  if (!attempted) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 503, errorCode: "no_provider" });
+    return errorResponse(503, "no_provider", "No provider is currently available", { headers });
+  }
   if (failures.every((status) => status === 400 || status === 413 || status === 422)) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 400, errorCode: "provider_rejected_request" });
     return errorResponse(400, "provider_rejected_request", "No provider accepted these chat parameters");
   }
   if (failures.every((status) => status === 504)) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 504, errorCode: "upstream_timeout" });
     return errorResponse(504, "upstream_timeout", "Upstream requests timed out", { headers });
   }
+  record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 502, errorCode: "upstream_unavailable" });
   return errorResponse(502, "upstream_unavailable", "No provider completed the request", { headers });
 }

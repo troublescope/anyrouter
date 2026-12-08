@@ -1,4 +1,5 @@
 import { readJson } from "../api/json";
+import type { UpstreamUsage } from "../usage";
 import { normalizeStream } from "./sse";
 import { UpstreamError } from "./types";
 import type { ProviderAdapter, ProviderCall } from "./types";
@@ -18,6 +19,7 @@ export async function executeProvider(
   apiKey: string,
   clientSignal: AbortSignal,
   notifyFailure: (error: UpstreamError) => Promise<void>,
+  onUsage?: (usage: UpstreamUsage) => void,
 ): Promise<Response> {
   const controller = new AbortController();
   const signals = [clientSignal, controller.signal];
@@ -44,11 +46,12 @@ export async function executeProvider(
       const failure = upstreamError(error, signal);
       await notifyFailure(failure);
       return failure;
-    });
+    }, onUsage);
     return new Response(stream, {
       headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform" },
     });
   } catch (error) {
+    console.error(JSON.stringify({ message: "upstream_execute_error", detail: error instanceof Error ? error.message : String(error) }));
     const failure = upstreamError(error, signal);
     controller.abort(); // also discards bodies of unsuccessful upstream responses
     throw failure;

@@ -248,6 +248,16 @@
   .device-auth-steps a { color: var(--accent-text); font-weight: 600; }
   .device-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem; }
   .device-code-row code { padding: 0.2rem 0.45rem; border-radius: 0.28rem; background: var(--surface); border: 1px solid var(--line); font-size: 1.05rem; letter-spacing: 0.08em; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.85rem; margin-block-start: 1.4rem; }
+  .stat-card { display: grid; gap: 0.25rem; padding: 0.9rem 1rem; background: var(--surface); border: 1px solid var(--line); border-radius: 0.52rem; }
+  .stat-label { color: var(--muted); font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+  .stat-value { font-size: 1.45rem; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+  .refresh-btn { justify-self: start; margin-block-start: 0.2rem; min-block-size: 2.1rem; padding: 0.25rem 0.6rem; font-size: 0.78rem; }
+  .badge.warn { background: var(--danger-bg); color: var(--danger-bg-ink); }
+  .model-search { box-sizing: border-box; min-inline-size: min(100%, 17rem); min-block-size: 2.6rem; padding: 0.4rem 0.7rem; border: 1px solid var(--control-border); border-radius: 0.38rem; background: var(--surface); color: var(--ink); font-size: 0.9rem; }
+  .model-list { max-block-size: 22rem; overflow: auto; }
+  .model-row { grid-template-columns: minmax(0, 1fr) auto; padding-block: 0.65rem; }
+  .model-more { margin-block-start: 0.5rem; }
   @media (pointer: coarse) { .button, .rail nav a, .theme-toggle, .choice label { min-block-size: 3rem; } }
   @media (forced-colors: active) {
     .badge, .priority, .notice.visible-notice { border: 1px solid CanvasText; }

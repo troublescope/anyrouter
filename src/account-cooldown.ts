@@ -24,4 +24,8 @@ export class AccountCooldown extends DurableObject<Env> {
       ON CONFLICT (id) DO UPDATE SET until_ms = excluded.until_ms, status = excluded.status
       WHERE excluded.until_ms > cooldown.until_ms`, untilMs, status);
   }
+
+  clearCooldown(): void {
+    this.ctx.storage.sql.exec("DELETE FROM cooldown WHERE id = 1");
+  }
 }

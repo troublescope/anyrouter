@@ -1,6 +1,7 @@
 import { EventSourceParserStream } from "eventsource-parser/stream";
 import { errorBody } from "../api/errors";
-import { UpstreamError } from "./types";
+import type { UpstreamUsage } from "../usage";
+import { isRecord, UpstreamError } from "./types";
 import type { EventMapper, StreamPacket } from "./types";
 
 const encoder = new TextEncoder();
@@ -11,11 +12,13 @@ export async function normalizeStream(
   mapEvent: EventMapper,
   clientSignal: AbortSignal,
   onFailure: (error: unknown) => Promise<UpstreamError>,
+  onUsage?: (usage: UpstreamUsage) => void,
 ): Promise<ReadableStream<Uint8Array>> {
   const reader = body.pipeThrough(new TextDecoderStream("utf-8", { fatal: true }))
     .pipeThrough(new EventSourceParserStream({ maxBufferSize: MAX_SSE_BUFFER })).getReader();
   let released = false;
   let cancelled = false;
+  let lastUsage: UpstreamUsage | undefined;
 
   async function release() {
     if (released) return;
@@ -48,9 +51,13 @@ export async function normalizeStream(
         const packet = first ?? await readPacket();
         first = undefined;
         if (cancelled) return;
+        for (const chunk of packet.chunks) {
+          if (isRecord(chunk) && isRecord(chunk.usage)) lastUsage = chunk.usage as UpstreamUsage;
+        }
         const data = packet.chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("");
         controller.enqueue(encoder.encode(data + (packet.done ? "data: [DONE]\n\n" : "")));
         if (packet.done) {
+          if (lastUsage) onUsage?.(lastUsage);
           controller.close();
           await release();
         }

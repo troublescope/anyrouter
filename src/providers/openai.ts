@@ -1,15 +1,25 @@
 import { checkPayloadError, isRecord, UpstreamError } from "./types";
 import type { ProviderAdapter } from "./types";
 
-export function createOpenAICompatibleAdapter(url: string): ProviderAdapter {
+export function createOpenAICompatibleAdapter(
+  url: string,
+  modelsUrl = url.replace(/\/chat\/completions$/, "/models"),
+): ProviderAdapter {
   return {
     request({ input, upstreamModel }, apiKey) {
       const { search: _search, ...body } = input;
+      const streamOptions = body.stream && body.stream_options === undefined
+        ? { stream_options: { include_usage: true } }
+        : {};
       return {
         url,
         headers: { Authorization: `Bearer ${apiKey}` },
-        body: { ...body, model: upstreamModel },
+        body: { ...body, ...streamOptions, model: upstreamModel },
       };
+    },
+
+    models(apiKey) {
+      return { url: modelsUrl, headers: { Authorization: `Bearer ${apiKey}` } };
     },
 
     completion(body, { input }) {
@@ -42,7 +52,10 @@ export const openai = createOpenAICompatibleAdapter("https://api.openai.com/v1/c
 export const openrouter = createOpenAICompatibleAdapter("https://openrouter.ai/api/v1/chat/completions");
 export const agentrouter = createOpenAICompatibleAdapter("https://agentrouter.org/v1/chat/completions");
 export const opencode = createOpenAICompatibleAdapter("https://opencode.ai/zen/v1/chat/completions");
-export const freepi = createOpenAICompatibleAdapter("https://api.freepi.ai/v1/chat/completions");
+export const freepi = createOpenAICompatibleAdapter(
+  "https://api.freepi.ai/v1/chat/completions",
+  "https://api.freepi.ai/client-version",
+);
 export const fortytwo = createOpenAICompatibleAdapter("https://api.fortytwo.network/v1/chat/completions");
 export const megaseek = createOpenAICompatibleAdapter("https://api.megaseek.dev/v1/chat/completions");
 export const nvidia = createOpenAICompatibleAdapter("https://integrate.api.nvidia.com/v1/chat/completions");

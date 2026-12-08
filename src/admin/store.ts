@@ -1,4 +1,5 @@
-import type { AdminConfig, Combo, ProviderAccount } from "./contracts";
+import type { AdminConfig, Combo, ProviderAccount, UsageLogEntry, UsageSummary } from "./contracts";
+import { discoverPrefixedModels } from "../catalog";
 import type { EncryptedCredential } from "../credentials";
 import { FIRECRAWL_SETTING_KEY, hasFirecrawlKey } from "../firecrawl";
 import type { FirecrawlEnv } from "../firecrawl";
@@ -13,7 +14,7 @@ type AccountRow = Omit<ProviderAccount, "enabled" | "credentialSource"> & {
 export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt`;
 
 export async function listAdminConfig(env: Env): Promise<AdminConfig> {
-  const [accounts, combos, routes, keys, firecrawlConfigured] = await Promise.all([
+  const [accounts, combos, routes, keys, firecrawlConfigured, summaryRow, logRows, discovered] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
       k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
@@ -22,7 +23,32 @@ export async function listAdminConfig(env: Env): Promise<AdminConfig> {
       FROM model_routes ORDER BY model_id, priority`).all<Combo["routes"][number] & { model_id: string }>(),
     env.DB.prepare(`SELECT ${keyFields} FROM router_keys ORDER BY created_at DESC, id`).all<AdminConfig["keys"][number]>(),
     hasFirecrawlKey(env as FirecrawlEnv),
+    env.DB.prepare(`SELECT COUNT(*) AS totalRequests,
+      SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS successRequests,
+      COALESCE(AVG(latency_ms), 0) AS avgLatencyMs,
+      COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0) AS totalTokens,
+      COALESCE(SUM(COALESCE(cached_tokens, 0)), 0) AS cachedTokens,
+      COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) AS promptTokens,
+      COALESCE(SUM(COALESCE(cost_usd_micros, 0)), 0) AS totalCostUsdMicros
+      FROM usage_logs`).first<{
+      totalRequests: number; successRequests: number | null; avgLatencyMs: number;
+      totalTokens: number; cachedTokens: number; promptTokens: number; totalCostUsdMicros: number;
+    }>().catch(() => null),
+    env.DB.prepare(`SELECT request_id AS requestId, requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
+      http_status AS httpStatus, error_code AS errorCode, streamed, latency_ms AS latencyMs,
+      prompt_tokens AS promptTokens, completion_tokens AS completionTokens, cached_tokens AS cachedTokens,
+      cost_usd_micros AS costUsdMicros, created_at AS createdAt
+      FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>()
+      .catch(() => ({ results: [] })),
+    discoverPrefixedModels(env).catch(() => []),
   ]);
+  const cooldowns = await Promise.all(accounts.results.map(async ({ id }) => {
+    try {
+      return await env.ACCOUNT_COOLDOWN.getByName(id).getCooldown();
+    } catch {
+      return null;
+    }
+  }));
   let legacy: ReadonlyMap<string, string> = new Map();
   try {
     legacy = readProviderKeys(env.PROVIDER_API_KEYS);
@@ -31,14 +57,28 @@ export async function listAdminConfig(env: Env): Promise<AdminConfig> {
   }
   const byModel = new Map<string, Combo>(combos.results.map(({ id, enabled }) => [id, { id, enabled: enabled === 1, routes: [] }]));
   for (const { model_id, accountId, upstreamModel } of routes.results) byModel.get(model_id)?.routes.push({ accountId, upstreamModel });
+  const usageSummary: UsageSummary = {
+    totalRequests: summaryRow?.totalRequests ?? 0,
+    successRequests: summaryRow?.successRequests ?? 0,
+    avgLatencyMs: Math.round(summaryRow?.avgLatencyMs ?? 0),
+    totalTokens: summaryRow?.totalTokens ?? 0,
+    cachedTokens: summaryRow?.cachedTokens ?? 0,
+    promptTokens: summaryRow?.promptTokens ?? 0,
+    totalCostUsdMicros: summaryRow?.totalCostUsdMicros ?? 0,
+  };
   return {
-    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted }) => ({
+    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted }, index) => ({
       id, label, provider, enabled: enabled === 1,
       credentialSource: encrypted ? "encrypted" : legacy.has(secret_ref) ? "worker-secret" : "missing",
+      cooldownUntilMs: cooldowns[index]?.until_ms ?? null,
+      cooldownStatus: cooldowns[index]?.status ?? null,
     })),
     combos: [...byModel.values()],
     keys: keys.results,
     firecrawlConfigured,
+    usageSummary,
+    recentLogs: logRows.results.map((row) => ({ ...row, streamed: row.streamed === 1 })),
+    discoveredModels: discovered.map((item) => item.id),
   };
 }
 

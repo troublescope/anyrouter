@@ -12,7 +12,7 @@ import { findRouterKey, listModels } from "./storage";
 export { AccountCooldown } from "./account-cooldown";
 
 const MAX_CHAT_BYTES = 1024 * 1024;
-const app = new Hono<{ Bindings: Env; Variables: { requestId: string } }>();
+const app = new Hono<{ Bindings: Env; Variables: { requestId: string; routerKeyId: string | null } }>();
 
 app.use("*", async (c, next) => {
   const requestId = crypto.randomUUID();
@@ -23,15 +23,17 @@ app.use("*", async (c, next) => {
 });
 
 app.use("/v1/*", async (c, next) => {
-  if (!await findRouterKey(c.env.DB, c.req.header("Authorization"))) {
+  const keyId = await findRouterKey(c.env.DB, c.req.header("Authorization"));
+  if (!keyId) {
     return errorResponse(401, "invalid_api_key", "Missing or invalid router API key", {
       headers: { "WWW-Authenticate": 'Bearer realm="anyrouter"' },
     });
   }
+  c.set("routerKeyId", keyId);
   await next();
 });
 
-app.get("/v1/models", async (c) => c.json({ object: "list", data: await listModels(c.env.DB) }));
+app.get("/v1/models", async (c) => c.json({ object: "list", data: await listModels(c.env) }));
 
 app.post("/v1/chat/completions", async (c) => {
   let body: unknown;
@@ -61,7 +63,12 @@ app.post("/v1/chat/completions", async (c) => {
       return errorResponse(503, "firecrawl_not_configured", "Configure Firecrawl API key in the admin dashboard before using search=auto");
     }
   }
-  return routeChat(c.env, result.data, c.req.raw.signal, c.var.requestId);
+  return routeChat(c.env, result.data, c.req.raw.signal, c.var.requestId, {
+    routerKeyId: c.var.routerKeyId ?? null,
+    waitUntil: (promise) => {
+      try { c.executionCtx.waitUntil(promise); } catch {}
+    },
+  });
 });
 
 app.post("/v1/webfetch", async (c) => {

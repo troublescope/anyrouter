@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, GitBranch, Globe, KeyRound, Layers3, Moon, Plus, Server, ShieldCheck, Sun } from "lucide-react";
+import { Activity, ArrowRight, Copy, GitBranch, Globe, KeyRound, Layers3, Moon, Plus, RefreshCw, Search, Server, ShieldCheck, Sun } from "lucide-react";
 import type { ReactNode } from "react";
 import type { AdminConfig, Combo, CreatedRouterKey, ProviderAccount, RouterKey } from "../../src/admin/contracts";
-import { clearFirecrawlKey, createKey, loadConfig, remove, saveAccount, saveCombo, saveFirecrawlKey } from "./api";
+import { clearFirecrawlKey, createKey, loadConfig, remove, resetAccountCooldown, saveAccount, saveCombo, saveFirecrawlKey, testAccount } from "./api";
+import type { AccountTestResult } from "./api";
 import { AccountEditor, ComboEditor, FirecrawlEditor, KeyEditor, Modal, RevealKey, providerName } from "./editors";
 
 type Resource = "accounts" | "combos" | "keys";
@@ -15,6 +16,10 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: 
 
 function message(error: unknown) { return error instanceof Error ? error.message : "Something went wrong. Try again."; }
 function formatDate(value: number) { return dateFormat.format(value * 1000); }
+function formatUsd(micros: number) {
+  const usd = micros / 1_000_000;
+  return usd > 0 && usd < 0.01 ? `$${usd.toFixed(5)}` : `$${usd.toFixed(2)}`;
+}
 function keyStatus(key: RouterKey) {
   if (key.revokedAt !== null) return "Revoked";
   return key.expiresAt !== null && key.expiresAt * 1000 <= Date.now() ? "Expired" : "Active";
@@ -34,15 +39,26 @@ function Section({ id, title, description, add, onAdd, disabled, children }: {
   </section>;
 }
 
-function RowButtons({ name, onEdit, onDelete }: { name: string; onEdit: () => void; onDelete: () => void }) {
+function RowButtons({ name, extra, onEdit, onDelete }: { name: string; extra?: ReactNode; onEdit: () => void; onDelete: () => void }) {
   return <div className="row-actions">
+    {extra}
     <button type="button" className="button" aria-label={`Edit ${name}`} onClick={onEdit}>Edit</button>
     <button type="button" className="button quiet-danger" aria-label={`Delete ${name}`} onClick={onDelete}>Delete</button>
   </div>;
 }
 
-function Status({ active, children }: { active: boolean; children: ReactNode }) {
-  return <span className={`badge${active ? " active" : ""}`}>{children}</span>;
+function Status({ active, warn, children }: { active: boolean; warn?: boolean; children: ReactNode }) {
+  return <span className={`badge${active ? " active" : warn ? " warn" : ""}`}>{children}</span>;
+}
+
+function accountState(account: ProviderAccount) {
+  if (!account.enabled) return { label: "Disabled", active: false, warn: false };
+  if (account.credentialSource === "missing") return { label: "No key", active: false, warn: true };
+  if (account.cooldownUntilMs && account.cooldownUntilMs > Date.now()) {
+    const sec = Math.max(1, Math.ceil((account.cooldownUntilMs - Date.now()) / 1000));
+    return { label: `Cooldown ${account.cooldownStatus ?? ""} (${sec}s)`.trim(), active: false, warn: true };
+  }
+  return { label: "Connected", active: true, warn: false };
 }
 
 function panelInfo(panel: Panel): [string, string] {
@@ -93,6 +109,10 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState("");
   const [notice, setNotice] = useState("");
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, AccountTestResult>>({});
+  const [modelFilter, setModelFilter] = useState("");
+  const [copiedModel, setCopiedModel] = useState("");
 
   const reload = useCallback(async (signal?: AbortSignal) => {
     setLoadError("");
@@ -131,8 +151,45 @@ export function App() {
     finally { setBusy(false); }
   }
 
+  async function runAccountTest(accountId: string) {
+    if (testingId) return;
+    setTestingId(accountId);
+    try {
+      const result = await testAccount(accountId);
+      setTestResults((prev) => ({ ...prev, [accountId]: result }));
+    } catch (error) {
+      setTestResults((prev) => ({
+        ...prev,
+        [accountId]: { ok: false, status: 500, latencyMs: 0, modelCount: 0, error: message(error) },
+      }));
+    } finally {
+      setTestingId(null);
+    }
+  }
+
+  async function clearCooldown(accountId: string) {
+    try {
+      await resetAccountCooldown(accountId);
+      setNotice("Account cooldown cleared.");
+      await reload();
+    } catch (error) {
+      setLoadError(message(error));
+    }
+  }
+
   const accountLabels = new Map(config?.accounts.map(({ id, label }) => [id, label]));
   const [title, description] = panel ? panelInfo(panel) : ["", ""];
+  const connectedCount = config?.accounts.filter((a) => accountState(a).active).length ?? 0;
+  const cooldownCount = config?.accounts.filter((a) => a.cooldownUntilMs && a.cooldownUntilMs > Date.now()).length ?? 0;
+  const successRate = config?.usageSummary.totalRequests
+    ? Math.round((config.usageSummary.successRequests / config.usageSummary.totalRequests) * 100)
+    : 100;
+  const cacheHitRate = config?.usageSummary.promptTokens
+    ? Math.round((config.usageSummary.cachedTokens / config.usageSummary.promptTokens) * 100)
+    : 0;
+  const filteredModels = (config?.discoveredModels ?? []).filter((id) =>
+    !modelFilter.trim() || id.toLowerCase().includes(modelFilter.trim().toLowerCase()),
+  );
 
   return <div className="shell">
     <a className="skip-link" href="#content">Skip to content</a>
@@ -141,9 +198,11 @@ export function App() {
       <nav aria-label="Administration">
         <ul role="list">
           <li><a href="#accounts"><Server aria-hidden="true" size={18} /> Providers</a></li>
+          <li><a href="#models"><Search aria-hidden="true" size={18} /> Models</a></li>
           <li><a href="#combos"><Layers3 aria-hidden="true" size={18} /> Model combos</a></li>
           <li><a href="#keys"><KeyRound aria-hidden="true" size={18} /> Router keys</a></li>
           <li><a href="#webfetch"><Globe aria-hidden="true" size={18} /> WebFetch</a></li>
+          <li><a href="#logs"><Activity aria-hidden="true" size={18} /> Activity</a></li>
         </ul>
       </nav>
       <div className="rail-actions">
@@ -174,14 +233,72 @@ export function App() {
         <button className="button" type="button" onClick={() => void reload()}>Reload configuration</button></div>}
       {!config && !loadError && <div className="loading"><label htmlFor="configuration-progress">Loading configuration</label><progress id="configuration-progress" /></div>}
       {config && <>
+        <section className="stats-grid" aria-label="Gateway status">
+          <div className="stat-card">
+            <span className="stat-label">Providers online</span>
+            <strong className="stat-value">{connectedCount} / {config.accounts.length}</strong>
+            <span className="hint">{cooldownCount ? `${cooldownCount} cooling down` : "All active ready"}</span>
+          </div>
+          <div className="stat-card">
+            <span className="stat-label">Auto models</span>
+            <strong className="stat-value">{config.discoveredModels.length}</strong>
+            <span className="hint">Prefixed &lt;provider&gt;/&lt;model&gt;</span>
+          </div>
+          <div className="stat-card">
+            <span className="stat-label">Requests</span>
+            <strong className="stat-value">{config.usageSummary.totalRequests}</strong>
+            <span className="hint">{successRate}% ok · {config.usageSummary.avgLatencyMs}ms avg</span>
+          </div>
+          <div className="stat-card">
+            <span className="stat-label">Est. spend &amp; cache</span>
+            <strong className="stat-value">{formatUsd(config.usageSummary.totalCostUsdMicros)}</strong>
+            <span className="hint">{config.usageSummary.cachedTokens.toLocaleString()} cached ({cacheHitRate}%)</span>
+            <button type="button" className="button refresh-btn" onClick={() => void reload()}>
+              <RefreshCw size={14} aria-hidden="true" /> Refresh
+            </button>
+          </div>
+        </section>
         <Section id="accounts" title="Provider accounts" description="Connect your provider API keys or tokens." add="Add account" onAdd={() => open({ type: "account" })}>
-          {config.accounts.length ? <ul className="rows" role="list">{config.accounts.map((account) => <li key={account.id} className="row">
-            <div className="row-content"><h3>{account.label}</h3><p>{providerName[account.provider]} <span className="meta-divider" /> {credentialLabel[account.credentialSource]}</p></div>
-            <Status active={account.enabled}>{account.enabled ? "Enabled" : "Disabled"}</Status>
-            <RowButtons name={account.label} onEdit={() => open({ type: "account", account })}
-              onDelete={() => open({ type: "remove", resource: "accounts", id: account.id, name: account.label })} />
-          </li>)}</ul> : <Empty>Add a provider account before creating your first model combo.</Empty>}
+          {config.accounts.length ? <ul className="rows" role="list">{config.accounts.map((account) => {
+            const state = accountState(account);
+            const probe = testResults[account.id];
+            const isCooling = Boolean(account.cooldownUntilMs && account.cooldownUntilMs > Date.now());
+            return <li key={account.id} className="row">
+              <div className="row-content"><h3>{account.label}</h3>
+                <p>{providerName[account.provider]} <span className="meta-divider" /> {credentialLabel[account.credentialSource]}
+                  {probe && <> <span className="meta-divider" /> {probe.ok ? `OK · ${probe.latencyMs}ms · ${probe.modelCount} models` : `Error: ${probe.error ?? `HTTP ${probe.status}`}`}</>}
+                </p></div>
+              <Status active={state.active} warn={state.warn}>{state.label}</Status>
+              <RowButtons name={account.label}
+                extra={<>
+                  <button type="button" className="button" disabled={testingId === account.id} onClick={() => void runAccountTest(account.id)}>
+                    {testingId === account.id ? "Testing…" : "Test"}
+                  </button>
+                  {isCooling && <button type="button" className="button" onClick={() => void clearCooldown(account.id)}>Reset</button>}
+                </>}
+                onEdit={() => open({ type: "account", account })}
+                onDelete={() => open({ type: "remove", resource: "accounts", id: account.id, name: account.label })} />
+            </li>;
+          })}</ul> : <Empty>Add a provider account before creating your first model combo.</Empty>}
         </Section>
+        <section className="workspace-section" id="models">
+          <div className="section-heading">
+            <div><h2>Discovered models</h2><p>Call any model directly with its provider prefix (cached 5m).</p></div>
+            <input type="search" className="model-search" placeholder="Filter models (e.g. freepi/, :free)…"
+              value={modelFilter} onChange={(event) => setModelFilter(event.target.value)} aria-label="Filter discovered models" />
+          </div>
+          {filteredModels.length ? <ul className="rows model-list" role="list">
+            {filteredModels.slice(0, 30).map((modelId) => <li key={modelId} className="row model-row">
+              <div className="row-content"><code>{modelId}</code></div>
+              <div className="row-actions">
+                <button type="button" className="button" onClick={() => {
+                  void navigator.clipboard?.writeText(modelId).then(() => setCopiedModel(modelId)).catch(() => {});
+                }}><Copy size={14} aria-hidden="true" /> {copiedModel === modelId ? "Copied" : "Copy"}</button>
+              </div>
+            </li>)}
+          </ul> : <Empty>{config.discoveredModels.length ? "No models match your filter." : "Connect an enabled provider to auto-discover models."}</Empty>}
+          {filteredModels.length > 30 && <p className="hint model-more">Showing 30 of {filteredModels.length} matching models. Narrow your filter to see others.</p>}
+        </section>
         <Section id="combos" title="Model combos" description="One model alias can try multiple upstream targets in order." add="Create combo"
           onAdd={() => open({ type: "combo" })} disabled={!config.accounts.length}>
           {config.combos.length ? <ul className="rows" role="list">{config.combos.map((combo) => <li key={combo.id} className="row combo-row">
@@ -223,6 +340,25 @@ export function App() {
             </li>
           </ul>
         </Section>
+        <section className="workspace-section" id="logs">
+          <div className="section-heading">
+            <div><h2>Recent activity</h2><p>Latest chat completion requests routed through the gateway.</p></div>
+          </div>
+          {config.recentLogs.length ? <ul className="rows" role="list">
+            {config.recentLogs.map((entry) => <li key={entry.requestId} className="row">
+              <div className="row-content">
+                <h3><code>{entry.requestedModel}</code></h3>
+                <p>{entry.provider ?? "—"} <span className="meta-divider" /> {entry.latencyMs}ms
+                  {(entry.promptTokens !== null || entry.completionTokens !== null) && <> <span className="meta-divider" /> {(entry.promptTokens ?? 0) + (entry.completionTokens ?? 0)} tok</>}
+                  {entry.cachedTokens ? <> <span className="meta-divider" /> {entry.cachedTokens} cached</> : null}
+                  {entry.costUsdMicros !== null && <> <span className="meta-divider" /> {formatUsd(entry.costUsdMicros)}</>}
+                  {entry.errorCode && <> <span className="meta-divider" /> {entry.errorCode}</>}
+                </p>
+              </div>
+              <Status active={entry.httpStatus >= 200 && entry.httpStatus < 300} warn={entry.httpStatus >= 400}>HTTP {entry.httpStatus}</Status>
+            </li>)}
+          </ul> : <Empty>No chat requests logged yet.</Empty>}
+        </section>
       </>}
       <footer className="page-footer">OpenAI-compatible API <code>{window.location.origin}/v1</code></footer>
     </main>

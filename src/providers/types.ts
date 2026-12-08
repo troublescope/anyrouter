@@ -18,6 +18,7 @@ export type EventMapper = (event: EventSourceMessage) => StreamPacket | undefine
 
 export interface ProviderAdapter {
   request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };
+  models?(apiKey: string): { url: string; headers: HeadersInit };
   completion(body: unknown, call: ProviderCall): object;
   stream(call: ProviderCall): EventMapper;
 }

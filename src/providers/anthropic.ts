@@ -206,6 +206,13 @@ function streamAnthropic({ input, created }: ProviderCall): EventMapper {
 }
 
 export const anthropic: ProviderAdapter = {
+  models(apiKey) {
+    return {
+      url: "https://api.anthropic.com/v1/models",
+      headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
+    };
+  },
+
   request({ input, upstreamModel }, apiKey) {
     if (input.temperature != null && input.temperature > 1) throw new UpstreamError(400);
     const conversation = convertMessages(input);

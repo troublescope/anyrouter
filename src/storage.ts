@@ -1,3 +1,4 @@
+import { discoverPrefixedModels } from "./catalog";
 import { hashRouterKey } from "./credentials";
 import type { EncryptedCredential } from "./credentials";
 import type { ProviderName } from "./providers/types";
@@ -24,13 +25,22 @@ export async function findRouterKey(db: D1Database, authorization: string | unde
     .bind(hash).first<string>("id");
 }
 
-export async function listModels(db: D1Database) {
-  const { results } = await db.prepare(`SELECT m.id, m.created_at AS created FROM models m
-    WHERE m.enabled = 1 AND EXISTS (
-      SELECT 1 FROM model_routes r JOIN provider_accounts a ON a.id = r.account_id
-      WHERE r.model_id = m.id AND a.enabled = 1
-    ) ORDER BY m.id`).all<{ id: string; created: number }>();
-  return results.map((model) => ({ ...model, object: "model", owned_by: "anyrouter" }));
+export async function listModels(env: Env) {
+  const [{ results }, discovered] = await Promise.all([
+    env.DB.prepare(`SELECT m.id, m.created_at AS created FROM models m
+      WHERE m.enabled = 1 AND EXISTS (
+        SELECT 1 FROM model_routes r JOIN provider_accounts a ON a.id = r.account_id
+        WHERE r.model_id = m.id AND a.enabled = 1
+      ) ORDER BY m.id`).all<{ id: string; created: number }>(),
+    discoverPrefixedModels(env),
+  ]);
+  const combos = results.map((model) => ({ ...model, object: "model" as const, owned_by: "anyrouter" }));
+  const comboIds = new Set(combos.map((model) => model.id));
+  const autoEntry = !comboIds.has("auto") && discovered.length
+    ? [{ id: "auto", object: "model" as const, created: Math.floor(Date.now() / 1000), owned_by: "anyrouter" }]
+    : [];
+  if (autoEntry.length) comboIds.add("auto");
+  return [...combos, ...autoEntry, ...discovered.filter((model) => !comboIds.has(model.id))];
 }
 
 export async function findTargets(db: D1Database, model: string): Promise<RouteTarget[] | null> {
