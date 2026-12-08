@@ -12,6 +12,8 @@ interface __BaseEnv_Env {
 	// Optional secrets/vars (hand-added; regenerate with `wrangler types`):
 	ANTIGRAVITY_CLIENT_SECRET?: string;
 	RATE_LIMIT_RPM?: string;
+	CORS_ALLOWED_ORIGINS?: string;
+	SSE_KEEP_ALIVE_MS?: string;
 	ACCOUNT_COOLDOWN: DurableObjectNamespace<import("./src/index").AccountCooldown>;
 }
 declare namespace Cloudflare {

@@ -1,9 +1,8 @@
 # Anyrouter backend architecture
 
-Cloudflare Workers + Hono gateway that exposes one OpenAI-compatible API
-(`/v1/chat/completions`, `/v1/models`, `/v1/webfetch`, MCP at `/mcp`) in front of
-many upstream providers, plus a Basic-auth admin dashboard (`/admin`). Written from
-the code as of this review; file references are to `src/`.
+Cloudflare Workers + Hono gateway for OpenAI Chat Completions, OpenAI Responses,
+and Anthropic Messages, plus `/v1/models`, `/v1/webfetch`, MCP (`/mcp`), and a
+Basic-auth admin dashboard (`/admin`).
 
 ## Request flow
 
@@ -11,7 +10,7 @@ the code as of this review; file references are to `src/`.
 client
   │
   ├─ app.use("*")                       src/index.ts:18-24   requestId (UUID), X-Request-Id, Cache-Control: no-store
-  ├─ app.use("/v1/*")                   src/index.ts:26-35   Bearer ar_… router key → findRouterKey (D1) → routerKeyId
+  ├─ app.use("/v1/*")                   src/index.ts  Bearer or x-api-key → findRouterKey (D1) → routerKeyId
   │     └─ findRouterKey                src/storage.ts:19-26 regex ^Bearer +(ar_[0-9a-f]{64})$, SHA-256(token),
   │                                        SELECT id FROM router_keys WHERE key_hash=? AND not revoked/expired
   ├─ POST /v1/chat/completions          src/index.ts:38-79
@@ -20,7 +19,10 @@ client
   │     ├─ search guards                index.ts:57-68  native→400, auto+stream→400, auto w/o Firecrawl key→503
   │     └─ routeChat(env, input, clientSignal, requestId, {routerKeyId, waitUntil})   src/router.ts:112-276
   │
-  ├─ GET  /v1/models                    src/index.ts:36 → listModels  src/storage.ts:28-49 (combos + catalog discovery)
+  ├─ POST /v1/messages                bounded JSON → Messages input → routeChat with Messages output
+  ├─ POST /v1/messages/count_tokens   local character-based estimate; no provider request
+  ├─ POST /v1/responses               bounded JSON → Responses input → routeChat with Responses output
+  ├─ GET  /v1/models                  listModels (combo bounds and capabilities from known target metadata)
   ├─ POST /v1/webfetch                  src/index.ts:81-96 → webfetchSchema → firecrawlFetch  src/firecrawl.ts:224-264
   ├─ POST /mcp/                         src/mcp.ts:130-187 own Bearer check (same findRouterKey), JSON-RPC tools
   └─ /admin/*                           protectAdmin (Basic)  src/admin/access.ts:39-71 → src/admin/routes.ts
@@ -33,44 +35,42 @@ routeChat (src/router.ts)
        c. findAutoTargets(env, model)         src/catalog.ts:307-346 "auto" → top model per account; otherwise any
                                                                              catalog id (or suffix) across accounts (≤8 targets)
      No rows for an existing-but-disabled model → 404 model_not_found; model exists, zero enabled routes → 503 no_provider.
-  2. Cache-affinity ordering: orderTargetsByCacheAffinity (router.ts:48-59) — Rendezvous/HRW hashing of
-     SHA-256(JSON{model, tools, system+developer msgs, first non-system turn}) × (account_id, upstream_model).
-     Multi-turn conversations stay on one account (upstream prompt cache); combo priority order is NOT used
-     when >1 target (priority only breaks hash ties).
-  3. Per target, in order:
-       a. Resolve credential: D1 provider_credentials (AES-GCM decrypt, ADMIN_CREDENTIALS_KEY, AAD=account id)
-          src/credentials.ts:37-46, else legacy PROVIDER_API_KEYS JSON map by secret_ref (router.ts:172-184).
-          Decrypt failure / missing key → log + skip target (not counted as "attempted").
-       b. Cooldown gate: env.ACCOUNT_COOLDOWN.getByName(account_id).getCooldown()  (router.ts:185-196,
-          src/account-cooldown.ts:16-20). Active → record status, skip. DO read error → log + skip target.
-       c. executeProvider(adapter, call, apiKey, signal, onFailure, onStreamUsage)  src/providers/execute.ts:16-87
-       d. search=auto (non-stream only): runSearchLoop (router.ts:62-100) — injects web_fetch/web_search tools,
-          up to 3 rounds running Firecrawl tools server-side, then a final provider call.
-       e. Success → Response returned as-is; usage recorded (below).
-       f. UpstreamError → recordFailure (router.ts:198-215): sets DO cooldown (see Reliability) then next target.
-  4. Exhaustion classification (router.ts:262-276): all-429→429 rate_limit_exceeded; nothing attempted→503
-     no_provider; all-400/413/422→400 provider_rejected_request; all-504→504 upstream_timeout; else 502
-     upstream_unavailable. Retry-After from earliest cooldown expiry when known.
+  2. Filter using cached catalog metadata: known tool/vision support and context length must fit;
+     unknown metadata passes. No match → 400 no_capable_target.
+  3. Read at most one batched health snapshot for the candidates, reuse it in the isolate
+     for 5 seconds, and treat targets as healthy if the snapshot fails. Skip active holds.
+     If only soft-open targets remain, try the one with the earliest deadline.
+  4. Rank by the combo strategy: priority (rendezvous hash breaks equal priorities),
+     DO-backed round robin, weighted random, latency EWMA, or catalog price (free first).
+  5. Resolve each target's credential (encrypted D1 or legacy secret), claim an expired
+     breaker's single probe if needed, then execute. search=auto injects server-side
+     web_fetch/web_search tools, up to 3 rounds before a final provider call.
+  6. On failure, classify before fallback. 429 and transient failures update the model's
+     breaker; 401/403 hold the account for 30 minutes; content-blocked and model-not-found
+     hold the target for 12 seconds and 10 minutes respectively. Client-caused
+     400/413/422 stop immediately; other 4xx allow one fallback without a cooldown.
+     Health writes run via waitUntil except synchronous state transitions such as probe claims.
 
 Provider execution (src/providers/execute.ts)
   - adapter.request(call, apiKey) → {url, headers, body}; Content-Type/Accept set by execute.
   - Signals: AbortSignal.any([clientSignal, controller, (stream ? 5 min timeout : —)]);
     extra 25 s start timer cleared once the response + first stream packet are in hand.
-  - fetch POST, redirect:"error". Non-2xx → log sanitized body (300 chars), adapter.recover() may retry
-    exactly once with a rebuilt request (FreePi session reset; AgentRouter /responses learning),
-    else throw UpstreamError(status, Retry-After).
-  - Non-stream: require application/json, readJson ≤8 MiB, adapter.completion(body, call) → Response.json.
-  - Stream: require text/event-stream → normalizeStream (src/providers/sse.ts).
+  - fetch POST, redirect:"error". Non-2xx → log sanitized body (300 chars) and classify.
+    AgentRouter can retry once against /responses on an endpoint mismatch. FreePi can
+    release a session lease, but its 429 still falls back and counts against the breaker.
+  - Non-stream: read application/json (≤8 MiB), normalize once, then render the client's protocol.
+    Anthropic-native Messages responses keep the provider's content blocks and stop reason.
+  - Stream: require text/event-stream, then normalize or relay native bytes (src/providers/sse.ts).
 
-Streaming normalisation (src/providers/sse.ts:10-82)
-  - Upstream body → TextDecoderStream(fatal) → EventSourceParserStream (1 MiB max event buffer).
-  - First packet is awaited BEFORE the Response is returned, so a failure before any byte is emitted can
-    still fall back to the next target in routeChat. After that, failures cannot switch providers.
-  - Each adapter EventMapper ({data,event} → {chunks[], done?}) emits OpenAI-shaped `data:` frames;
-    done emits `data: [DONE]`. EOF/error before done → enqueue an errorBody(stream_incomplete) frame,
-    close without [DONE], and notifyFailure (cooldown) unless the client disconnected.
-  - Usage: last chunk carrying top-level `usage` is captured; on done, onUsage(lastUsage) fires the
-    usage-log UPDATE (routeChat).
+Streaming (src/providers/sse.ts)
+  - Translated streams parse SSE once, map through existing adapters, and emit Chat,
+    Messages, or Responses events. They require a provider terminal event; failures
+    after commitment emit a protocol-specific error instead of a success terminal.
+  - Anthropic-native Messages streams bypass the parser, preserving upstream frame
+    bytes, model name, usage, and signatures. Idle pings are only inserted at a
+    frame boundary. The gateway does not extract usage or inspect end events on this path.
+  - The router waits for the first output before committing. After that it relays
+    to the same client only; no other provider is attempted on a stream failure.
 
 Translators (src/providers/{openai,anthropic,agentrouter,freepi,antigravity}.ts, registry src/providers/index.ts)
   Every adapter implements request/completion/stream (+optional models, recover); all emit the
@@ -91,16 +91,13 @@ Translators (src/providers/{openai,anthropic,agentrouter,freepi,antigravity}.ts,
     identity derived from message prefix; credential is a JSON token bundle
     {accessToken, refreshToken?, projectId?, email?} (refresh used by models(), see REVIEW).
 
-Usage logging (src/usage.ts, src/router.ts:118-145)
-  - writeUsageLog: INSERT OR IGNORE into usage_logs by request_id (status, model, provider/account,
-    latency, streamed, token/cost when known). Fire-and-forget via executionCtx.waitUntil
-    (index.ts:70-72); failures swallowed silently.
-  - Non-stream: metrics extracted once from adapter output usage (router.ts:236-245, response.clone().json()).
-  - Stream: initial row written at first-packet time with null metrics; updateUsageMetrics fills
-    prompt/completion/cached/cost + final latency when the stream completes.
-  - extractUsageMetrics (usage.ts:28-49): prompt/completion/cached tokens; cost from
-    buyer_cost_micro/cost if present, else regex-heuristic per-model rates (usage.ts:51-74).
-  - MCP path calls routeChat without waitUntil (src/mcp.ts:85) → the write is a floating promise.
+Usage logging (src/usage.ts, src/router.ts)
+  - Final rows are collected for 25 ms (up to 32 per batch) and inserted by one
+    D1 statement via `ctx.waitUntil`. There is no request-path D1 telemetry write.
+  - Metrics come from the parsed completion or translated stream, not a second
+    parse. Native Messages SSE records status and latency without reading usage frames.
+  - Cost uses provider usage when available, otherwise the existing model-rate estimate.
+  - MCP also passes waitUntil to routeChat for usage and routing health writes.
 
 Admin (src/admin/{access,routes,store,schema,contracts}.ts)
   - protectAdmin: HTTP Basic, both fields compared via SHA-256 + timingSafeEqual; 503 until
@@ -115,7 +112,7 @@ Admin (src/admin/{access,routes,store,schema,contracts}.ts)
 
 Catalog discovery (src/catalog.ts)
   - Per enabled account: decrypt key → adapter.models() → GET/POST with 5 s timeout →
-    parse ids/meta (context length, pricing, tools/vision flags) → KV cache
+    parse ids/meta (context length, pricing, tools/vision/reasoning flags) → KV cache
     `catalog:v2:<provider>:<account>` (1 h fresh, 7 d stale fallback), then provider_models filter.
   - Used by /v1/models, prefixed/auto resolution, and admin config. Failures fall back to stale KV.
 
@@ -131,7 +128,7 @@ Firecrawl (src/firecrawl.ts)
 |---|---|---|---|
 | `DB` | D1 `anyrouter` | wrangler.toml [[d1_databases]] | Auth (storage.ts), combos/accounts/keys/credentials/settings reads+writes (storage.ts, catalog.ts, admin/store.ts, admin/routes.ts, firecrawl.ts:73), usage_logs insert/update (usage.ts), MCP list_providers (mcp.ts:116) |
 | `SEARCH_CACHE` | KV | wrangler.toml [[kv_namespaces]] ("Reserved for the web search phase" — comment stale) | Catalog cache + invalidation (catalog.ts:124-183, admin/routes.ts:458), Antigravity OAuth state/verifier (admin/routes.ts:246-272), Firecrawl result cache + per-key cooldowns (firecrawl.ts:180-293), rate-limit counters + admin lockout (src/rate-limit.ts) |
-| `ACCOUNT_COOLDOWN` | Durable Object `AccountCooldown` (SQLite, `new_sqlite_classes`) | wrangler.toml [[durable_objects.bindings]] + [[migrations]] v1 | Per-account cooldown row: getCooldown/extendCooldown (router.ts:185-210), admin list/reset (admin/store.ts:58-64, admin/routes.ts:348-354); class in src/account-cooldown.ts |
+| `ACCOUNT_COOLDOWN` | Durable Object `AccountCooldown` (SQLite, `new_sqlite_classes`) | wrangler.toml [[durable_objects.bindings]] + [[migrations]] v1 | Shared routing coordinator: account/model breaker, TTFB samples, account reauth, combo round-robin counters, and admin status/reset (`src/account-cooldown.ts`, `src/routing-health.ts`) |
 | `ADMIN_ASSETS` | Workers Assets (Fetcher) | wrangler.toml [assets] ./admin/dist, run_worker_first | Admin SPA: `/` and `/assets/*.<js\|css>` proxied through the worker (admin/routes.ts:58-63) so Basic auth always runs first |
 | `ADMIN_USERNAME` | var (`admin`) | wrangler.toml [vars] | access.ts:44 (fallback `"admin"`) |
 | `PROVIDER_API_KEYS` | secret (required) | wrangler.toml [secrets] | Legacy JSON map secret_ref→key; readProviderKeys (storage.ts:63-73) parsed per request in router.ts:160, catalog.ts:213/315, admin/store.ts:67, admin/routes.ts:367/527 |
@@ -141,7 +138,7 @@ Firecrawl (src/firecrawl.ts)
 | `ANTIGRAVITY_CLIENT_SECRET` | secret (optional, NOT in wrangler.toml required list) | — | Read only from env bindings via `resolveAntigravityClientSecret(env)` (antigravity-oauth.ts), threaded from admin login (admin/routes.ts) and provider `models()` call sites (catalog.ts, admin/routes.ts); missing secret fails login clearly and logs on refresh. RATE_LIMIT_RPM var (wrangler.toml [vars], default 300) tunes the per-router-key limit in src/rate-limit.ts. |
 | (none) | — | `compatibility_flags=["fetch_redirect_error"]`, observability logs+traces on | Redirects on provider fetch become errors (execute.ts uses redirect:"error") |
 
-D1 schema (migrations 0001–0012): provider_accounts, models, model_routes,
+D1 schema (migrations 0001–0013): provider_accounts, models, model_routes,
 router_keys, usage_logs, provider_credentials, gateway_settings, provider_models.
 Indexes: model_routes_account(account_id), usage_logs_time(created_at DESC),
 usage_logs_key_time(router_key_id, created_at DESC), usage_logs_account(account_id);
@@ -160,18 +157,22 @@ Root-level files (kept out of `src/` so the Worker build/typecheck is untouched)
   class) so the bundle runs under Node via esbuild alias.
 - `mock-provider.ts` — fetch-level mock of all upstream provider URLs with
   normal / SSE / 429 / 500 / slow / dropped modes (+ per-provider plans, call log).
-- `test-local.ts` — scenario runner (auth, normal, SSE OpenAI+Anthropic, 429
-  fallback+cooldown, 500, slow-abort, dropped stream, validation, admin, secrecy).
+- `test-local.ts` — scenario runner covering auth, JSON/SSE translation, routing
+  strategies and capabilities, breaker transitions and fallback, validation, admin, and secrecy.
 
-Run (esbuild is already in node_modules via Vite):
+Run from the repository root (build `admin/dist` first if it is missing):
 
 ```bash
-./node_modules/.bin/esbuild test-local.ts --bundle --platform=node --format=esm \
-  --alias:cloudflare:workers=./cloudflare-stub.ts --outfile=./.local-test.mjs \
-  && node ./.local-test.mjs; rm -f ./.local-test.mjs   # /tmp not writable on Termux
+(
+  set -e
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/anyrouter-routing.XXXXXX")
+  trap 'rm -f "$scratch/test-local.mjs"; rmdir "$scratch"' EXIT
+  ./node_modules/.bin/esbuild test-local.ts --bundle --platform=node --format=esm \
+    --alias:cloudflare:workers=./cloudflare-stub.ts --outfile="$scratch/test-local.mjs"
+  node "$scratch/test-local.mjs"
+)
 ```
 
-Result at time of writing: **13/13 scenarios pass** (incl. two deliberate
-"known issue" assertions documenting current behaviour). `local.ts` also
-polyfills `crypto.subtle.timingSafeEqual` (present in Workers, absent in
-Node webcrypto) so admin Basic-auth behaviour matches production.
+The harness exercises routing against SQLite and mock upstreams; it does not
+measure Workers Free quotas. `local.ts` polyfills `crypto.subtle.timingSafeEqual`
+so the auth checks behave like the Worker.

@@ -1,8 +1,9 @@
 <script lang="ts">
   import { ArrowDown, ArrowUp, GripVertical, Plus, Trash2 } from "lucide-svelte";
-  import type { AdminConfig, Combo } from "../../src/admin/contracts";
+  import { untrack } from "svelte";
+  import type { AdminConfig, Combo, ComboStrategy, ComboTarget } from "../../src/admin/contracts";
   import { saveCombo, type AccountTestResult } from "./api";
-  import { generateAutoCombo, type AutoPreset, type GeneratedRoute } from "./auto-combo";
+  import { generateAutoCombo, type AutoPreset } from "./auto-combo";
   import Modal from "./Modal.svelte";
   import ModelCombobox from "./ModelCombobox.svelte";
 
@@ -17,15 +18,17 @@
   let { combo, config, testResults, onClose, onSaved }: Props = $props();
   let accounts = $derived(config.accounts);
 
-  let id = $state(combo?.id ?? "");
-  let enabled = $state(combo?.enabled ?? true);
-  let routes = $state<(GeneratedRoute | { accountId: string; upstreamModel: string; reason?: string })[]>(
+  // The modal owns a draft initialized when it opens, not on a config refresh.
+  let id = $state(untrack(() => combo?.id ?? ""));
+  let enabled = $state(untrack(() => combo?.enabled ?? true));
+  let strategy = $state<ComboStrategy>(untrack(() => combo?.strategy ?? "priority"));
+  let routes = $state<(ComboTarget & { reason?: string })[]>(untrack(() =>
     combo?.routes.length
-      ? combo.routes.map((r) => ({ ...r }))
+      ? combo.routes.map((r) => ({ ...r, weight: r.weight ?? 1 }))
       : config.accounts[0]
-        ? [{ accountId: config.accounts[0].id, upstreamModel: "" }]
+        ? [{ accountId: config.accounts[0].id, upstreamModel: "", weight: 1 }]
         : [],
-  );
+  ));
   let busy = $state(false);
   let error = $state("");
 
@@ -57,6 +60,7 @@
   }
 
   function applyAutoCombo(preset: AutoPreset) {
+    const newPreset = selectedPreset !== preset;
     selectedPreset = preset;
     autoWarning = "";
     const result = generateAutoCombo(config, testResults, {
@@ -69,7 +73,8 @@
       autoWarning = result.warning;
     }
     if (result.routes.length > 0) {
-      routes = result.routes;
+      routes = result.routes.map((route) => ({ ...route, weight: 1 }));
+      if (newPreset) strategy = preset === "fastest" ? "fastest" : preset === "free" || preset === "cheapest" ? "cheapest" : "priority";
       if (!combo && !id.trim()) {
         id = `auto-${preset}`;
       }
@@ -78,7 +83,7 @@
 
   function addRoute() {
     if (!accounts[0] || routes.length >= 8) return;
-    routes = [...routes, { accountId: accounts[0].id, upstreamModel: "" }];
+    routes = [...routes, { accountId: accounts[0].id, upstreamModel: "", weight: 1 }];
   }
 
   function removeRoute(index: number) {
@@ -106,6 +111,7 @@
     const cleaned = routes.map((r) => ({
       accountId: r.accountId,
       upstreamModel: r.upstreamModel.trim(),
+      weight: r.weight ?? 1,
     }));
     if (cleaned.some((r) => !r.accountId || !r.upstreamModel)) {
       error = "Every fallback target needs a provider account and upstream model.";
@@ -117,7 +123,7 @@
     try {
       await saveCombo(
         combo?.id,
-        combo ? { enabled, routes: cleaned } : { id: alias, enabled, routes: cleaned },
+        combo ? { enabled, strategy, routes: cleaned } : { id: alias, enabled, strategy, routes: cleaned },
       );
       onSaved(combo ? `Updated combo ${combo.id}.` : `Created combo ${alias}.`);
     } catch (err) {
@@ -130,7 +136,7 @@
 
 <Modal
   title={combo ? "Edit model combo" : "Create model combo"}
-  description="Set the alias name and drag targets to order fallback priority."
+  description="Choose how this combo ranks fallback targets."
   {busy}
   {error}
   {onClose}
@@ -209,6 +215,17 @@
     <div class="choice">
       <input id="combo-enabled" type="checkbox" bind:checked={enabled} />
       <label for="combo-enabled">Enabled</label>
+    </div>
+
+    <div class="field">
+      <label for="combo-strategy">Routing strategy</label>
+      <select id="combo-strategy" name="strategy" bind:value={strategy}>
+        <option value="priority">Priority</option>
+        <option value="round_robin">Round robin</option>
+        <option value="weighted">Weighted random</option>
+        <option value="fastest">Fastest</option>
+        <option value="cheapest">Cheapest</option>
+      </select>
     </div>
 
     <fieldset class="route-editor">
@@ -301,6 +318,13 @@
                 />
               </div>
             </div>
+
+            {#if strategy === "weighted"}
+              <div class="field">
+                <label for={`route-weight-${index}`}>Weight for target {index + 1}</label>
+                <input id={`route-weight-${index}`} name={`weight-${index}`} type="number" min="1" max="1000" required bind:value={route.weight} />
+              </div>
+            {/if}
 
             {#if route.reason}
               <div class="route-reason">{route.reason}</div>

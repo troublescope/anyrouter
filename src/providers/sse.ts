@@ -1,82 +1,204 @@
+import type { StreamOutput } from "../api/chat-output";
 import { EventSourceParserStream } from "eventsource-parser/stream";
-import { errorBody } from "../api/errors";
-import type { UpstreamUsage } from "../usage";
-import { isRecord, UpstreamError } from "./types";
-import type { EventMapper, StreamPacket } from "./types";
+import { UpstreamError } from "./types";
+import type { EventMapper, UpstreamUsage } from "./types";
 
 const encoder = new TextEncoder();
 const MAX_SSE_BUFFER = 1024 * 1024;
+const DEFAULT_KEEP_ALIVE_MS = 15_000;
+export const STREAM_INCOMPLETE = "stream_incomplete";
+export const STREAM_INCOMPLETE_MESSAGE = "upstream stream ended early";
+export const INCOMPLETE_FRAME = `data: ${JSON.stringify({
+  error: { message: STREAM_INCOMPLETE_MESSAGE, type: STREAM_INCOMPLETE, code: STREAM_INCOMPLETE },
+})}\n\n`;
 
-export async function normalizeStream(
-  body: ReadableStream<Uint8Array>,
-  mapEvent: EventMapper,
-  clientSignal: AbortSignal,
-  onFailure: (error: unknown) => Promise<UpstreamError>,
-  onUsage?: (usage: UpstreamUsage) => void,
+// A premature end before any output can still fall back to another provider.
+export class StreamIncompleteError extends UpstreamError {
+  constructor(readonly usage: UpstreamUsage | undefined) { super(); }
+}
+
+export function sseResponse(body: ReadableStream<Uint8Array> | string): Response {
+  return new Response(body, {
+    headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform" },
+  });
+}
+
+interface StreamOptions {
+  signal: AbortSignal;
+  clientSignal: AbortSignal;
+  includeUsage: boolean;
+  keepAliveMs?: number;
+  output?: StreamOutput;
+  onFailure: (error: unknown) => UpstreamError;
+  onFinish?: (usage: UpstreamUsage | undefined, failure?: UpstreamError) => void;
+}
+
+interface WirePacket { data?: string | Uint8Array; done?: boolean }
+
+async function relay(
+  read: () => Promise<WirePacket>,
+  release: () => Promise<void>,
+  options: StreamOptions,
+  lastActivity: () => number,
+  finish: (failure?: UpstreamError) => void,
+  canPing = () => true,
 ): Promise<ReadableStream<Uint8Array>> {
-  const reader = body.pipeThrough(new TextDecoderStream("utf-8", { fatal: true }))
-    .pipeThrough(new EventSourceParserStream({ maxBufferSize: MAX_SSE_BUFFER })).getReader();
-  let released = false;
-  let cancelled = false;
-  let lastUsage: UpstreamUsage | undefined;
-
-  async function release() {
-    if (released) return;
-    released = true;
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
-
-  async function readPacket(): Promise<StreamPacket> {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) throw new UpstreamError(); // EOF alone is not a successful completion.
-      const packet = mapEvent(value);
-      if (packet) return packet;
-    }
-  }
-
-  let first: StreamPacket | undefined;
+  let first: WirePacket | undefined;
   try {
-    first = await readPacket();
-    if (!first.chunks.length) throw new UpstreamError();
+    first = await read();
+    if (!first.data) throw new StreamIncompleteError(undefined);
   } catch (error) {
     await release();
     throw error;
   }
 
+  const { clientSignal, output } = options;
+  const interval = options.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
+  const keepAliveMs = Number.isInteger(interval) && interval > 0 && interval <= 0x7fffffff
+    ? interval : DEFAULT_KEEP_ALIVE_MS;
+  const heartbeat = encoder.encode(output?.keepAlive ?? ": keep-alive\n\n");
+  let stopped = false;
+  let keepAlive: ReturnType<typeof setTimeout> | undefined;
+  let abort: () => void;
+
+  function clearKeepAlive() {
+    if (keepAlive !== undefined) clearTimeout(keepAlive);
+    keepAlive = undefined;
+  }
+
+  async function close(failure?: UpstreamError) {
+    if (stopped) return;
+    stopped = true;
+    first = undefined;
+    clearKeepAlive();
+    clientSignal.removeEventListener("abort", abort);
+    try { finish(failure); }
+    finally { await release(); }
+  }
+
   return new ReadableStream<Uint8Array>({
+    start(controller) {
+      abort = () => {
+        controller.close();
+        void close(new UpstreamError(499));
+      };
+      if (clientSignal.aborted) abort();
+      else clientSignal.addEventListener("abort", abort, { once: true });
+    },
     async pull(controller) {
       try {
-        const packet = first ?? await readPacket();
-        first = undefined;
-        if (cancelled) return;
-        for (const chunk of packet.chunks) {
-          if (isRecord(chunk) && isRecord(chunk.usage)) lastUsage = chunk.usage as UpstreamUsage;
+        if (!first) {
+          // Never let a keep-alive commit a response that could still fall back.
+          const pulledAt = Date.now();
+          function tick() {
+            const remaining = keepAliveMs - (Date.now() - Math.max(pulledAt, lastActivity()));
+            if (remaining <= 0 && canPing() && (controller.desiredSize ?? -1) >= 0) controller.enqueue(heartbeat);
+            keepAlive = setTimeout(tick, remaining > 0 ? remaining : keepAliveMs);
+          }
+          keepAlive = setTimeout(tick, keepAliveMs);
         }
-        const data = packet.chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("");
-        controller.enqueue(encoder.encode(data + (packet.done ? "data: [DONE]\n\n" : "")));
+        const packet = first ?? await read();
+        first = undefined;
+        clearKeepAlive();
+        if (stopped) return;
+        if (packet.data) controller.enqueue(typeof packet.data === "string" ? encoder.encode(packet.data) : packet.data);
         if (packet.done) {
-          if (lastUsage) onUsage?.(lastUsage);
           controller.close();
-          await release();
+          await close();
         }
       } catch (error) {
-        // A committed stream cannot switch providers without duplicating text or tool calls.
-        if (!cancelled && !clientSignal.aborted) {
-          const failure = await onFailure(error);
-          if (!cancelled) {
-            const payload = errorBody(failure.status, "stream_incomplete", "Upstream stream ended before completion");
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-          }
-        }
-        if (!cancelled) controller.close();
-        await release();
+        clearKeepAlive();
+        if (stopped) return;
+        const failure = options.onFailure(error);
+        // A committed stream cannot switch providers without duplicating output.
+        const frame = output?.error(failure) ?? INCOMPLETE_FRAME;
+        controller.enqueue(encoder.encode(canPing() ? frame : `\n\n${frame}`));
+        controller.close();
+        await close(failure);
       }
     },
     cancel() {
-      cancelled = true;
-      return release();
+      return close(new UpstreamError(499));
     },
   }, { highWaterMark: 0 });
+}
+
+async function releaseReader<T>(reader: ReadableStreamDefaultReader<T>) {
+  await reader.cancel().catch(() => undefined);
+  reader.releaseLock();
+}
+
+export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: EventMapper, options: StreamOptions) {
+  let lastActivity = Date.now();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+  const reader = body.pipeThrough(new TransformStream<Uint8Array, string>({
+    transform(bytes, controller) {
+      if (bytes.byteLength) lastActivity = Date.now();
+      controller.enqueue(decoder.decode(bytes, { stream: true }));
+    },
+    flush(controller) {
+      const tail = decoder.decode();
+      if (tail) controller.enqueue(tail);
+    },
+  }), { signal: options.signal }).pipeThrough(new EventSourceParserStream({ maxBufferSize: MAX_SSE_BUFFER })).getReader();
+  const { includeUsage, output } = options;
+  let lastUsage: UpstreamUsage | undefined;
+  let terminal = false;
+  let started = false;
+  let envelope: Record<string, unknown> | undefined;
+
+  function complete(data = ""): WirePacket {
+    if (!terminal || !started) throw new StreamIncompleteError(lastUsage);
+    if (output) return { data: data + output.finish(lastUsage), done: true };
+    if (envelope && lastUsage) data += `data: ${JSON.stringify({ ...envelope, choices: [], usage: lastUsage })}\n\n`;
+    return { data: `${data}data: [DONE]\n\n`, done: true };
+  }
+
+  async function read(): Promise<WirePacket> {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || value.data === "[DONE]") return complete();
+      const packet = mapEvent(value);
+      if (!packet) continue;
+      if (packet.usage) lastUsage = { ...lastUsage, ...packet.usage };
+      if (packet.terminal) terminal = true;
+      if (packet.done && !terminal) throw new StreamIncompleteError(lastUsage);
+      let data = "";
+      for (const chunk of packet.chunks) {
+        if (output) {
+          data += output.chunk(chunk, lastUsage);
+        } else {
+          if (includeUsage) {
+            const { id, object, created, model } = chunk;
+            envelope = { id, object, created, model };
+          }
+          data += `data: ${JSON.stringify(includeUsage ? { ...chunk, usage: null } : chunk)}\n\n`;
+        }
+      }
+      started ||= Boolean(data);
+      if (packet.done) return complete(data);
+      if (data) return { data };
+    }
+  }
+  return relay(read, () => releaseReader(reader), options, () => lastActivity,
+    (failure) => options.onFinish?.(lastUsage, failure));
+}
+
+/** Preserve native SSE bytes. Inspect only the trailing delimiter so pings never split a frame or UTF-8 character. */
+export function passthroughStream(body: ReadableStream<Uint8Array>, options: StreamOptions) {
+  const reader = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal: options.signal }).getReader();
+  let lastActivity = Date.now();
+  let tail = 0;
+  return relay(async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return { done: true };
+      if (!value.byteLength) continue;
+      lastActivity = Date.now();
+      for (let i = Math.max(0, value.byteLength - 4); i < value.byteLength; i++) tail = (tail << 8) | value[i]!;
+      return { data: value };
+    }
+  }, () => releaseReader(reader), options, () => lastActivity,
+    (failure) => options.onFinish?.(undefined, failure),
+    () => (tail & 0xffff) === 0x0a0a || (tail & 0xffffff) === 0x0a0d0a || tail === 0x0d0a0d0a);
 }

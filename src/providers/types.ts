@@ -1,5 +1,7 @@
 import type { EventSourceMessage } from "eventsource-parser";
 import type { ChatRequest } from "../api/chat-schema";
+import type { RouterHop } from "../api/hop";
+import type { NativeMessagesRequest } from "../api/messages-input";
 
 /** Built-in provider ids shipped with this codebase. The DB column is free-form (migration 0011);
  * a new provider is an adapter registered in providers/index.ts — no migration needed. */
@@ -12,10 +14,29 @@ export interface ProviderCall {
   created: number;
   /** Provider account serving the request; adapters may key per-account state (e.g. FreePi session id) on it. */
   accountId?: string;
+  routerHop?: RouterHop;
+  nativeMessages?: NativeMessagesRequest;
+  supportsReasoning?: boolean;
+}
+
+export interface UpstreamUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number };
+  completion_tokens_details?: { reasoning_tokens?: number };
+  buyer_cost_micro?: number;
+  cost?: number;
 }
 
 export interface StreamPacket {
-  chunks: object[];
+  chunks: Record<string, unknown>[];
+  usage?: UpstreamUsage;
+  /** The provider confirmed completion; usage may still follow. */
+  terminal?: boolean;
+  /** Nothing follows this packet; without a terminal signal it is an incomplete stream. */
   done?: true;
 }
 
@@ -33,19 +54,24 @@ export interface ProviderModelsEnv {
 }
 
 export interface ProviderAdapter {
+  isRouter?: boolean;
   request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };
   models?(apiKey: string, env?: ProviderModelsEnv): ProviderModelsRequest | Promise<ProviderModelsRequest>; 
   /**
-   * Optional recovery for a rejected upstream response (non-blocking clone of its body).
-   * Return true to retry the request once (e.g. FreePi concurrent-session lease reset).
+   * Optional recovery for a provider-specific rejection.
+   * Return true when recovery succeeds; only endpoint mismatches are replayed.
    */
   recover?(call: ProviderCall, apiKey: string, status: number, errorBody: string | null): Promise<boolean>;
   completion(body: unknown, call: ProviderCall): object;
+  /** Direct Messages response, without translating to Chat Completions. Also opts in to native SSE. */
+  nativeMessages?(body: unknown, call: ProviderCall): { body: object; usage: UpstreamUsage };
   stream(call: ProviderCall): EventMapper;
 }
 
+type UpstreamErrorCode = "content_blocked" | "model_not_found";
+
 export class UpstreamError extends Error {
-  constructor(readonly status = 502, readonly retryAfter: string | null = null) {
+  constructor(readonly status = 502, readonly retryAfter: string | null = null, readonly code?: UpstreamErrorCode) {
     super(`Upstream failure (${status})`);
   }
 }
@@ -54,15 +80,42 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function payloadError(body: unknown): Record<string, unknown> {
+  const record = isRecord(body) ? body : {};
+  return isRecord(record.error) ? record.error : record;
+}
+
+function payloadErrorLabels(error: Record<string, unknown>): string[] {
+  return [error.type, error.code, error.status].filter((label): label is string => typeof label === "string")
+    .map((label) => label.toLowerCase().replaceAll("-", "_"));
+}
+
+export function providerErrorCode(status: number, body: unknown): UpstreamErrorCode | undefined {
+  const error = payloadError(body);
+  const labels = payloadErrorLabels(error);
+  if (status === 400 && labels.includes("content_blocked")) return "content_blocked";
+  if (status === 404) {
+    const message = typeof body === "string" ? body : typeof error.message === "string" ? error.message : "";
+    if (labels.includes("model_not_found") || /^model\s*:/i.test(message) ||
+        /\bmodel\b.{0,256}\b(?:not found|does not exist|not available)\b/i.test(message)) return "model_not_found";
+  }
+}
+
 // HTTP 200 can still contain a provider error, particularly on SSE connections.
 export function checkPayloadError(body: unknown, event?: string): void {
   const record = isRecord(body) ? body : {};
   if (event !== "error" && record.type !== "error" && !record.error) return;
-  const error = isRecord(record.error) ? record.error : record;
-  const labels = [error.type, error.code];
+  const labels = payloadErrorLabels(payloadError(body));
   if (labels.some((label) => label === "rate_limit_error" || label === "rate_limit_exceeded" || label === "insufficient_quota")) {
     throw new UpstreamError(429);
   }
   if (labels.includes("overloaded_error")) throw new UpstreamError(529);
+  if (labels.includes("content_blocked")) throw new UpstreamError(400, null, "content_blocked");
+  if (labels.includes("authentication_error") || labels.includes("invalid_api_key")) throw new UpstreamError(401);
+  if (labels.includes("permission_error")) throw new UpstreamError(403);
+  const missingModel = providerErrorCode(404, body);
+  if (missingModel || labels.includes("not_found_error") || labels.includes("not_found")) throw new UpstreamError(404, null, missingModel);
+  if (labels.includes("request_too_large")) throw new UpstreamError(413);
+  if (labels.includes("invalid_request_error")) throw new UpstreamError(400);
   throw new UpstreamError();
 }

@@ -142,6 +142,7 @@ describe("admin dashboard", () => {
     expect(await decryptCredential(env.ADMIN_CREDENTIALS_KEY, id, latest!)).toBe("fake-replacement-key");
     expect((await config()).accounts).toEqual([{
       id, label: "OpenAI primary", provider: "openai", enabled: false, credentialSource: "encrypted",
+      cooldownUntilMs: null, cooldownStatus: null, needsReauth: false,
     }]);
     expect((await admin(`/api/accounts/${id}`, { method: "DELETE" })).status).toBe(204);
     expect(await query.first()).toBeNull();
@@ -158,7 +159,7 @@ describe("admin dashboard", () => {
     const reversed = [...routes].reverse();
     expect((await admin(path, { method: "PUT", body: { enabled: true, routes: reversed } })).status).toBe(200);
     expect((await admin(path, { method: "PUT", body: { enabled: false, routes: [{ accountId: "missing", upstreamModel: "broken" }] } })).status).toBe(409);
-    expect((await config()).combos).toEqual([{ id, enabled: true, routes: reversed }]);
+    expect((await config()).combos).toEqual([{ id, enabled: true, strategy: "priority", routes: reversed.map((route) => ({ ...route, weight: 1 })) }]);
     const newKey = await admin("/api/keys", { method: "POST", body: { label: "test" } });
     const { secret } = await newKey.json<CreatedRouterKey>();
     const completion = await exports.default.fetch(`${origin}/v1/chat/completions`, {

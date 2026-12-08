@@ -2,6 +2,7 @@ import { env, exports } from "cloudflare:workers";
 import { applyD1Migrations, runInDurableObject } from "cloudflare:test";
 import type { D1Migration } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ROUTING_OBJECT, type RoutingKey } from "../src/account-cooldown";
 import app from "../src/index";
 
 const testEnv = env as Cloudflare.Env & { TEST_MIGRATIONS: D1Migration[] };
@@ -15,6 +16,12 @@ const anthropicUrl = "https://api.anthropic.com/v1/messages";
 const upstream = vi.fn<typeof fetch>();
 let openaiId: string;
 let anthropicId: string;
+
+const coordinator = () => env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT);
+const openaiKey = (): RoutingKey => [openaiId, "upstream-openai"];
+async function health(key: RoutingKey) {
+  return (await coordinator().snapshot([key])).targets[0];
+}
 
 function chat(model: string, params: object = {}, requestHeaders: HeadersInit = headers) {
   return exports.default.fetch("https://router.test/v1/chat/completions", {
@@ -129,9 +136,9 @@ describe("gateway", () => {
     const search = await chat("combo", { search: "auto" });
     expect(search.status).toBe(400);
     expect(await search.json()).toMatchObject({ error: { param: "search" } });
-    const unsupported = await chat("combo", { response_format: { type: "json_object" } });
+    const unsupported = await chat("combo", { n: 2 });
     expect(unsupported.status).toBe(400);
-    expect(await unsupported.json()).toMatchObject({ error: { param: "response_format" } });
+    expect(await unsupported.json()).toMatchObject({ error: { param: "n" } });
     expect((await chat("combo", { messages: [{ role: "user", content: "a".repeat(1024 * 1024) }] })).status).toBe(413);
     expect(upstream).not.toHaveBeenCalled();
   });
@@ -147,7 +154,7 @@ describe("gateway", () => {
     expect(requestBody(0)).not.toHaveProperty("search");
   });
 
-  it("falls back on 429 and shares the Retry-After cooldown with other aliases of the account", async () => {
+  it("falls back on 429 and honors Retry-After across aliases for the same account/model", async () => {
     upstream.mockImplementationOnce(async () => new Response("do not expose this", { status: 429, headers: { "Retry-After": "45" } }))
       .mockImplementationOnce(async () => claudeCompletion());
     const result = await chat("combo");
@@ -155,13 +162,14 @@ describe("gateway", () => {
     expect(await result.json()).toMatchObject({ model: "combo", choices: [{ message: { content: "bonjour" } }],
       usage: { prompt_tokens: 9, completion_tokens: 5, total_tokens: 14 } });
     expect(upstream.mock.calls.map(([url]) => url)).toEqual([openaiUrl, anthropicUrl]);
+    await vi.waitFor(async () => expect(await health(openaiKey())).toMatchObject({ state: "open", status: 429 }));
     const next = await chat("openai-only");
     expect(next.status).toBe(429);
     expect(Number(next.headers.get("Retry-After"))).toBeGreaterThan(0);
     expect(Number(next.headers.get("Retry-After"))).toBeLessThanOrEqual(45);
     expect(await next.text()).not.toContain("do not expose this");
     expect(upstream).toHaveBeenCalledTimes(2);
-    expect(await env.ACCOUNT_COOLDOWN.getByName(anthropicId).getCooldown()).toBeNull();
+    expect((await health([anthropicId, "upstream-claude"]))?.open_until ?? 0).toBe(0);
   });
 
   it("falls back on 5xx without exposing the provider error", async () => {
@@ -271,7 +279,7 @@ describe("gateway", () => {
     expect(frames.at(-3)).toMatchObject({ choices: [{ finish_reason: "tool_calls" }] });
     expect(frames.at(-2)).toMatchObject({ model: "combo", choices: [], usage: { total_tokens: 10 } });
     expect(frames.at(-1)).toBe("[DONE]");
-    expect(await env.ACCOUNT_COOLDOWN.getByName(openaiId).getCooldown()).toMatchObject({ status: 429 });
+    await vi.waitFor(async () => expect(await health(openaiKey())).toMatchObject({ state: "open", status: 429 }));
   });
 
   it("starts streaming before upstream EOF and cancels upstream when the client stops reading", async () => {
@@ -296,7 +304,7 @@ describe("gateway", () => {
     }
     await cancelled;
     expect(upstream).toHaveBeenCalledTimes(1);
-    expect(await env.ACCOUNT_COOLDOWN.getByName(openaiId).getCooldown()).toBeNull();
+    expect(await health(openaiKey())).toBeUndefined();
   });
 
   it("reports a truncated stream without replaying it through another provider", async () => {
@@ -308,7 +316,7 @@ describe("gateway", () => {
     expect(frames[1]).toMatchObject({ error: { code: "stream_incomplete" } });
     expect(frames).not.toContain("[DONE]");
     expect(upstream).toHaveBeenCalledTimes(1);
-    expect(await env.ACCOUNT_COOLDOWN.getByName(openaiId).getCooldown()).toMatchObject({ status: 502 });
+    await vi.waitFor(async () => expect(await health(openaiKey())).toMatchObject({ state: "closed", status: 502, consecutive_failures: 1 }));
   });
 
   it("routes only the provider models selected as active for an account", async () => {
@@ -342,18 +350,19 @@ describe("gateway", () => {
     expect(JSON.parse(completions()[0]?.[1]?.body as string)).toMatchObject({ model: "glm-5.3-flash" });
   });
 
-  it("keeps independent, persistent cooldown rows and does not shorten an existing cooldown", async () => {
-    const open = env.ACCOUNT_COOLDOWN.getByName(openaiId);
-    const other = env.ACCOUNT_COOLDOWN.getByName(anthropicId);
-    const until = Date.now() + 60_000;
-    await open.extendCooldown(until, 429);
-    await open.extendCooldown(until - 20_000, 502);
-    await other.extendCooldown(Date.now() - 1000, 502);
-    expect(await open.getCooldown()).toEqual({ until_ms: until, status: 429 });
-    expect(await other.getCooldown()).toBeNull();
-    const persisted = await runInDurableObject(open, (_instance, state) =>
-      state.storage.sql.exec("SELECT until_ms, status FROM cooldown").one());
-    expect(persisted).toEqual({ until_ms: until, status: 429 });
+  it("persists independent breaker rows and never shortens an existing Retry-After", async () => {
+    const breaker = coordinator();
+    const startedAt = Date.now();
+    const until = startedAt + 60_000;
+    const failure = (status: number, retryUntil: number) => ({
+      startedAt, probeId: null, outcome: { kind: "transient" as const, status, retryUntil },
+    });
+    await breaker.recordOutcome(openaiKey(), failure(429, until));
+    await breaker.recordOutcome(openaiKey(), failure(502, until - 20_000));
+    expect(await health([openaiId, "other-model"])).toBeUndefined();
+    const persisted = await runInDurableObject(breaker, (_instance, state) =>
+      state.storage.sql.exec("SELECT state, open_until, status FROM routing_targets WHERE account_id = ? AND upstream_model = ?", ...openaiKey()).one());
+    expect(persisted).toEqual({ state: "open", open_until: until, status: 429 });
   });
 
   it("shapes FreePi requests like the free-pi CLI (session, client version, turn)", async () => {

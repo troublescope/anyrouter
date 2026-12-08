@@ -10,9 +10,9 @@ src/
   index.ts                 Endpoint Hono, autentikasi, validasi
   admin/                   Validasi JWT Cloudflare Access dan API konfigurasi
   api/                     Skema HTTP, respons error, pembaca JSON terbatas
-  router.ts                Prioritas combo, fallback, dan kebijakan cooldown
+  router.ts                Strategi combo, filter kemampuan, dan fallback
   storage.ts               Akses konfigurasi dan hash API key di D1
-  account-cooldown.ts       Durable Object SQLite per akun provider
+  account-cooldown.ts       Koordinator SQLite untuk circuit breaker, latensi, dan round robin
   providers/               Adapter OpenAI/Anthropic, eksekusi upstream, SSE
 migrations/
   0001_gateway.sql         Akun provider, alias, urutan target, dan router keys
@@ -67,11 +67,41 @@ curl -N http://localhost:8787/v1/chat/completions \
   -d '{"model":"router-default","messages":[{"role":"user","content":"Jelaskan D1 dalam satu kalimat."}],"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
+## Hubungkan Claude Code dan Codex
+
+Buat alias dengan target aktif dan gunakan **router key** (`ar_…`), bukan key provider. Contoh di bawah memakai alias `router-default` dari seed.
+
+**Claude Code** memakai base URL tanpa `/v1`:
+
+```sh
+ANTHROPIC_BASE_URL=http://localhost:8787 ANTHROPIC_API_KEY="$ROUTER_KEY" claude --model router-default
+```
+
+Gunakan satu kredensial router. Jika `ANTHROPIC_AUTH_TOKEN` juga disetel, hapus atau samakan nilainya dengan `ANTHROPIC_API_KEY`.
+
+**Codex CLI** memakai `/v1/responses`. Tambahkan ke `~/.codex/config.toml`:
+
+```toml
+model_provider = "anyrouter"
+model = "router-default"
+
+[model_providers.anyrouter]
+name = "Anyrouter"
+base_url = "http://localhost:8787/v1"
+env_key = "ROUTER_KEY"
+wire_api = "responses"
+```
+
+Ekspor `ROUTER_KEY` sebelum menjalankan `codex`. Responses bersifat stateless di router: `store` diabaikan dan riwayat dikirim via `input`, bukan `previous_response_id`.
+
 ## Perilaku MVP
 
-- **`GET /v1/models`** menampilkan alias aktif dengan setidaknya satu akun aktif. Ini daftar konfigurasi, bukan cek kesehatan atau kredensial upstream.
-- **`POST /v1/chat/completions`** mendukung JSON atau SSE (`stream: true`), satu choice, pesan teks (string atau array part `text`), dan function tool calls termasuk `tool_choice`, `parallel_tool_calls`, serta pesan `tool`. Nilai `model` adalah alias D1, juga pada respons. Tool non-search **dieksekusi oleh klien**, bukan gateway. Untuk Anthropic, letakkan pesan `system`/`developer` sebelum dialog; limit output default 1.024 token jika tidak diberikan. Parameter yang didukung ada di [`src/api/chat-schema.ts`](src/api/chat-schema.ts); belum ada multimodal, `response_format`, atau opsi reasoning khusus provider.
-- **Combo** dicoba menurut `model_routes.priority` (angka terkecil dulu, maksimal 8 target). Kredensial hilang dan akun cooldown dilewati. Error upstream sebelum respons JSON lengkap atau sebelum frame SSE pertama memicu fallback. Respons upstream `429` mengikuti `Retry-After` (detik atau HTTP-date, 1 detik–24 jam; default 60 detik), masalah otorisasi akun default 60 detik, dan kegagalan sementara default 15 detik. Penolakan input atau model upstream yang tidak ditemukan tidak memblokir seluruh akun. Jika semua target yang dapat digunakan terkena rate limit, router mengembalikan `429` dan `Retry-After` jika diketahui.
+- **`GET /v1/models`** menampilkan alias aktif dengan setidaknya satu akun aktif. Jika katalog menyediakan metadata, alias combo menyertakan `context_length` minimum yang diketahui dan `capabilities` (`tools`, `vision`, `reasoning`); nilai yang tidak diketahui tidak ditampilkan. Ini bukan cek kesehatan atau kredensial upstream.
+- **`POST /v1/chat/completions`** mendukung JSON/SSE, satu choice, dan function tool calls. Parameter yang didukung ada di [`src/api/chat-schema.ts`](src/api/chat-schema.ts). Tool non-search **dieksekusi oleh klien**, bukan gateway.
+- **`POST /v1/messages`** menerima format Anthropic (teks, gambar, tool, dan thinking untuk target native yang mendukungnya). Stream native diteruskan tanpa mengubah payload event. **`POST /v1/messages/count_tokens`** memberi estimasi lokal `chars/4` tanpa memanggil provider.
+- **`POST /v1/responses`** menerima input teks atau riwayat message/function dan mengembalikan Responses JSON/SSE dengan usage jika tersedia.
+- **Combo** menyaring target berdasarkan dukungan tool dan batas konteks yang diketahui. Strategi `priority` (default) mengikuti `model_routes.priority` dan memakai rendezvous hashing hanya saat prioritas sama. Pilihan lain: `round_robin`, `weighted`, `fastest` (TTFB EWMA), dan `cheapest` (model gratis dulu). Atur strategi dan bobot lewat dashboard.
+- **Fallback** melewati target dalam cooldown. Dua kegagalan sementara atau satu `429` membuka circuit breaker per akun dan model; backoff mulai dari 10 detik dan menghormati `Retry-After` yang lebih panjang. `401`/`403` menandai akun perlu autentikasi ulang selama 30 menit; `content-blocked` dan `model_not_found` menahan target masing-masing 12 detik dan 10 menit. Kesalahan input `400`/`413`/`422` langsung dikembalikan tanpa fallback.
 - **Streaming** tidak berganti provider setelah frame pertama; jika gagal, router mengirim frame error tanpa `[DONE]`. Batas waktu 25 detik per target untuk memperoleh respons JSON lengkap atau frame SSE pertama; SSE maksimum 5 menit per target. Batas body request 1 MiB dan respons JSON upstream 8 MiB.
 - **`search`** boleh dihilangkan atau diisi `off`. `auto` dan `native` mengembalikan `400` sampai fase web search.
 
@@ -109,7 +139,7 @@ Dashboard dan semua endpoint `/admin` menolak akses sampai validasi JWT dikonfig
 
 Perubahan akun, urutan combo, dan router key langsung tersimpan di D1, tanpa SQL atau deployment ulang. Ganti key provider lewat **Edit**; nilai sebelumnya tidak pernah dikirim kembali ke browser. Jika sebelumnya memakai `PROVIDER_API_KEYS`, key baru dari dashboard akan menggantikan key legacy untuk akun itu. Router key hanya ditampilkan saat dibuat dan hanya hash-nya disimpan. **Revoke** membatalkan akses untuk request berikutnya.
 
-Pemeriksaan lokal: `npm run typecheck`, `npm test`, dan `npm run build` (dry run, tidak mengunggah apa pun). Setelah mengubah binding Wrangler, jalankan `npm run types` untuk memperbarui `worker-configuration.d.ts`.
+Pemeriksaan lokal: `npm run typecheck`, `npm test`, dan `npm run build` (dry run, tidak mengunggah apa pun). Di Termux, gunakan [harness mock tanpa Wrangler](docs/ARCHITECTURE.md#local-harness-stage-3-no-wrangler). Setelah mengubah binding Wrangler, jalankan `npm run types` untuk memperbarui `worker-configuration.d.ts`.
 
 ## Tahap berikutnya
 

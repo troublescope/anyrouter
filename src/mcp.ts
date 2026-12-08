@@ -1,8 +1,9 @@
 import { Hono } from "hono";
 import { chatSchema } from "./api/chat-schema";
+import { guardRouterHop, type RouterHop } from "./api/hop";
 import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
 import { BodyLimitError, readJson } from "./api/json";
-import { routeChat } from "./router";
+import { routeChat, type RouteChatMeta } from "./router";
 import { findRouterKey, listModels } from "./storage";
 
 /**
@@ -11,7 +12,7 @@ import { findRouterKey, listModels } from "./storage";
  * Anyrouter model as tools. No server-side sessions: initialize completes
  * in-line and notifications are accepted silently (202).
  */
-export const mcp = new Hono<{ Bindings: Env; Variables: { routerKeyId: string | null } }>();
+export const mcp = new Hono<{ Bindings: Env; Variables: { routerKeyId: string | null; routerHop: RouterHop } }>();
 
 const MAX_MCP_BYTES = 1024 * 1024;
 const PROTOCOL_VERSION = "2025-03-26";
@@ -71,7 +72,7 @@ const TOOLS = [
   },
 ] as const;
 
-async function callChatCompletion(env: Env, routerKeyId: string | null, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+async function callChatCompletion(env: Env, meta: RouteChatMeta, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
   const parsed = chatSchema.safeParse({
     model: args.model,
     messages: args.messages,
@@ -83,7 +84,7 @@ async function callChatCompletion(env: Env, routerKeyId: string | null, args: Re
     const issue = parsed.error.issues[0];
     return toolText(`Invalid chat_completion arguments: ${issue?.path.join(".") || "request"} — ${issue?.message ?? "check fields"}`, true);
   }
-  const response = await routeChat(env, parsed.data, signal, crypto.randomUUID(), { routerKeyId });
+  const response = await routeChat(env, parsed.data, signal, crypto.randomUUID(), meta);
   const text = await response.text();
   let payload: unknown;
   try { payload = JSON.parse(text); } catch { payload = null; }
@@ -107,10 +108,10 @@ async function callChatCompletion(env: Env, routerKeyId: string | null, args: Re
   }, null, 2));
 }
 
-async function handleToolCall(env: Env, routerKeyId: string | null, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
+async function handleToolCall(env: Env, meta: RouteChatMeta, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
   switch (name) {
     case "list_models": {
-      const models = await listModels(env);
+      const models = await listModels(env, meta.routerHop);
       return toolText(models.map((m) => m.id).join("\n") || "(no models configured)");
     }
     case "list_providers": {
@@ -122,14 +123,15 @@ async function handleToolCall(env: Env, routerKeyId: string | null, name: string
         : "(no provider accounts configured)");
     }
     case "chat_completion":
-      return callChatCompletion(env, routerKeyId, args, signal);
+      return callChatCompletion(env, meta, args, signal);
     default:
       return toolText(`Unknown tool: ${name}`, true);
   }
 }
 
+mcp.use("*", guardRouterHop);
 mcp.use("*", async (c, next) => {
-  const keyId = await findRouterKey(c.env.DB, c.req.header("Authorization"));
+  const keyId = await findRouterKey(c.env.DB, c.req.header("Authorization"), c.req.header("x-api-key"));
   if (!keyId) {
     return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Missing or invalid router API key" } }, 401, {
       "WWW-Authenticate": 'Bearer realm="anyrouter"',
@@ -191,7 +193,10 @@ mcp.post("/", async (c) => {
       const args = (params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
         ? params.arguments
         : {}) as Record<string, unknown>;
-      const result = await handleToolCall(c.env, c.var.routerKeyId, name, args, c.req.raw.signal);
+      const result = await handleToolCall(c.env, {
+        routerKeyId: c.var.routerKeyId, routerHop: c.var.routerHop,
+        waitUntil: (promise) => { try { c.executionCtx.waitUntil(promise); } catch {} },
+      }, name, args, c.req.raw.signal);
       return c.json(rpcResult(id, result));
     }
     default:

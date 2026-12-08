@@ -1,19 +1,25 @@
 import { z } from "zod";
 
 const cacheControl = z.looseObject({ type: z.string().min(1) });
-const textPart = z.strictObject({ type: z.literal("text"), text: z.string(), cache_control: cacheControl.optional() });
+const textPart = z.object({ type: z.literal("text"), text: z.string(), cache_control: cacheControl.optional() });
 const content = z.union([z.string(), z.array(textPart).min(1)]);
+const imagePart = z.object({
+  type: z.literal("image_url"),
+  image_url: z.object({ url: z.string().min(1), detail: z.enum(["auto", "low", "high"]).optional() }),
+  cache_control: cacheControl.optional(),
+});
+const userContent = z.union([z.string(), z.array(z.discriminatedUnion("type", [textPart, imagePart])).min(1)]);
 const functionName = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const toolCallId = z.string().min(1).max(256);
-const functionCall = z.strictObject({
+const functionCall = z.object({
   id: toolCallId,
   type: z.literal("function"),
-  function: z.strictObject({ name: functionName, arguments: z.string() }),
+  function: z.object({ name: functionName, arguments: z.string() }),
 });
-const tool = z.strictObject({
+const tool = z.object({
   type: z.literal("function"),
   cache_control: cacheControl.optional(),
-  function: z.strictObject({
+  function: z.object({
     name: functionName,
     description: z.string().optional(),
     parameters: z.record(z.string(), z.unknown()).optional(),
@@ -23,10 +29,11 @@ const tool = z.strictObject({
 });
 const toolChoice = z.union([
   z.enum(["none", "auto", "required"]),
-  z.strictObject({ type: z.literal("function"), function: z.strictObject({ name: functionName }) }),
+  z.object({ type: z.literal("function"), function: z.object({ name: functionName }) }),
 ]);
 const message = z.discriminatedUnion("role", [
-  z.object({ role: z.enum(["user", "system", "developer"]), content, cache_control: cacheControl.optional() }),
+  z.object({ role: z.enum(["system", "developer"]), content, cache_control: cacheControl.optional() }),
+  z.object({ role: z.literal("user"), content: userContent, cache_control: cacheControl.optional() }),
   z.object({
     role: z.literal("assistant"),
     content: content.nullish(),
@@ -65,9 +72,6 @@ export const chatSchema = z.object({
   if (input.stream_options && !input.stream) {
     ctx.addIssue({ code: "custom", path: ["stream_options"], message: "stream_options requires stream=true" });
   }
-  if (input.max_tokens && input.max_completion_tokens) {
-    ctx.addIssue({ code: "custom", path: ["max_completion_tokens"], message: "Set only one token limit" });
-  }
   const names = new Set(input.tools?.map(({ function: fn }) => fn.name));
   if (input.tools && names.size !== input.tools.length) {
     ctx.addIssue({ code: "custom", path: ["tools"], message: "Tool names must be unique" });
@@ -76,6 +80,9 @@ export const chatSchema = z.object({
       typeof input.tool_choice === "object" && !names.has(input.tool_choice.function.name)) {
     ctx.addIssue({ code: "custom", path: ["tool_choice"], message: "Selected function tools must be declared in tools" });
   }
+}).transform((input) => {
+  if (input.max_completion_tokens !== undefined) delete input.max_tokens;
+  return input;
 });
 
 export type ChatRequest = z.infer<typeof chatSchema>;

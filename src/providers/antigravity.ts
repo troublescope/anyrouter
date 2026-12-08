@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { ANTIGRAVITY_USER_AGENT } from "../antigravity-oauth";
 import type { ChatRequest } from "../api/chat-schema";
-import { checkPayloadError, isRecord, UpstreamError, type ProviderAdapter, type ProviderCall } from "./types";
+import { checkPayloadError, isRecord, UpstreamError, type ProviderAdapter, type ProviderCall, type StreamPacket } from "./types";
 
 /**
  * Antigravity backend = Google Cloud Code Assist (daily host). Requests use
@@ -24,7 +24,8 @@ type Part =
   | { text: string }
   | { functionCall: { id?: string; name: string; args?: unknown } }
   | { functionResponse: { id?: string; name: string; response: { result: string } } }
-  | { inlineData: { mimeType?: string; data: string } };
+  | { inlineData: { mimeType?: string; data: string } }
+  | { fileData: { fileUri: string } };
 
 interface Content { role: "user" | "model"; parts: Part[] }
 
@@ -49,6 +50,13 @@ function messageParts(message: ChatRequest["messages"][number]): Part[] {
   if (Array.isArray(message.content)) {
     for (const part of message.content) {
       if (part.type === "text" && part.text) parts.push({ text: part.text });
+      if (part.type === "image_url") {
+        const { url } = part.image_url;
+        const prefix = /^data:(image\/(?:jpeg|png|gif|webp));base64,/.exec(url);
+        if (prefix) parts.push({ inlineData: { mimeType: prefix[1], data: url.slice(prefix[0].length) } });
+        else if (/^https?:\/\//i.test(url)) parts.push({ fileData: { fileUri: url } });
+        else throw new UpstreamError(400);
+      }
     }
   }
   return parts;
@@ -229,46 +237,74 @@ function mapResponse(payload: unknown, call: ProviderCall): object {
   };
 }
 
-function mapStreamChunk(payload: unknown, call: ProviderCall, state: { id: string }): object[] {
+interface StreamTool { index: number; id: string; hasArguments: boolean }
+interface StreamState { id: string; tools: Map<string, StreamTool>; nextTool: number }
+
+function mapStreamChunk(payload: unknown, call: ProviderCall, state: StreamState): StreamPacket {
   if (!isRecord(payload)) throw new UpstreamError();
   const response = isRecord(payload.response) ? payload.response : payload;
-  if (!isRecord(response)) throw new UpstreamError();
   const candidates = Array.isArray(response.candidates) ? response.candidates : [];
   const candidate = isRecord(candidates[0]) ? candidates[0] : {};
   const content = isRecord(candidate.content) ? candidate.content : {};
   const parts = Array.isArray(content.parts) ? content.parts : [];
+  const terminal = typeof candidate.finishReason === "string" && candidate.finishReason.length > 0 &&
+    candidate.finishReason !== "FINISH_REASON_UNSPECIFIED";
   const delta: Record<string, unknown> = {};
   let text = "";
-  const toolCalls: unknown[] = [];
+  const toolCalls: object[] = [];
+  const anonymousSlots = new Map<string, number>();
   for (const part of parts) {
     if (!isRecord(part)) continue;
     if (typeof part.text === "string") text += part.text;
-    if (isRecord(part.functionCall)) {
-      const fn = part.functionCall;
-      toolCalls.push({
-        index: toolCalls.length,
-        id: typeof fn.id === "string" && fn.id ? fn.id : `call_${crypto.randomUUID().slice(0, 8)}`,
-        type: "function",
-        function: { name: String(fn.name ?? "tool"), arguments: typeof fn.args === "string" ? fn.args : JSON.stringify(fn.args ?? {}) },
-      });
+    if (!isRecord(part.functionCall)) continue;
+    const fn = part.functionCall;
+    const name = String(fn.name ?? "tool");
+    const id = typeof fn.id === "string" && fn.id ? fn.id : undefined;
+    const slot = fn.index ?? part.index;
+    // Native ID-less object calls are complete parts. Legacy string deltas without
+    // IDs or slots use the occurrence of their name among anonymous calls in this event.
+    let key = id ? `id:${id}` : typeof slot === "number" ? `slot:${slot}` : undefined;
+    if (!key && typeof fn.args === "string") {
+      const occurrence = anonymousSlots.get(name) ?? 0;
+      anonymousSlots.set(name, occurrence + 1);
+      key = `anonymous:${occurrence}:${name}`;
+    }
+    let tool = key ? state.tools.get(key) : undefined;
+    const args = typeof fn.args === "string" ? fn.args
+      : !tool?.hasArguments && (fn.args != null || !key || terminal) ? JSON.stringify(fn.args ?? {}) : "";
+    if (tool) {
+      if (args) {
+        tool.hasArguments = true;
+        toolCalls.push({ index: tool.index, function: { arguments: args } });
+      }
+    } else {
+      tool = { index: state.nextTool++, id: id ?? `call_${crypto.randomUUID()}`, hasArguments: args !== "" };
+      if (key) state.tools.set(key, tool);
+      toolCalls.push({ index: tool.index, id: tool.id, type: "function", function: { name, arguments: args } });
+    }
+  }
+  if (terminal) {
+    for (const tool of state.tools.values()) {
+      if (!tool.hasArguments) {
+        tool.hasArguments = true;
+        toolCalls.push({ index: tool.index, function: { arguments: "{}" } });
+      }
     }
   }
   if (text) delta.content = text;
   if (toolCalls.length) delta.tool_calls = toolCalls;
-  const usage = isRecord(response.usageMetadata) ? response.usageMetadata : null;
-  const finish = candidate.finishReason ? finishReason(candidate.finishReason) : (toolCalls.length ? "tool_calls" : null);
-  const out: object[] = [];
-  out.push({
+  const rawUsage = isRecord(response.usageMetadata) ? response.usageMetadata : payload.usageMetadata;
+  const usage = isRecord(rawUsage) ? {
+    ...(typeof rawUsage.promptTokenCount === "number" ? { prompt_tokens: rawUsage.promptTokenCount } : {}),
+    ...(typeof rawUsage.candidatesTokenCount === "number" ? { completion_tokens: rawUsage.candidatesTokenCount } : {}),
+    ...(typeof rawUsage.totalTokenCount === "number" ? { total_tokens: rawUsage.totalTokenCount } : {}),
+  } : undefined;
+  const finish = terminal ? (state.nextTool && candidate.finishReason === "STOP" ? "tool_calls" : finishReason(candidate.finishReason)) : null;
+  const chunks = text || toolCalls.length || terminal ? [{
     id: state.id, object: "chat.completion.chunk", created: call.created, model: call.input.model,
     choices: [{ index: 0, delta, finish_reason: finish }],
-  });
-  if (finish && usage) {
-    out.push({
-      id: state.id, object: "chat.completion.chunk", created: call.created, model: call.input.model,
-      choices: [], usage: { prompt_tokens: Number(usage.promptTokenCount ?? 0), completion_tokens: Number(usage.candidatesTokenCount ?? 0), total_tokens: Number(usage.totalTokenCount ?? 0) },
-    });
-  }
-  return out;
+  }] : [];
+  return { chunks, usage, terminal };
 }
 
 export function createAntigravityAdapter(): ProviderAdapter {
@@ -347,18 +383,12 @@ export function createAntigravityAdapter(): ProviderAdapter {
     },
 
     stream(call) {
-      const state = { id: `chatcmpl-${crypto.randomUUID().slice(0, 8)}`, finished: false };
+      const state: StreamState = { id: `chatcmpl-${crypto.randomUUID().slice(0, 8)}`, tools: new Map(), nextTool: 0 };
       return ({ data, event }) => {
-        if (data === "[DONE]") return { chunks: [], done: true as const };
         if (event === "ping") return;
         const parsed: unknown = JSON.parse(data);
         checkPayloadError(parsed, event);
-        const chunks = mapStreamChunk(parsed, call, state);
-        const last = chunks[chunks.length - 1];
-        if (isRecord(last) && Array.isArray(last.choices) && last.choices.some((c) => isRecord(c) && typeof c.finish_reason === "string")) {
-          state.finished = true;
-        }
-        return { chunks };
+        return mapStreamChunk(parsed, call, state);
       };
     },
   };

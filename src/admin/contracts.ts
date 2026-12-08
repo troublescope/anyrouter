@@ -1,5 +1,8 @@
 import type { ProviderName } from "../providers/types";
 
+export const COMBO_STRATEGIES = ["priority", "round_robin", "weighted", "fastest", "cheapest"] as const;
+export type ComboStrategy = (typeof COMBO_STRATEGIES)[number];
+
 export interface ProviderAccount {
   id: string;
   label: string;
@@ -8,16 +11,19 @@ export interface ProviderAccount {
   credentialSource: "encrypted" | "worker-secret" | "missing";
   cooldownUntilMs: number | null;
   cooldownStatus: number | null;
+  needsReauth: boolean;
 }
 
 export interface ComboTarget {
   accountId: string;
   upstreamModel: string;
+  weight?: number;
 }
 
 export interface Combo {
   id: string;
   enabled: boolean;
+  strategy: ComboStrategy;
   routes: ComboTarget[];
 }
 
@@ -62,6 +68,7 @@ export interface ModelMetadata {
   completionPricePerM?: number;
   supportsTools?: boolean;
   supportsVision?: boolean;
+  supportsReasoning?: boolean;
 }
 
 export interface ProviderMetric {

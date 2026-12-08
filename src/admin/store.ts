@@ -1,4 +1,6 @@
+import { ROUTING_OBJECT } from "../account-cooldown";
 import type { AdminConfig, Combo, ProviderAccount, UsageLogEntry, UsageSummary } from "./contracts";
+import type { RouterHop } from "../api/hop";
 import { discoverPrefixedModelsWithMeta } from "../catalog";
 import type { EncryptedCredential } from "../credentials";
 import { FIRECRAWL_SETTING_KEY, listFirecrawlKeySummaries } from "../firecrawl";
@@ -6,7 +8,7 @@ import type { FirecrawlEnv } from "../firecrawl";
 import { providerNames } from "../providers";
 import { readProviderKeys } from "../storage";
 
-type AccountRow = Omit<ProviderAccount, "enabled" | "credentialSource"> & {
+type AccountRow = Pick<ProviderAccount, "id" | "label" | "provider"> & {
   enabled: number;
   secret_ref: string;
   encrypted: number;
@@ -14,14 +16,14 @@ type AccountRow = Omit<ProviderAccount, "enabled" | "credentialSource"> & {
 
 export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt`;
 
-export async function listAdminConfig(env: Env, options: { refreshModels?: boolean } = {}): Promise<AdminConfig> {
+export async function listAdminConfig(env: Env, options: { refreshModels?: boolean; routerHop?: RouterHop } = {}): Promise<AdminConfig> {
   const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, discovered, metricRows] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
       k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
-    env.DB.prepare("SELECT id, enabled FROM models ORDER BY id").all<{ id: string; enabled: number }>(),
-    env.DB.prepare(`SELECT model_id, account_id AS accountId, upstream_model AS upstreamModel
-      FROM model_routes ORDER BY model_id, priority`).all<Combo["routes"][number] & { model_id: string }>(),
+    env.DB.prepare("SELECT id, enabled, strategy FROM models ORDER BY id").all<Pick<Combo, "id" | "strategy"> & { enabled: number }>(),
+    env.DB.prepare(`SELECT model_id, account_id AS accountId, upstream_model AS upstreamModel, weight
+      FROM model_routes ORDER BY model_id, priority, account_id, upstream_model`).all<Combo["routes"][number] & { model_id: string }>(),
     env.DB.prepare(`SELECT ${keyFields} FROM router_keys ORDER BY created_at DESC, id`).all<AdminConfig["keys"][number]>(),
     listFirecrawlKeySummaries(env as FirecrawlEnv),
     env.DB.prepare(`SELECT COUNT(*) AS totalRequests,
@@ -46,7 +48,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       cost_usd_micros AS costUsdMicros, created_at AS createdAt
       FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>()
       .catch(() => ({ results: [] })),
-    discoverPrefixedModelsWithMeta(env, { forceRefresh: options.refreshModels }).catch(() => ({ models: [], staleProviders: [], modelMetadata: {} })),
+    discoverPrefixedModelsWithMeta(env, { forceRefresh: options.refreshModels, routerHop: options.routerHop }).catch(() => ({ models: [], staleProviders: [], modelMetadata: {} })),
     env.DB.prepare(`SELECT account_id AS accountId,
       ROUND(AVG(latency_ms)) AS avgLatencyMs,
       SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS successRate,
@@ -55,21 +57,22 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>()
       .catch(() => ({ results: [] })),
   ]);
-  const cooldowns = await Promise.all(accounts.results.map(async ({ id }) => {
+  const health = await (async () => {
     try {
-      return await env.ACCOUNT_COOLDOWN.getByName(id).getCooldown();
+      const rows = await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).describeAccounts(accounts.results.map(({ id }) => id));
+      return new Map(rows.map((row) => [row.account_id, row]));
     } catch {
-      return null;
+      return new Map<string, never>();
     }
-  }));
+  })();
   let legacy: ReadonlyMap<string, string> = new Map();
   try {
     legacy = readProviderKeys(env.PROVIDER_API_KEYS);
   } catch {
     // The console can configure encrypted credentials even if the optional legacy map is invalid.
   }
-  const byModel = new Map<string, Combo>(combos.results.map(({ id, enabled }) => [id, { id, enabled: enabled === 1, routes: [] }]));
-  for (const { model_id, accountId, upstreamModel } of routes.results) byModel.get(model_id)?.routes.push({ accountId, upstreamModel });
+  const byModel = new Map<string, Combo>(combos.results.map(({ id, enabled, strategy }) => [id, { id, enabled: enabled === 1, strategy, routes: [] }]));
+  for (const { model_id, accountId, upstreamModel, weight } of routes.results) byModel.get(model_id)?.routes.push({ accountId, upstreamModel, weight });
   const usageSummary: UsageSummary = {
     totalRequests: summaryRow?.totalRequests ?? 0,
     successRequests: summaryRow?.successRequests ?? 0,
@@ -89,11 +92,12 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     };
   }
   return {
-    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted }, index) => ({
+    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted }) => ({
       id, label, provider, enabled: enabled === 1,
       credentialSource: encrypted ? "encrypted" : legacy.has(secret_ref) ? "worker-secret" : "missing",
-      cooldownUntilMs: cooldowns[index]?.until_ms ?? null,
-      cooldownStatus: cooldowns[index]?.status ?? null,
+      cooldownUntilMs: health.get(id)?.open_until ?? null,
+      cooldownStatus: health.get(id)?.status ?? null,
+      needsReauth: health.get(id)?.needsReauth === 1,
     })),
     providers: providerNames,
     combos: [...byModel.values()],
@@ -123,14 +127,14 @@ export function replaceCredential(db: D1Database, id: string, { iv, ciphertext }
     ON CONFLICT(account_id) DO UPDATE SET iv = excluded.iv, ciphertext = excluded.ciphertext`).bind(iv, ciphertext, id);
 }
 
-export async function writeCombo(db: D1Database, id: string, combo: Omit<Combo, "id">, update: boolean): Promise<boolean> {
+export async function writeCombo(db: D1Database, id: string, combo: Omit<Combo, "id" | "strategy"> & Partial<Pick<Combo, "strategy">>, update: boolean): Promise<boolean> {
   const statements = update ? [
-    db.prepare("UPDATE models SET enabled = ? WHERE id = ?").bind(Number(combo.enabled), id),
+    db.prepare("UPDATE models SET enabled = ?, strategy = COALESCE(?, strategy) WHERE id = ?").bind(Number(combo.enabled), combo.strategy ?? null, id),
     db.prepare("DELETE FROM model_routes WHERE model_id = ?").bind(id),
-  ] : [db.prepare("INSERT INTO models (id, enabled) VALUES (?, ?)").bind(id, Number(combo.enabled))];
+  ] : [db.prepare("INSERT INTO models (id, enabled, strategy) VALUES (?, ?, ?)").bind(id, Number(combo.enabled), combo.strategy ?? "priority")];
   for (const [index, target] of combo.routes.entries()) {
-    statements.push(db.prepare(`INSERT INTO model_routes (model_id, priority, account_id, upstream_model)
-      SELECT id, ?, ?, ? FROM models WHERE id = ?`).bind(index + 1, target.accountId, target.upstreamModel, id));
+    statements.push(db.prepare(`INSERT INTO model_routes (model_id, priority, account_id, upstream_model, weight)
+      SELECT id, ?, ?, ?, ? FROM models WHERE id = ?`).bind(index + 1, target.accountId, target.upstreamModel, target.weight ?? 1, id));
   }
   // D1 batches are transactional; a failed insert must not erase the existing route order.
   const [saved] = await db.batch(statements);

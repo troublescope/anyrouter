@@ -1,26 +1,25 @@
+import type { ModelMetadata } from "./admin/contracts";
+import { routedProviderHeaders, type RouterHop } from "./api/hop";
 import { decryptCredential } from "./credentials";
 import { adapters } from "./providers";
 import { noteFreePiClientVersion } from "./providers/freepi";
-import type { ProviderName } from "./providers/types";
+import { isRecord, type ProviderName } from "./providers/types";
 import { readProviderKeys } from "./storage";
 import { redact } from "./redact";
 import type { RouteTarget } from "./storage";
 
 const CATALOG_FRESH_TTL_MS = 60 * 60 * 1000; // 1 hour fresh cache
 const CATALOG_KV_TTL_SECONDS = 7 * 24 * 60 * 60; // Keep stale fallback in KV for 7 days
+const ROUTING_METADATA_TTL_MS = 30_000;
+const ROUTING_METADATA_CACHE_SIZE = 512;
+const catalogKey = (provider: string, accountId: string) => `catalog:v2:${provider}:${accountId}`;
+const routingMetadata = new WeakMap<KVNamespace, Map<string, { value: RouteTarget["metadata"]; at: number }>>();
 
-export interface CatalogModelMeta {
-  id: string;
-  contextLength?: number;
-  promptPricePerM?: number;
-  completionPricePerM?: number;
-  supportsTools?: boolean;
-  supportsVision?: boolean;
-}
+type CatalogMetadata = Record<string, ModelMetadata>;
 
 interface CachedCatalogEntry {
   ids: string[];
-  meta?: Record<string, Omit<CatalogModelMeta, "id">>;
+  meta?: CatalogMetadata;
   fetchedAt: number;
 }
 
@@ -46,10 +45,12 @@ function toPricePerM(raw: unknown): number | undefined {
   return Math.round(num * 1_000_000 * 10000) / 10000;
 }
 
-export function parseProviderModelMeta(payload: unknown): {
-  ids: string[];
-  meta: Record<string, Omit<CatalogModelMeta, "id">>;
-} {
+function capability(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  return isRecord(value) && typeof value.supported === "boolean" ? value.supported : undefined;
+}
+
+export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta: CatalogMetadata } {
   if (!payload || typeof payload !== "object") return { ids: [], meta: {} };
   const record = payload as { data?: unknown; models?: unknown };
   const items: unknown[] = Array.isArray(record.data)
@@ -62,7 +63,7 @@ export function parseProviderModelMeta(payload: unknown): {
           )
         : [];
   const ids: string[] = [];
-  const meta: Record<string, Omit<CatalogModelMeta, "id">> = {};
+  const meta: CatalogMetadata = Object.create(null);
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const entry = item as Record<string, unknown>;
@@ -71,26 +72,27 @@ export function parseProviderModelMeta(payload: unknown): {
     const id = entry.id.trim();
     ids.push(id);
 
-    const ctx = typeof entry.context_length === "number" && entry.context_length > 0
-      ? entry.context_length
-      : typeof entry.context_window === "number" && entry.context_window > 0
-        ? entry.context_window
-        : undefined;
+    const ctx = [entry.context_length, entry.context_window, entry.max_input_tokens]
+      .find((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0);
     const pricing = entry.pricing && typeof entry.pricing === "object" ? (entry.pricing as Record<string, unknown>) : undefined;
     const promptPricePerM = pricing ? toPricePerM(pricing.prompt) : undefined;
     const completionPricePerM = pricing ? toPricePerM(pricing.completion) : undefined;
     const supportedParams = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : undefined;
-    const supportsTools = supportedParams ? supportedParams.includes("tools") : undefined;
-    const arch = entry.architecture && typeof entry.architecture === "object" ? (entry.architecture as Record<string, unknown>) : undefined;
+    const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
+    const supportsTools = capability(entry.supports_tools) ?? capability(capabilities?.tools) ?? supportedParams?.includes("tools");
+    const arch = isRecord(entry.architecture) ? entry.architecture : undefined;
     const inputMods = Array.isArray(arch?.input_modalities) ? arch.input_modalities : undefined;
-    const supportsVision = inputMods ? inputMods.includes("image") : undefined;
+    const supportsVision = capability(entry.supports_vision) ?? capability(capabilities?.image_input ?? capabilities?.vision) ?? inputMods?.includes("image");
+    const reasoningParam = supportedParams?.some((param) => param === "reasoning" || param === "include_reasoning" || param === "reasoning_effort");
+    const supportsReasoning = capability(entry.supports_reasoning) ?? capability(capabilities?.thinking ?? capabilities?.reasoning) ?? (reasoningParam || undefined);
 
     if (
       ctx !== undefined ||
       promptPricePerM !== undefined ||
       completionPricePerM !== undefined ||
       supportsTools !== undefined ||
-      supportsVision !== undefined
+      supportsVision !== undefined ||
+      supportsReasoning !== undefined
     ) {
       meta[id] = {
         ...(ctx !== undefined ? { contextLength: ctx } : {}),
@@ -98,6 +100,7 @@ export function parseProviderModelMeta(payload: unknown): {
         ...(completionPricePerM !== undefined ? { completionPricePerM } : {}),
         ...(supportsTools !== undefined ? { supportsTools } : {}),
         ...(supportsVision !== undefined ? { supportsVision } : {}),
+        ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
       };
     }
   }
@@ -121,8 +124,9 @@ async function filterSelectedModels(db: D1Database, accountId: string, ids: stri
 }
 
 export async function invalidateAccountModelCache(env: Env, provider: string, accountId: string): Promise<void> {
+  routingMetadata.delete(env.SEARCH_CACHE);
   await Promise.all([
-    env.SEARCH_CACHE.delete(`catalog:v2:${provider}:${accountId}`).catch(() => {}),
+    env.SEARCH_CACHE.delete(catalogKey(provider, accountId)).catch(() => {}),
     env.SEARCH_CACHE.delete(`catalog:v1:${provider}:${accountId}`).catch(() => {}),
   ]);
 }
@@ -131,11 +135,12 @@ async function fetchAccountModels(
   env: Env,
   row: AccountCredentialRow,
   apiKey: string,
+  routerHop?: RouterHop,
   forceRefresh = false,
-): Promise<{ ids: string[]; meta: Record<string, Omit<CatalogModelMeta, "id">>; stale: boolean }> {
+): Promise<{ ids: string[]; meta: CatalogMetadata; stale: boolean }> {
   const adapter = adapters[row.provider];
   if (!adapter?.models) return { ids: [], meta: {}, stale: false };
-  const cacheKey = `catalog:v2:${row.provider}:${row.account_id}`;
+  const cacheKey = catalogKey(row.provider, row.account_id);
   const cached = await env.SEARCH_CACHE.get<CachedCatalogEntry>(cacheKey, "json").catch(() => null);
   if (!forceRefresh && cached && Array.isArray(cached.ids) && Date.now() - cached.fetchedAt < CATALOG_FRESH_TTL_MS) {
     return {
@@ -149,10 +154,10 @@ async function fetchAccountModels(
   try {
     const res = await fetch(url, {
       method,
-      headers,
+      headers: routedProviderHeaders({ url, headers }, adapter.isRouter, routerHop),
       ...(reqBody !== undefined ? { body: reqBody } : {}),
       signal: AbortSignal.timeout(5_000),
-      redirect: "follow",
+      redirect: "error",
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
@@ -182,6 +187,7 @@ async function fetchAccountModels(
     if (ids.length) {
       const entry: CachedCatalogEntry = { ids, meta, fetchedAt: Date.now() };
       await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(entry), { expirationTtl: CATALOG_KV_TTL_SECONDS }).catch(() => {});
+      routingMetadata.delete(env.SEARCH_CACHE);
     }
     return { ids: await filterSelectedModels(env.DB, row.account_id, ids), meta, stale: false };
   } catch {
@@ -198,23 +204,25 @@ async function fetchAccountModels(
 
 export async function discoverPrefixedModelsWithMeta(
   env: Env,
-  options: { forceRefresh?: boolean } = {},
+  options: { forceRefresh?: boolean; routerHop?: RouterHop } = {},
 ): Promise<{
   models: ListedModel[];
   staleProviders: string[];
-  modelMetadata: Record<string, Omit<CatalogModelMeta, "id">>;
+  modelMetadata: CatalogMetadata;
+  accountMetadata: Map<string, CatalogMetadata>;
 }> {
   const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();
-  if (!results.length) return { models: [], staleProviders: [], modelMetadata: {} };
+  const accountMetadata = new Map<string, CatalogMetadata>();
+  if (!results.length) return { models: [], staleProviders: [], modelMetadata: {}, accountMetadata };
 
   let legacy: ReadonlyMap<string, string> = new Map();
   try { legacy = readProviderKeys(env.PROVIDER_API_KEYS); } catch {}
 
   const staleSet = new Set<string>();
-  const modelMetadata: Record<string, Omit<CatalogModelMeta, "id">> = {};
+  const modelMetadata: CatalogMetadata = {};
   const discovered = await Promise.all(results.map(async (row) => {
     let apiKey: string | undefined;
     try {
@@ -225,11 +233,11 @@ export async function discoverPrefixedModelsWithMeta(
       return [];
     }
     if (!apiKey) return [];
-    const { ids, meta, stale } = await fetchAccountModels(env, row, apiKey, Boolean(options.forceRefresh));
+    const { ids, meta, stale } = await fetchAccountModels(env, row, apiKey, options.routerHop, Boolean(options.forceRefresh));
+    accountMetadata.set(row.account_id, meta);
     if (stale) staleSet.add(row.provider);
     for (const id of ids) {
-      const m = meta[id];
-      if (m) modelMetadata[`${row.provider}/${id}`] = m;
+      if (Object.hasOwn(meta, id)) modelMetadata[`${row.provider}/${id}`] = meta[id]!;
     }
     return ids.map((id) => ({ provider: row.provider, id: `${row.provider}/${id}` }));
   }));
@@ -244,12 +252,7 @@ export async function discoverPrefixedModelsWithMeta(
       models.push({ id: item.id, object: "model", created, owned_by: item.provider });
     }
   }
-  return { models, staleProviders: [...staleSet], modelMetadata };
-}
-
-export async function discoverPrefixedModels(env: Env): Promise<ListedModel[]> {
-  const { models } = await discoverPrefixedModelsWithMeta(env);
-  return models;
+  return { models, staleProviders: [...staleSet], modelMetadata, accountMetadata };
 }
 
 export async function findPrefixedTargets(db: D1Database, model: string): Promise<RouteTarget[] | null> {
@@ -289,8 +292,43 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
     provider,
     secret_ref,
     upstream_model: upstreamModel,
+    priority: 0, weight: 1,
     credential: iv && ciphertext ? { iv, ciphertext } : null,
   }));
+}
+
+/** Configured routes use the existing catalog cache; chat never probes a provider just for metadata. */
+export async function attachCachedMetadata(env: Env, targets: RouteTarget[]): Promise<void> {
+  let cache = routingMetadata.get(env.SEARCH_CACHE);
+  if (!cache) routingMetadata.set(env.SEARCH_CACHE, cache = new Map());
+  const at = Date.now();
+  const uncached = targets.flatMap((target) => {
+    if (target.metadata !== undefined) return [];
+    const key = catalogKey(target.provider, target.account_id);
+    const modelKey = JSON.stringify([key, target.upstream_model]);
+    const entry = cache.get(modelKey);
+    if (entry && at >= entry.at && at - entry.at < ROUTING_METADATA_TTL_MS) {
+      target.metadata = entry.value;
+      return [];
+    }
+    return [{ target, key, modelKey }];
+  });
+  const keys = [...new Set(uncached.map(({ key }) => key))];
+  const catalogs = new Map<string, CachedCatalogEntry | null>();
+  for (let i = 0; i < keys.length; i += 100) {
+    const batch = await env.SEARCH_CACHE.get<CachedCatalogEntry>(keys.slice(i, i + 100), "json").catch(() => null);
+    if (batch) for (const [key, value] of batch) catalogs.set(key, value);
+  }
+  for (const { target, key, modelKey } of uncached) {
+    if (!catalogs.has(key)) continue; // A failed KV read should not populate the cache.
+    const meta = catalogs.get(key)?.meta;
+    const value = meta && Object.hasOwn(meta, target.upstream_model) ? meta[target.upstream_model] : undefined;
+    target.metadata = value;
+    const previous = cache.get(modelKey);
+    if (previous && previous.at > at) continue;
+    if (!previous && cache.size >= ROUTING_METADATA_CACHE_SIZE) cache.delete(cache.keys().next().value!);
+    cache.set(modelKey, { value, at });
+  }
 }
 
 function pickAutoModelForAccount(provider: ProviderName, ids: string[]): string | undefined {
@@ -305,7 +343,7 @@ function pickAutoModelForAccount(provider: ProviderName, ids: string[]): string 
  * Resolves either the virtual `"auto"` combo (one top model per enabled account)
  * or an unprefixed model name matched across all enabled accounts' catalogs.
  */
-export async function findAutoTargets(env: Env, model: string): Promise<RouteTarget[] | null> {
+export async function findAutoTargets(env: Env, model: string, routerHop?: RouterHop): Promise<RouteTarget[] | null> {
   const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
@@ -326,7 +364,7 @@ export async function findAutoTargets(env: Env, model: string): Promise<RouteTar
       return;
     }
     if (!apiKey) return;
-    const { ids } = await fetchAccountModels(env, row, apiKey);
+    const { ids, meta } = await fetchAccountModels(env, row, apiKey, routerHop);
     if (!ids.length) return;
 
     const matched = model === "auto"
@@ -339,6 +377,8 @@ export async function findAutoTargets(env: Env, model: string): Promise<RouteTar
       provider: row.provider,
       secret_ref: row.secret_ref,
       upstream_model: matched,
+      priority: 0, weight: 1,
+      metadata: Object.hasOwn(meta, matched) ? meta[matched] : {},
       credential: row.iv && row.ciphertext ? { iv: row.iv, ciphertext: row.ciphertext } : null,
     });
   }));

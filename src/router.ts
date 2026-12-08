@@ -1,27 +1,63 @@
+import type { RoutingKey, TargetHealth } from "./account-cooldown";
+import type { ComboStrategy } from "./admin/contracts";
+import type { ChatOutput } from "./api/chat-output";
 import type { ChatRequest } from "./api/chat-schema";
-import { errorResponse } from "./api/errors";
-import { findAutoTargets, findPrefixedTargets } from "./catalog";
+import { errorResponse as defaultErrorResponse } from "./api/errors";
+import type { RouterHop } from "./api/hop";
+import type { NativeMessagesRequest } from "./api/messages-input";
+import { attachCachedMetadata, findAutoTargets, findPrefixedTargets } from "./catalog";
 import { decryptCredential, sha256Hex } from "./credentials";
 import { FIRECRAWL_TOOLS, runFirecrawlTool } from "./firecrawl";
 import type { FirecrawlEnv } from "./firecrawl";
 import { adapters } from "./providers";
 import { executeProvider } from "./providers/execute";
-import { UpstreamError } from "./providers/types";
-import { findTargets, readProviderKeys } from "./storage";
-import type { RouteTarget } from "./storage";
-import { extractUsageMetrics, updateUsageMetrics, writeUsageLog } from "./usage";
-import type { UpstreamUsage } from "./usage";
+import { INCOMPLETE_FRAME, sseResponse, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE, StreamIncompleteError } from "./providers/sse";
+import { UpstreamError, type ProviderAdapter, type ProviderCall, type UpstreamUsage } from "./providers/types";
+import { routingHealth, routingKeyId } from "./routing-health";
+import { findTargets, readProviderKeys, type RouteTarget } from "./storage";
+import { enqueueUsageLog, extractUsageMetrics } from "./usage";
 
-function cooldownMs({ status, retryAfter }: UpstreamError): number {
-  const fallback = status === 429 || status === 401 || status === 403 ? 60_000 :
-    status === 408 || status >= 500 ? 15_000 : 0;
-  if (!fallback || !retryAfter) return fallback;
-  const delay = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
-  return Number.isNaN(delay) ? fallback : Math.min(24 * 60 * 60_000, Math.max(1000, delay));
+function retryAfterUntil(value: string | null): number {
+  const now = Date.now();
+  const header = value?.trim();
+  if (!header) return 0;
+  const until = /^\d+$/.test(header) ? now + Number(header) * 1000 : Date.parse(header);
+  return Number.isSafeInteger(until) && until > now ? until : 0;
 }
 
-function clientDisconnected() {
-  return errorResponse(499, "client_disconnected", "Client closed the request");
+function classifyFailure({ status, code }: UpstreamError) {
+  if (status === 508) return "loop";
+  if (status === 429 || status >= 500) return "transient";
+  if (status === 401 || status === 403) return "reauth";
+  if (status === 404 && code === "model_not_found") return "missing";
+  if (status === 400 && code === "content_blocked") return "content";
+  if (status === 400 || status === 413 || status === 422) return "client";
+  return "other";
+}
+
+const LATENCY_EXPLORATION_AFTER_MS = 60_000;
+
+const targetKey = (target: RouteTarget): RoutingKey => [target.account_id, target.upstream_model];
+
+function capableTargets(targets: RouteTarget[], input: ChatRequest): RouteTarget[] {
+  const requiresTools = Boolean(input.tools?.length) || input.search === "auto";
+  let requiresVision = false;
+  let chars = input.tools ? JSON.stringify(input.tools).length : 0;
+  for (const message of input.messages) {
+    if (typeof message.content === "string") chars += message.content.length;
+    else for (const part of message.content ?? []) {
+      if (part.type === "text") chars += part.text.length;
+      else requiresVision = true;
+    }
+    if (message.role === "assistant") {
+      chars += message.refusal?.length ?? 0;
+      for (const call of message.tool_calls ?? []) chars += call.function.arguments.length;
+    }
+  }
+  const estimatedTokens = Math.ceil(chars / 4) + (input.max_completion_tokens ?? input.max_tokens ?? 0);
+  return targets.filter(({ metadata }) => (!requiresTools || metadata?.supportsTools !== false) &&
+    (!requiresVision || metadata?.supportsVision !== false) &&
+    (metadata?.contextLength === undefined || estimatedTokens <= metadata.contextLength));
 }
 
 function promptCacheKey(input: ChatRequest): string {
@@ -30,21 +66,46 @@ function promptCacheKey(input: ChatRequest): string {
   return JSON.stringify({ model: input.model, tools: input.tools ?? null, system, firstTurn });
 }
 
-/**
- * Orders combo targets via Rendezvous (HRW) hashing on the stable prompt prefix
- * so multi-turn conversations stay sticky to one upstream target for prompt caching,
- * while different conversations balance across all healthy targets.
- */
-async function orderTargetsByCacheAffinity(targets: RouteTarget[], input: ChatRequest): Promise<RouteTarget[]> {
-  if (targets.length <= 1) return targets;
-  const prefixHash = await sha256Hex(promptCacheKey(input));
-  const scored = await Promise.all(targets.map(async (target, index) => ({
-    target,
-    index,
-    score: await sha256Hex(`${prefixHash}:${target.account_id}:${target.upstream_model}`),
-  })));
-  scored.sort((a, b) => (a.score === b.score ? a.index - b.index : a.score < b.score ? 1 : -1));
-  return scored.map((entry) => entry.target);
+async function rankTargets(
+  targets: RouteTarget[], input: ChatRequest, strategy: ComboStrategy,
+  health: Map<string, TargetHealth | undefined>, turn: number,
+): Promise<RouteTarget[]> {
+  if (targets.length < 2) return targets;
+  switch (strategy) {
+    case "round_robin": {
+      const offset = turn % targets.length;
+      return [...targets.slice(offset), ...targets.slice(0, offset)];
+    }
+    case "weighted":
+      // Sorting independent exponential draws samples by weight without replacing failed targets.
+      return targets.map((target) => ({ target, draw: -Math.log(1 - Math.random()) / target.weight }))
+        .sort((a, b) => a.draw - b.draw).map(({ target }) => target);
+    case "fastest": {
+      const now = Date.now();
+      const latency = (target: RouteTarget) => {
+        const state = health.get(routingKeyId(targetKey(target)));
+        // Give unmeasured and stale targets a turn without making separate probe requests.
+        return state && now - state.sampled_at < LATENCY_EXPLORATION_AFTER_MS ? state.ttfb_ms ?? 0 : 0;
+      };
+      return targets.sort((a, b) => latency(a) - latency(b));
+    }
+    case "cheapest": {
+      const price = ({ upstream_model, metadata }: RouteTarget) => upstream_model.toLowerCase().endsWith(":free") ? 0
+        : (metadata?.promptPricePerM ?? Infinity) + (metadata?.completionPricePerM ?? Infinity);
+      return targets.sort((a, b) => price(a) - price(b));
+    }
+    case "priority": {
+      const priorities = targets.map((target) => target.priority);
+      if (new Set(priorities).size === targets.length) return targets.sort((a, b) => a.priority - b.priority);
+      const prefixHash = await sha256Hex(promptCacheKey(input));
+      const scored = await Promise.all(targets.map(async (target) => ({
+        target,
+        score: priorities.indexOf(target.priority) === priorities.lastIndexOf(target.priority) ? ""
+          : await sha256Hex(`${prefixHash}:${routingKeyId(targetKey(target))}`),
+      })));
+      return scored.sort((a, b) => a.target.priority - b.target.priority || b.score.localeCompare(a.score)).map(({ target }) => target);
+    }
+  }
 }
 
 type AssistantToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
@@ -56,15 +117,14 @@ type CompletionPayload = {
 
 async function runSearchLoop(
   env: FirecrawlEnv,
-  provider: RouteTarget["provider"],
-  accountId: string,
-  upstreamModel: string,
-  input: ChatRequest,
-  created: number,
+  adapter: ProviderAdapter,
+  call: ProviderCall,
   apiKey: string,
   signal: AbortSignal,
-  onStreamError: (error: UpstreamError) => Promise<void>,
+  onTtfb: (ms: number) => void,
+  onUsage: (usage: UpstreamUsage | undefined) => void,
 ): Promise<Response> {
+  const { input } = call;
   const existingNames = new Set(input.tools?.map((tool) => tool.function.name));
   const extraTools = FIRECRAWL_TOOLS.filter((tool) => !existingNames.has(tool.function.name));
   const firecrawlNames = new Set(extraTools.map((tool) => tool.function.name));
@@ -74,7 +134,7 @@ async function runSearchLoop(
   };
 
   for (let round = 0; round < 3; round++) {
-    const response = await executeProvider(adapters[provider]!, { input: current, upstreamModel, created, accountId }, apiKey, signal, onStreamError);
+    const response = await executeProvider(adapter, { ...call, input: current }, apiKey, signal, { onTtfb, onUsage });
     const data = await response.json<CompletionPayload>();
     const assistant = data.choices?.[0]?.message;
     const calls = assistant?.tool_calls?.filter((call) => firecrawlNames.has(call.function.name)) ?? [];
@@ -95,11 +155,14 @@ async function runSearchLoop(
     };
   }
 
-  return executeProvider(adapters[provider]!, { input: current, upstreamModel, created, accountId }, apiKey, signal, onStreamError);
+  return executeProvider(adapter, { ...call, input: current }, apiKey, signal, { onTtfb, onUsage });
 }
 
 export interface RouteChatMeta {
   routerKeyId?: string | null;
+  routerHop?: RouterHop;
+  output?: ChatOutput;
+  nativeMessages?: NativeMessagesRequest;
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 
@@ -111,6 +174,8 @@ export async function routeChat(
   meta: RouteChatMeta = {},
 ): Promise<Response> {
   const startedAt = Date.now();
+  const errorResponse = meta.output?.error ?? defaultErrorResponse;
+  const clientDisconnected = () => errorResponse(499, "client_disconnected", "Client closed the request");
   const record = (fields: {
     accountId: string | null;
     provider: string | null;
@@ -122,7 +187,7 @@ export async function routeChat(
     cachedTokens?: number | null;
     costUsdMicros?: number | null;
   }) => {
-    const task = writeUsageLog(env.DB, {
+    enqueueUsageLog(env.DB, {
       requestId,
       routerKeyId: meta.routerKeyId ?? null,
       accountId: fields.accountId,
@@ -137,14 +202,13 @@ export async function routeChat(
       completionTokens: fields.completionTokens ?? null,
       cachedTokens: fields.cachedTokens ?? null,
       costUsdMicros: fields.costUsdMicros ?? null,
-    });
-    if (meta.waitUntil) meta.waitUntil(task);
-    else void task;
+    }, meta.waitUntil);
   };
 
-  const targets = await findTargets(env.DB, input.model)
-    ?? await findPrefixedTargets(env.DB, input.model)
-    ?? await findAutoTargets(env, input.model);
+  const combo = await findTargets(env.DB, input.model);
+  const strategy = combo?.strategy ?? "priority";
+  const targets = combo?.targets ?? await findPrefixedTargets(env.DB, input.model)
+    ?? await findAutoTargets(env, input.model, meta.routerHop);
   if (!targets) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 404, errorCode: "model_not_found" });
     return errorResponse(404, "model_not_found", "Unknown model alias", { param: "model" });
@@ -153,7 +217,12 @@ export async function routeChat(
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 503, errorCode: "no_provider" });
     return errorResponse(503, "no_provider", "No provider is enabled for this model");
   }
-  const orderedTargets = await orderTargetsByCacheAffinity(targets, input);
+  await attachCachedMetadata(env, targets);
+  const capable = capableTargets(targets, input);
+  if (!capable.length) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 400, errorCode: "no_capable_target" });
+    return errorResponse(400, "no_capable_target", "No target supports the requested input and context length");
+  }
 
   let keys: ReadonlyMap<string, string> = new Map();
   try {
@@ -161,13 +230,46 @@ export async function routeChat(
   } catch {
     console.error(JSON.stringify({ message: "invalid_provider_keys_configuration", request_id: requestId }));
   }
+  if (signal.aborted) return clientDisconnected();
+  const configured = capable.filter((target) => target.credential || keys.has(target.secret_ref));
+  const health = routingHealth(env, meta.waitUntil);
+  const snapshot = await health.snapshot(configured.map(targetKey), strategy === "round_robin" && configured.length > 1 ? input.model : undefined);
+  const now = Date.now();
   const failures: number[] = [];
-  let attempted = false;
   let earliest = Infinity;
+  let missingModel = false;
+  function blocked(status: number | null, until: number) {
+    if (status !== null) failures.push(status);
+    if (until > Date.now()) earliest = Math.min(earliest, until);
+  }
+  const ready: RouteTarget[] = [];
+  const softOpen: { target: RouteTarget; until: number }[] = [];
+  for (const target of configured) {
+    const auth = snapshot.accounts.get(target.account_id);
+    const state = snapshot.targets.get(routingKeyId(targetKey(target)));
+    if (auth && auth.open_until > now) {
+      blocked(auth.status, auth.open_until);
+    } else if (state?.state === "open" && state.open_until > now) {
+      blocked(state.status, state.open_until);
+      missingModel ||= state.status === 404;
+      if (state.hard_until <= now) softOpen.push({ target, until: state.open_until });
+    } else if (state?.state === "half_open" && state.probe_until > now) {
+      blocked(state.status, now + 1000);
+    } else {
+      ready.push(target);
+    }
+  }
+  const emergency = !ready.length ? softOpen.sort((a, b) => a.until - b.until)[0]?.target : undefined;
+  const orderedTargets = emergency ? [emergency] : await rankTargets(ready, input, strategy, snapshot.targets, snapshot.turn);
+  const failedAccounts = new Set<string>();
+  let incomplete: { target: RouteTarget; usage: UpstreamUsage | undefined } | undefined;
+  let attempted = false;
+  let lastChance = false;
   const created = Math.floor(Date.now() / 1000);
 
   for (const target of orderedTargets) {
     if (signal.aborted) return clientDisconnected();
+    if (failedAccounts.has(target.account_id)) continue;
     const logFields = { request_id: requestId, account_id: target.account_id, provider: target.provider };
     let apiKey: string | undefined;
     try {
@@ -178,80 +280,110 @@ export async function routeChat(
       console.error(JSON.stringify({ message: "provider_credential_unavailable", ...logFields }));
       continue;
     }
-    if (!apiKey) {
-      console.warn(JSON.stringify({ message: "provider_key_missing", ...logFields }));
+    if (!apiKey || signal.aborted) {
+      if (signal.aborted) return clientDisconnected();
       continue;
     }
-    const stub = env.ACCOUNT_COOLDOWN.getByName(target.account_id);
-    try {
-      const active = await stub.getCooldown();
-      if (active) {
-        earliest = Math.min(earliest, active.until_ms);
-        failures.push(active.status);
+    const key = targetKey(target);
+    const state = snapshot.targets.get(routingKeyId(key));
+    let probeId: string | null = null;
+    if (state && state.state !== "closed") {
+      const claim = await health.claim(key, requestId, target === emergency);
+      if (!claim?.admitted) {
+        blocked(claim?.account?.status ?? claim?.target?.status ?? state.status, now + 1000);
         continue;
       }
-    } catch {
-      console.error(JSON.stringify({ message: "cooldown_read_failed", ...logFields }));
-      continue;
+      if (claim.probe) probeId = requestId;
     }
-    if (signal.aborted) return clientDisconnected();
-
-    async function recordFailure(failure: UpstreamError, phase: "initial" | "stream") {
+    const startedAt = Date.now();
+    const neutral = () => {
+      if (probeId) health.report(key, { startedAt, probeId, outcome: { kind: "neutral" } });
+    };
+    if (signal.aborted) {
+      neutral();
+      return clientDisconnected();
+    }
+    function recordFailure(failure: UpstreamError, phase: "initial" | "stream") {
       console.warn(JSON.stringify({ message: "provider_attempt_failed", ...logFields, status: failure.status, phase }));
-      // Don't lock out client retries on transient 5xx when there is only one target to try.
-      if (orderedTargets.length === 1 && failure.status !== 429 && failure.status !== 401 && failure.status !== 403) return;
-      const delay = cooldownMs(failure);
-      if (!delay) return;
-      const retryAt = Date.now() + delay;
-      try {
-        await stub.extendCooldown(retryAt, failure.status);
-        return retryAt;
-      } catch {
-        console.error(JSON.stringify({ message: "cooldown_write_failed", ...logFields }));
+      const kind = classifyFailure(failure);
+      if (kind === "transient" || kind === "reauth" || kind === "missing" || kind === "content") {
+        if (kind === "reauth") failedAccounts.add(target.account_id);
+        missingModel ||= kind === "missing";
+        const retryUntil = kind === "transient" ? retryAfterUntil(failure.retryAfter) : 0;
+        if (retryUntil) earliest = Math.min(earliest, retryUntil);
+        health.report(key, { startedAt, probeId, outcome: { kind, status: failure.status, retryUntil } });
+      } else {
+        neutral();
       }
+      return kind;
     }
 
     attempted = true;
+    const account = { accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model };
+    let ttfbMs: number | undefined;
+    const onTtfb = (ms: number) => { ttfbMs ??= ms; };
+    const success = () => health.report(key, { startedAt, probeId, outcome: { kind: "success", ttfbMs: ttfbMs ?? 1 } });
     try {
-      const onStreamUsage = (usage: UpstreamUsage) => {
-        const task = updateUsageMetrics(
-          env.DB,
-          requestId,
-          extractUsageMetrics(usage, target.upstream_model),
-          Date.now() - startedAt,
-        );
-        if (meta.waitUntil) meta.waitUntil(task);
-        else void task;
+      const adapter = adapters[target.provider]!;
+      const call: ProviderCall = { input, upstreamModel: target.upstream_model, created, accountId: target.account_id,
+        routerHop: meta.routerHop, nativeMessages: adapter.nativeMessages ? meta.nativeMessages : undefined,
+        supportsReasoning: target.metadata?.supportsReasoning,
       };
-      const response = input.search === "auto" && !input.stream
-        ? await runSearchLoop(env as FirecrawlEnv, target.provider, target.account_id, target.upstream_model, input, created, apiKey, signal,
-          async (error) => { await recordFailure(error, "stream"); })
-        : await executeProvider(adapters[target.provider]!, { input, upstreamModel: target.upstream_model, created, accountId: target.account_id },
-          apiKey, signal, async (error) => { await recordFailure(error, "stream"); }, onStreamUsage);
-      const metrics = !input.stream
-        ? extractUsageMetrics(
-          (await response.clone().json<{ usage?: UpstreamUsage }>().catch(() => null))?.usage,
-          target.upstream_model,
-        )
-        : { promptTokens: null, completionTokens: null, cachedTokens: null, costUsdMicros: null };
-      record({
-        accountId: target.account_id,
-        provider: target.provider,
-        upstreamModel: target.upstream_model,
-        httpStatus: response.status,
-        errorCode: null,
-        ...metrics,
-      });
+      if (input.stream) {
+        return await executeProvider(adapter, call, apiKey, signal, {
+          output: meta.output,
+          onTtfb,
+          stream: {
+            keepAliveMs: Number(env.SSE_KEEP_ALIVE_MS),
+            onFinish: (usage, failure) => {
+              if (!failure) success();
+              else if (failure.status === 499) neutral();
+              else recordFailure(failure, "stream");
+              record({
+                ...account,
+                httpStatus: failure?.status ?? 200,
+                errorCode: failure ? (failure.status === 499 ? "client_disconnected" : STREAM_INCOMPLETE) : null,
+                ...extractUsageMetrics(usage, target.upstream_model),
+              });
+            },
+          },
+        });
+      }
+      let usage: UpstreamUsage | undefined;
+      const onUsage = (value: UpstreamUsage | undefined) => { usage = value; };
+      const response = input.search === "auto"
+        ? await runSearchLoop(env as FirecrawlEnv, adapter, call, apiKey, signal, onTtfb, onUsage)
+        : await executeProvider(adapter, call, apiKey, signal, { output: meta.output, onTtfb, onUsage });
+      success();
+      record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model) });
       return response;
     } catch (error) {
-      if (signal.aborted) return clientDisconnected();
+      if (signal.aborted) {
+        neutral();
+        return clientDisconnected();
+      }
+      if (error instanceof StreamIncompleteError) incomplete = { target, usage: error.usage };
       const failure = error instanceof UpstreamError ? error : new UpstreamError();
       failures.push(failure.status);
-      const retryAt = await recordFailure(failure, "initial");
-      if (retryAt) earliest = Math.min(earliest, retryAt);
+      const kind = recordFailure(failure, "initial");
+      if (kind === "client") {
+        record({ ...account, httpStatus: failure.status, errorCode: "provider_rejected_request" });
+        return errorResponse(failure.status, "provider_rejected_request", failure.status === 413
+          ? "Request is too large for the upstream provider" : "Upstream provider rejected these chat parameters");
+      }
+      if (lastChance) break;
+      if (kind === "other") lastChance = true;
     }
   }
 
+  if (incomplete) {
+    const { target, usage } = incomplete;
+    record({
+      accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model,
+      httpStatus: 502, errorCode: STREAM_INCOMPLETE, ...extractUsageMetrics(usage, target.upstream_model),
+    });
+    return meta.output ? errorResponse(502, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE) : sseResponse(INCOMPLETE_FRAME);
+  }
   const headers = Number.isFinite(earliest)
     ? { "Retry-After": String(Math.max(1, Math.ceil((earliest - Date.now()) / 1000))) }
     : undefined;
@@ -259,13 +391,21 @@ export async function routeChat(
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 429, errorCode: "rate_limit_exceeded" });
     return errorResponse(429, "rate_limit_exceeded", "All available providers are rate limited", { headers });
   }
+  if (failures.length && failures.every((status) => status === 400)) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 400, errorCode: "content_blocked" });
+    return errorResponse(400, "content_blocked", "Content was blocked by the available upstream targets", { headers });
+  }
+  if (missingModel && failures.length && failures.every((status) => status === 404)) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 404, errorCode: "model_not_found" });
+    return errorResponse(404, "model_not_found", "No available upstream target serves this model", { headers });
+  }
   if (!attempted) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 503, errorCode: "no_provider" });
     return errorResponse(503, "no_provider", "No provider is currently available", { headers });
   }
-  if (failures.every((status) => status === 400 || status === 413 || status === 422)) {
-    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 400, errorCode: "provider_rejected_request" });
-    return errorResponse(400, "provider_rejected_request", "No provider accepted these chat parameters");
+  if (failures.every((status) => status === 508)) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 508, errorCode: "routing_loop" });
+    return errorResponse(508, "routing_loop", "Upstream router loop detected");
   }
   if (failures.every((status) => status === 504)) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 504, errorCode: "upstream_timeout" });

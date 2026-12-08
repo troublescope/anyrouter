@@ -159,8 +159,8 @@ export function createFreePiAdapter(): ProviderAdapter {
       // Signed-in accounts hold at most 4 concurrent CLI sessions; a busy
       // account answers completions with `concurrent_session`. The CLI's
       // /close-other-session releases the caller's own leases via
-      // POST /session/reset (authorization only, no body) — do the same,
-      // then let execute.ts retry the completion once.
+      // POST /session/reset (authorization only, no body) so the next
+      // attempt can get a fresh session. The current 429 still falls back.
       if (!errorBody?.includes("concurrent_session")) return false;
       sessions.delete(call.accountId ?? "default");
       try {

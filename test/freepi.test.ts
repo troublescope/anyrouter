@@ -66,25 +66,27 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
     expect(headers).toEqual({ Authorization: `Bearer ${JWT}`, "x-freepi-cost-exp": "1" });
   });
 
-  it("releases the session lease and retries once on concurrent_session", async () => {
+  it("releases the session lease for the next attempt on concurrent_session", async () => {
+    const accountId = "unit-account-a";
+    const first = headersOf([user("Hello")], accountId);
     const reset = vi.fn(async () => new Response(JSON.stringify({ released: true }), { status: 200 }));
     vi.stubGlobal("fetch", reset);
-    const first = headersOf([user("Hello")]);
 
     const concurrent = JSON.stringify({ code: "concurrent_session", message: "You've already got 4 Freepi sessions running." });
-    const busy = await freepi.recover!({ input: call([user("Hello")]), upstreamModel: "particle", created: 0, accountId: "unit-account-a" }, JWT, 429, concurrent);
+    const busy = await freepi.recover!({ input: call([user("Hello")]), upstreamModel: "particle", created: 0, accountId }, JWT, 429, concurrent);
     expect(busy).toBe(true);
     expect(reset).toHaveBeenCalledTimes(1);
     const [resetUrl, resetInit] = reset.mock.calls[0] as unknown as [string, RequestInit];
     expect(resetUrl).toBe("https://api.freepi.ai/session/reset");
     expect(resetInit.method).toBe("POST");
     expect(new Headers(resetInit.headers).get("Authorization")).toBe(`Bearer ${JWT}`);
-    // The lease was dropped: the retry gets a fresh session id.
-    const retried = headersOf([user("Hello")]);
+    // The lease was dropped: the next attempt gets a fresh session id.
+    const retried = headersOf([user("Hello")], accountId);
     expect(retried["x-session-id"]).not.toBe(first["x-session-id"]);
 
     // Other errors must not trigger a reset.
     reset.mockClear();
+    vi.stubGlobal("fetch", reset);
     const other = await freepi.recover!({ input: call([user("Hello")]), upstreamModel: "particle", created: 0 }, JWT, 429, JSON.stringify({ code: "rate_limit_exceeded" }));
     expect(other).toBe(false);
     expect(reset).not.toHaveBeenCalled();

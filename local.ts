@@ -89,7 +89,8 @@ export class LocalD1 {
 export class LocalKV {
   private map = new Map<string, { value: string; expiresAt: number | null }>();
 
-  async get(key: string, type?: string): Promise<unknown> {
+  async get(key: string | string[], type?: string): Promise<unknown> {
+    if (Array.isArray(key)) return new Map(await Promise.all(key.map(async (id) => [id, await this.get(id, type)] as const)));
     const entry = this.map.get(key);
     if (!entry) return null;
     if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
@@ -123,7 +124,7 @@ class LocalSqlStorage {
   constructor(private db: DatabaseSync) {}
   exec(sql: string, ...params: Any[]): { toArray: () => Any[] } {
     const head = sql.trim().toUpperCase();
-    if (head.startsWith("SELECT") || head.startsWith("WITH") || head.startsWith("PRAGMA")) {
+    if (head.startsWith("SELECT") || head.startsWith("WITH") || head.startsWith("PRAGMA") || /\bRETURNING\b/.test(head)) {
       const rows = this.db.prepare(sql).all(...params) as Any[];
       return { toArray: () => rows };
     }
@@ -133,20 +134,21 @@ class LocalSqlStorage {
 }
 
 export class LocalDONamespace {
-  private byName = new Map<string, AccountCooldown>();
+  private byName = new Map<string, { db: DatabaseSync; instance: AccountCooldown }>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   constructor(private env: any) {}
   getByName(name: string): AccountCooldown {
-    let inst = this.byName.get(name);
-    if (!inst) {
+    let entry = this.byName.get(name);
+    if (!entry) {
       const db = new DatabaseSync(":memory:");
       const ctx = { storage: { sql: new LocalSqlStorage(db) } };
-      inst = new AccountCooldown(ctx as Any, this.env);
-      this.byName.set(name, inst);
+      entry = { db, instance: new AccountCooldown(ctx as Any, this.env) };
+      this.byName.set(name, entry);
     }
-    return inst;
+    return entry.instance;
   }
   clear(): void {
+    for (const { db } of this.byName.values()) db.close();
     this.byName.clear();
   }
 }
@@ -247,7 +249,7 @@ export function createLocalContext(): LocalContext {
       ]);
     },
     async fetch(path, init = {}) {
-      const request = new Request(`https://local.test${path}`, init);
+      const request = new Request(new URL(path, "https://local.test"), init);
       const execCtx = {
         waitUntil(p: Promise<unknown>) {
           pending.push(Promise.resolve(p).catch(() => undefined));

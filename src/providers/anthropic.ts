@@ -7,7 +7,9 @@ type CacheControl = Record<string, unknown>;
 type TextBlock = { type: "text"; text: string; cache_control?: CacheControl };
 type ToolUse = { type: "tool_use"; id: string; name: string; input: Record<string, unknown>; cache_control?: CacheControl };
 type ToolResult = { type: "tool_result"; tool_use_id: string; content: TextBlock[]; cache_control?: CacheControl };
-type AnthropicMessage = { role: "user" | "assistant"; content: (TextBlock | ToolUse | ToolResult)[] };
+type ImageBlock = { type: "image"; source: { type: "url"; url: string } |
+  { type: "base64"; media_type: string; data: string }; cache_control?: CacheControl };
+type AnthropicMessage = { role: "user" | "assistant"; content: (TextBlock | ImageBlock | ToolUse | ToolResult)[] };
 
 function textBlocks(content: string | TextBlock[] | null | undefined, messageCacheControl?: CacheControl): TextBlock[] {
   const blocks: TextBlock[] = typeof content === "string"
@@ -18,6 +20,23 @@ function textBlocks(content: string | TextBlock[] | null | undefined, messageCac
     filtered[filtered.length - 1] = { ...filtered[filtered.length - 1]!, cache_control: messageCacheControl };
   }
   return filtered;
+}
+
+function userBlocks(content: Extract<ChatRequest["messages"][number], { role: "user" }>["content"], cache?: CacheControl) {
+  if (typeof content === "string") return textBlocks(content, cache);
+  const blocks = content.flatMap<TextBlock | ImageBlock>((part) => {
+    if (part.type === "text") return part.text ? [part] : [];
+    const { url } = part.image_url;
+    const base64 = /^data:(image\/(?:jpeg|png|gif|webp));base64,/.exec(url);
+    if (!base64 && !/^https?:\/\//i.test(url)) throw new UpstreamError(400);
+    const source: ImageBlock["source"] = base64
+      ? { type: "base64", media_type: base64[1]!, data: url.slice(base64[0].length) }
+      : { type: "url", url };
+    return [{ type: "image", source, ...(part.cache_control ? { cache_control: part.cache_control } : {}) }];
+  });
+  const last = blocks.at(-1);
+  if (cache && last && !last.cache_control) blocks[blocks.length - 1] = { ...last, cache_control: cache };
+  return blocks;
 }
 
 function convertMessages(input: ChatRequest) {
@@ -47,7 +66,8 @@ function convertMessages(input: ChatRequest) {
       });
     } else {
       const hasToolCalls = message.role === "assistant" && Boolean(message.tool_calls?.length);
-      current.content.push(...textBlocks(message.content, hasToolCalls ? undefined : msgCache));
+      current.content.push(...(message.role === "user" ? userBlocks(message.content, msgCache)
+        : textBlocks(message.content, hasToolCalls ? undefined : msgCache)));
       if (message.role === "assistant") {
         current.content.push(...textBlocks(message.refusal));
         const calls = message.tool_calls ?? [];
@@ -109,6 +129,7 @@ const messageStart = z.object({ id: z.string().min(1), usage: usageSchema });
 const blockSchema = z.looseObject({ type: z.string() });
 const toolUseSchema = z.object({ id: z.string(), name: z.string(), input: z.record(z.string(), z.unknown()) });
 const textSchema = z.object({ text: z.string() });
+const thinkingSchema = z.object({ thinking: z.string() });
 const messageResponse = messageStart.extend({
   type: z.literal("message"),
   content: z.array(blockSchema),
@@ -155,16 +176,14 @@ function finishReason(reason: string) {
 function streamAnthropic({ input, created }: ProviderCall): EventMapper {
   let message: { id: string; usage: AnthropicUsage } | undefined;
   let finished = false;
-  let nextTool = 0;
+  const toolIndexes = new Map<string, number>();
   const tools = new Map<number, { index: number; hasArguments: boolean }>();
-  const includeUsage = input.stream_options?.include_usage === true;
 
   function chunk(delta: object, reason: string | null = null) {
     if (!message) throw new UpstreamError();
     return { chunks: [{
       id: message.id, object: "chat.completion.chunk", created, model: input.model,
       choices: [{ index: 0, delta, finish_reason: reason }],
-      ...(includeUsage ? { usage: null } : {}),
     }] };
   }
 
@@ -176,17 +195,21 @@ function streamAnthropic({ input, created }: ProviderCall): EventMapper {
       case "message_start": {
         if (message) throw new UpstreamError();
         message = messageStart.parse(payload.message);
-        return chunk({ role: "assistant", content: "" });
+        return { ...chunk({ role: "assistant", content: "" }), usage: tokenUsage(message.usage) };
       }
       case "content_block_start": {
         const { index, content_block } = blockStart.parse(payload);
         if (content_block.type === "text") {
           const { text } = textSchema.parse(content_block);
           if (text) return chunk({ content: text });
+        } else if (content_block.type === "thinking") {
+          const { thinking } = thinkingSchema.parse(content_block);
+          if (thinking) return chunk({ reasoning_content: thinking });
         } else if (content_block.type === "tool_use") {
           const tool = toolUseSchema.parse(content_block);
           const args = Object.keys(tool.input).length ? JSON.stringify(tool.input) : "";
-          const toolIndex = nextTool++;
+          const toolIndex = toolIndexes.get(tool.id) ?? toolIndexes.size;
+          toolIndexes.set(tool.id, toolIndex);
           tools.set(index, { index: toolIndex, hasArguments: args !== "" });
           return chunk({ tool_calls: [{
             index: toolIndex, id: tool.id, type: "function", function: { name: tool.name, arguments: args },
@@ -197,6 +220,7 @@ function streamAnthropic({ input, created }: ProviderCall): EventMapper {
       case "content_block_delta": {
         const { index, delta } = blockDelta.parse(payload);
         if (delta.type === "text_delta") return chunk({ content: textSchema.parse(delta).text });
+        if (delta.type === "thinking_delta") return chunk({ reasoning_content: thinkingSchema.parse(delta).thinking });
         if (delta.type === "input_json_delta") {
           const tool = tools.get(index);
           if (!tool) throw new UpstreamError();
@@ -220,21 +244,19 @@ function streamAnthropic({ input, created }: ProviderCall): EventMapper {
         if (!message) throw new UpstreamError();
         const { delta, usage } = messageDelta.parse(payload);
         message.usage = { ...message.usage, ...usage };
+        const totals = usage ? tokenUsage(message.usage) : undefined;
         if (delta.stop_reason && !finished) {
           finished = true;
-          return chunk({}, finishReason(delta.stop_reason));
+          return { ...chunk({}, finishReason(delta.stop_reason)), usage: totals };
         }
-        break;
+        return { chunks: [], usage: totals };
       }
       case "message_stop": {
-        if (!message || !finished || tools.size) throw new UpstreamError();
-        return { done: true, chunks: includeUsage ? [{
-          id: message.id, object: "chat.completion.chunk", created, model: input.model,
-          choices: [], usage: tokenUsage(message.usage),
-        }] : [] };
+        if (!message || tools.size) throw new UpstreamError();
+        return { terminal: true, done: true, chunks: [] };
       }
     }
-    // Pings, thinking blocks, and new optional event types are not chat deltas.
+    // Pings, signatures, redacted thinking, and new optional events are not chat deltas.
   };
 }
 
@@ -246,7 +268,12 @@ export const anthropic: ProviderAdapter = {
     };
   },
 
-  request({ input, upstreamModel }, apiKey) {
+  request({ input, upstreamModel, nativeMessages, supportsReasoning }, apiKey) {
+    if (nativeMessages) return {
+      url: "https://api.anthropic.com/v1/messages",
+      headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", ...(nativeMessages.beta ? { "anthropic-beta": nativeMessages.beta } : {}) },
+      body: { ...nativeMessages.body, model: upstreamModel, thinking: supportsReasoning === false ? undefined : nativeMessages.body.thinking },
+    };
     if (input.temperature != null && input.temperature > 1) throw new UpstreamError(400);
     const conversation = convertMessages(input);
     const stop = typeof input.stop === "string" ? [input.stop] : input.stop ?? undefined;
@@ -261,10 +288,18 @@ export const anthropic: ProviderAdapter = {
     };
   },
 
+  nativeMessages(body, { input }) {
+    checkPayloadError(body);
+    const message = messageResponse.parse(body);
+    const raw = body as Record<string, unknown>;
+    return { body: { ...raw, model: input.model, role: "assistant", stop_sequence: raw.stop_sequence ?? null }, usage: tokenUsage(message.usage) };
+  },
+
   completion(body, { input, created }) {
     checkPayloadError(body);
     const message = messageResponse.parse(body);
     const text = message.content.filter(({ type }) => type === "text").map((block) => textSchema.parse(block).text).join("");
+    const reasoning = message.content.filter(({ type }) => type === "thinking").map((block) => thinkingSchema.parse(block).thinking).join("");
     const tool_calls = message.content.filter(({ type }) => type === "tool_use").map((block) => {
       const tool = toolUseSchema.parse(block);
       return { id: tool.id, type: "function", function: { name: tool.name, arguments: JSON.stringify(tool.input) } };
@@ -273,6 +308,7 @@ export const anthropic: ProviderAdapter = {
       id: message.id, object: "chat.completion", created, model: input.model,
       choices: [{ index: 0, finish_reason: finishReason(message.stop_reason), message: {
         role: "assistant", content: text || null, ...(tool_calls.length ? { tool_calls } : {}),
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
       } }],
       usage: tokenUsage(message.usage),
     };

@@ -6,20 +6,24 @@
  *     --outfile=./.local-test.mjs && node ./.local-test.mjs
  * (/tmp is not writable on Termux; delete .local-test.mjs afterwards.)
  *
- * Scenarios: auth, normal, SSE (OpenAI + Anthropic), 429 fallback + cooldown,
- * 500 secrecy, slow-client-abort, dropped stream, validation, Anthropic tool
- * calls, admin auth/reset, usage logging. Two scenarios intentionally assert
- * CURRENT (buggy) behaviour and are labelled "known issue" — see docs report.
+ * Scenarios cover auth, routing, JSON/SSE translation, usage, fallback,
+ * validation, admin auth/reset, and client cancellation.
  */
 import {
   createLocalContext,
+  type LocalD1,
   TEST_TOKEN,
   OPENAI_ACCOUNT,
   ANTHROPIC_ACCOUNT,
   TEST_ADMIN_PASSWORD,
 } from "./local";
-import { installMockFetch, mockProvider } from "./mock-provider";
+import { installMockFetch, mockProvider, pausedOpenaiStream } from "./mock-provider";
 import { readdirSync } from "node:fs";
+import { createParser } from "eventsource-parser";
+import { enqueueUsageLog } from "./src/usage";
+import { ROUTING_OBJECT, type RoutingKey } from "./src/account-cooldown";
+import type { AdminConfig, ComboStrategy } from "./src/admin/contracts";
+import { invalidateRoutingHealth } from "./src/routing-health";
 import { redact } from "./src/redact";
 import { exchangeAntigravityCode, resolveAntigravityClientSecret } from "./src/antigravity-oauth";
 
@@ -35,6 +39,10 @@ await ctx.seed();
 
 const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}`, "Content-Type": "application/json" };
 const basic = `Basic ${btoa(`admin:${TEST_ADMIN_PASSWORD}`)}`;
+const openaiKey = [OPENAI_ACCOUNT, "upstream-openai"] as const;
+const anthropicKey = [ANTHROPIC_ACCOUNT, "upstream-claude"] as const;
+const coordinator = () => ctx.cooldowns.getByName(ROUTING_OBJECT);
+const targetHealth = (key: RoutingKey = openaiKey) => coordinator().snapshot([key]).targets[0];
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function usageRows(): any[] {
@@ -48,8 +56,8 @@ function usageRows(): any[] {
 function resetScenario(): void {
   mockProvider.reset("normal");
   ctx.sqlite.exec("DELETE FROM usage_logs");
-  ctx.cooldowns.getByName(OPENAI_ACCOUNT).clearCooldown();
-  ctx.cooldowns.getByName(ANTHROPIC_ACCOUNT).clearCooldown();
+  ctx.cooldowns.clear();
+  invalidateRoutingHealth(ctx.env);
   ctx.kv.clear();
   captured.length = 0;
 }
@@ -64,8 +72,102 @@ async function chat(model: string, params: object = {}, extra: any = {}): Promis
   });
 }
 
+function postProtocol(path: string, body: object, headers: HeadersInit = authHeaders) {
+  return ctx.fetch(path, { method: "POST", headers, body: JSON.stringify(body) });
+}
+
 function assert(cond: unknown, message: string): asserts cond {
   if (!cond) throw new Error(message);
+}
+
+type ToolDelta = { index: number; id?: string; function: { name?: string; arguments: string } };
+type SseChunk = {
+  choices?: { delta: { content?: string; reasoning_content?: string; tool_calls?: ToolDelta[] }; finish_reason: string | null }[];
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number } | null;
+  error?: { message: string; type: string; code: string };
+};
+
+function packets(text: string): (SseChunk | "[DONE]")[] {
+  return text.split("\n").filter((line) => line.startsWith("data: ")).map((line) => {
+    const data = line.slice(6);
+    return data === "[DONE]" ? data : JSON.parse(data);
+  });
+}
+
+function namedPackets(text: string) {
+  // Wire tests check the emitted event name as well as its JSON discriminator.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const packets: any[] = [];
+  createParser({ onEvent: ({ event, data }) => {
+    const payload = JSON.parse(data);
+    assert(event === payload.type, `SSE event ${event} disagrees with JSON type ${payload.type}`);
+    packets.push(payload);
+  } }).feed(text);
+  return packets;
+}
+
+function assertIncomplete(text: string) {
+  const frames = packets(text);
+  assert(!frames.includes("[DONE]"), "incomplete stream must not emit [DONE]");
+  const errors = frames.filter((frame) => frame !== "[DONE]" && frame.error);
+  assert(errors.length === 1 && errors[0] === frames.at(-1), `expected one final SSE error: ${text}`);
+  assert(JSON.stringify(errors[0]) === JSON.stringify({ error: {
+    message: "upstream stream ended early", type: "stream_incomplete", code: "stream_incomplete",
+  } }), "expected the exact sanitized stream error");
+}
+
+const agentResponses = "agentrouter/gpt-local-stream";
+const agentChat = "agentrouter/chat-local-stream";
+const gemini = "antigravity/gemini-local-stream";
+const streamModels = ["openai-only", "claude-only", agentResponses, agentChat, gemini];
+
+async function withStreamingAccounts(run: () => Promise<void>) {
+  const saved = ctx.env.PROVIDER_API_KEYS;
+  ctx.sqlite.exec(`INSERT INTO provider_accounts (id, label, provider, secret_ref) VALUES
+    ('stream-agentrouter', 'AgentRouter stream', 'agentrouter', 'test-agent-stream'),
+    ('stream-antigravity', 'Antigravity stream', 'antigravity', 'test-gemini-stream')`);
+  try {
+    ctx.env.PROVIDER_API_KEYS = JSON.stringify({ ...JSON.parse(saved),
+      "test-agent-stream": "fake-agent-stream", "test-gemini-stream": "fake-gemini-stream",
+    });
+    await run();
+  } finally {
+    ctx.sqlite.exec("DELETE FROM provider_accounts WHERE id IN ('stream-agentrouter', 'stream-antigravity')");
+    ctx.env.PROVIDER_API_KEYS = saved;
+  }
+}
+
+async function within<T>(promise: Promise<T>, description: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out: ${description}`)), 2_000);
+  });
+  try { return await Promise.race([promise, timeout]); }
+  finally { clearTimeout(timer); }
+}
+
+async function accepted(model = "combo", params: object = {}) {
+  const before = mockProvider.calls.length;
+  const response = await chat(model, params);
+  const body = await response.text();
+  await ctx.flush();
+  assert(response.status === 200, `${model}: expected 200, got ${response.status}: ${body}`);
+  return mockProvider.calls.slice(before).map(({ provider }) => provider).join(",");
+}
+
+async function withClock(run: (advance: (ms: number) => void) => Promise<void>) {
+  const now = Date.now;
+  let time = now();
+  Date.now = () => time;
+  try { await run((ms) => { time += ms; }); }
+  finally { Date.now = now; }
+}
+
+async function withStrategy(strategy: ComboStrategy, run: () => Promise<void>) {
+  const update = ctx.sqlite.prepare("UPDATE models SET strategy = ? WHERE id = 'combo'");
+  update.run(strategy);
+  try { await run(); }
+  finally { update.run("priority"); }
 }
 
 const results: { name: string; ok: boolean; detail?: string }[] = [];
@@ -79,19 +181,66 @@ async function scenario(name: string, fn: () => Promise<void>): Promise<void> {
   } catch (error) {
     results.push({ name, ok: false, detail: String(error) });
     realLog(`FAIL  ${name}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+  } finally {
+    await ctx.flush();
   }
 }
 
-await scenario("auth: missing/invalid router key → 401; valid key lists models", async () => {
-  const anon = await ctx.fetch("/v1/models");
-  assert(anon.status === 401, `expected 401, got ${anon.status}`);
-  assert((await anon.json()).error.code === "invalid_api_key", "expected invalid_api_key");
+await scenario("auth: either router-key header works; invalid or conflicting keys return 401", async () => {
+  const wrong = `ar_${"02".repeat(32)}`;
+  for (const headers of [
+    {}, { Authorization: `Bearer ${wrong}` }, { "x-api-key": wrong },
+    { Authorization: `Bearer ${TEST_TOKEN}`, "x-api-key": wrong },
+    { Authorization: `Bearer ${wrong}`, "x-api-key": TEST_TOKEN },
+    { Authorization: "Basic invalid", "x-api-key": TEST_TOKEN },
+    { Authorization: `Bearer ${TEST_TOKEN}`, "x-api-key": "" },
+  ]) {
+    const res = await ctx.fetch("/v1/models", { headers });
+    assert(res.status === 401 && (await res.json()).error.code === "invalid_api_key", "expected 401 invalid_api_key");
+  }
+  assert(mockProvider.calls.length === 0, "invalid keys must not reach providers");
 
-  const ok = await ctx.fetch("/v1/models", { headers: authHeaders });
-  assert(ok.status === 200, `expected 200, got ${ok.status}`);
-  const body = await ok.json();
-  const ids = body.data.map((m: { id: string }) => m.id);
-  assert(ids.includes("combo"), `models should include combo, got ${ids}`);
+  for (const headers of [authHeaders, { "x-api-key": TEST_TOKEN }, { ...authHeaders, "x-api-key": TEST_TOKEN }]) {
+    const res = await ctx.fetch("/v1/models", { headers });
+    assert(res.status === 200, `expected authenticated 200, got ${res.status}`);
+    const { data } = await res.json();
+    assert(data.some((model: { id: string }) => model.id === "combo"), "expected combo alias");
+  }
+});
+
+await scenario("CORS: unauthenticated preflight, configured origins, SSE and errors; no admin CORS", async () => {
+  const origin = "https://chat.example";
+  const requested = ["authorization", "x-api-key", "content-type", "anthropic-version", "anthropic-beta"];
+  const headers = { Origin: origin, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": requested.join(",") };
+  const preflight = (origin: string) => ctx.fetch("/v1/chat/completions", { method: "OPTIONS", headers: { ...headers, Origin: origin } });
+  const open = await preflight(origin);
+  assert(open.status === 204 && await open.text() === "", `expected empty preflight 204, got ${open.status}`);
+  assert(open.headers.get("Access-Control-Allow-Origin") === "*", "expected default wildcard on /v1");
+  assert(open.headers.get("Access-Control-Allow-Methods")?.split(/\s*,\s*/).includes("POST"), "expected POST to be allowed");
+  const allowed = open.headers.get("Access-Control-Allow-Headers")?.toLowerCase().split(/\s*,\s*/);
+  assert(requested.every((name) => allowed?.includes(name)), "missing required CORS headers");
+  assert(Number(open.headers.get("Access-Control-Max-Age")) > 0, "expected preflight max-age");
+  assert(ctx.kv.size === 0 && mockProvider.calls.length === 0, "preflight must not rate-limit or call upstream");
+
+  ctx.env.CORS_ALLOWED_ORIGINS = `https://other.example, ${origin}`;
+  try {
+    const approved = await preflight(origin);
+    assert(approved.status === 204 && approved.headers.get("Access-Control-Allow-Origin") === origin, "allowlisted preflight should reflect its origin");
+    const denied = await preflight("https://denied.example");
+    assert(!denied.headers.has("Access-Control-Allow-Origin"), "unlisted origin must not be allowed");
+    const ok = await chat("openai-only", {}, { headers: { ...authHeaders, Origin: origin } });
+    assert(ok.status === 200 && ok.headers.get("Access-Control-Allow-Origin") === origin, "missing JSON response CORS");
+    assert(ok.headers.get("Vary")?.split(/\s*,\s*/).includes("Origin"), "configured CORS must vary on Origin");
+    const sse = await chat("openai-only", { stream: true }, { headers: { ...authHeaders, Origin: origin } });
+    assert(sse.status === 200 && sse.headers.get("Access-Control-Allow-Origin") === origin, "missing SSE response CORS");
+    assert((await sse.text()).trimEnd().endsWith("data: [DONE]"), "CORS must not alter the stream");
+    const unauthorized = await ctx.fetch("/v1/models", { headers: { Origin: origin } });
+    assert(unauthorized.status === 401 && unauthorized.headers.get("Access-Control-Allow-Origin") === origin, "missing auth-error CORS");
+  } finally {
+    delete ctx.env.CORS_ALLOWED_ORIGINS;
+  }
+  const admin = await ctx.fetch("/admin/api/config", { headers: { Authorization: basic, Origin: origin } });
+  assert(admin.status === 200 && !admin.headers.has("Access-Control-Allow-Origin"), "admin must not get wildcard CORS");
 });
 
 await scenario("normal: non-stream chat rewrites model, uses server credential, logs usage", async () => {
@@ -122,28 +271,177 @@ await scenario("sse: OpenAI streaming passes through and records streamed usage"
   assert(rows[0].streamed === 1 && rows[0].prompt_tokens === 11, `expected streamed usage, got ${JSON.stringify(rows[0])}`);
 });
 
-await scenario("sse: Anthropic translation with stream_options.include_usage records usage", async () => {
-  const res = await chat("claude-only", { stream: true, stream_options: { include_usage: true } });
-  assert(res.status === 200, `expected 200, got ${res.status}`);
-  const text = await res.text();
-  assert(text.includes("mock hello"), "expected translated text");
-  assert(text.includes('"prompt_tokens":11'), "expected synthesized usage chunk");
+await scenario("sse: records usage for all adapters; only explicit true receives the final usage chunk", () => withStreamingAccounts(async () => {
+  for (const model of streamModels) {
+    for (const includeUsage of [true, false, undefined]) {
+      // OpenAI finish_reason is sufficient even without an upstream [DONE].
+      mockProvider.reset(model === "openai-only" ? "terminal-eof" : "normal");
+      const res = await chat(model, { stream: true,
+        ...(includeUsage === undefined ? {} : { stream_options: { include_usage: includeUsage } }),
+      });
+      assert(res.status === 200, `${model}: expected SSE 200, got ${res.status}`);
+      const frames = packets(await res.text());
+      assert(frames.at(-1) === "[DONE]" && frames.filter((frame) => frame === "[DONE]").length === 1, `${model}: expected one [DONE]`);
+      const chunks = frames.filter((frame) => frame !== "[DONE]");
+      assert(chunks.some((chunk) => chunk.choices?.[0]?.finish_reason === "stop"), `${model}: missing finish chunk`);
+      assert(chunks.every((chunk) => !Object.hasOwn(chunk.choices?.[0]?.delta ?? {}, "reasoning_content")), `${model}: must not invent reasoning`);
+      if (includeUsage) {
+        const reported = chunks.at(-1);
+        assert(reported?.choices?.length === 0 && reported.usage?.total_tokens === 18, `${model}: missing final usage`);
+        assert(chunks.slice(0, -1).every((chunk) => chunk.usage === null), `${model}: usage must only appear at the end`);
+      } else {
+        assert(chunks.every((chunk) => !Object.hasOwn(chunk, "usage")), `${model}: unsolicited usage in stream`);
+      }
+      assert(mockProvider.calls.length === 1, `${model}: expected one upstream call`);
+      const call = mockProvider.calls[0]!;
+      if (call.url.endsWith("/chat/completions")) {
+        assert(call.body.stream_options?.include_usage === true, `${model}: upstream usage must be requested regardless of client opt-in`);
+      } else {
+        assert(!Object.hasOwn(call.body, "stream_options"), `${model}: native usage should not require a Chat Completions flag`);
+      }
+      await ctx.flush();
+      const row = usageRows().at(-1);
+      assert(row?.http_status === 200 && row?.error_code === null && row?.prompt_tokens === 11 && row?.completion_tokens === 7,
+        `${model}: expected final internal usage 11/7, got ${JSON.stringify(row)}`);
+    }
+  }
+}));
+
+await scenario("sse: premature EOF or [DONE] is an exact error and logs a failed request", () => withStreamingAccounts(async () => {
+  for (const model of streamModels) {
+    for (const mode of ["unfinished-eof", "unfinished-done"] as const) {
+      mockProvider.reset(mode);
+      const res = await chat(model, { stream: true, stream_options: { include_usage: true } });
+      assert(res.status === 200, `${model}: expected committed SSE`);
+      const text = await res.text();
+      const first = packets(text)[0];
+      assert(first !== "[DONE]" && first?.choices?.length === 1, `${model}: expected partial output before the error`);
+      assertIncomplete(text);
+      assert(mockProvider.calls.length === 1, `${model}: committed output must not fall back`);
+      await ctx.flush();
+      const row = usageRows().at(-1);
+      assert(row?.http_status === 502 && row?.error_code === "stream_incomplete", `${model}: usage must record a failure`);
+      if (model !== agentResponses) {
+        assert(row?.prompt_tokens === 11 && row?.completion_tokens === 7, `${model}: usage sent before failure must still be captured`);
+      }
+    }
+  }
+}));
+
+await scenario("sse: a bare [DONE] allows fallback only before any mapped output", async () => {
+  mockProvider.setMode("bare-done");
+  const single = await chat("openai-only", { stream: true });
+  assert(single.headers.get("Content-Type")?.startsWith("text/event-stream"), "exhausted early stream should return an SSE error");
+  assertIncomplete(await single.text());
   await ctx.flush();
-  const rows = usageRows();
-  assert(rows[0].prompt_tokens === 11 && rows[0].completion_tokens === 7,
-    `expected usage 11/7, got ${JSON.stringify(rows[0])}`);
+  assert(usageRows().at(-1)?.http_status === 502, "empty incomplete stream must be logged as a failure");
+
+  mockProvider.reset();
+  let attempts = 0;
+  mockProvider.plan = () => ++attempts === 1 ? "bare-done" : "normal";
+  const fallback = await chat("combo", { stream: true });
+  const frames = packets(await fallback.text());
+  assert(attempts === 2 && frames.at(-1) === "[DONE]", "uncommitted failure must fall back");
+  assert(frames.every((frame) => frame === "[DONE]" || !frame.error), "failed attempt must not leak to a successful fallback");
 });
 
-await scenario("sse: Anthropic without include_usage drops usage [KNOWN ISSUE]", async () => {
-  const res = await chat("claude-only", { stream: true });
-  assert(res.status === 200, `expected 200, got ${res.status}`);
-  await res.text();
-  await ctx.flush();
-  const rows = usageRows();
-  // Documents the bug: tokenUsage is only emitted/captured when the client
-  // opts into stream_options.include_usage (anthropic.ts streamAnthropic).
-  assert(rows[0].prompt_tokens === null,
-    `known-issue check: expected null prompt_tokens today, got ${rows[0].prompt_tokens}`);
+await scenario("sse: translated parallel calls keep their global indexes, IDs, and arguments", () => withStreamingAccounts(async () => {
+  for (const model of ["claude-only", agentResponses, gemini]) {
+    mockProvider.reset("toolcalls");
+    const res = await chat(model, { stream: true });
+    const frames = packets(await res.text());
+    const chunks = frames.filter((frame) => frame !== "[DONE]");
+    assert(frames.at(-1) === "[DONE]" && chunks.at(-1)?.choices?.[0]?.finish_reason === "tool_calls", `${model}: missing tool finish`);
+    assert(chunks.slice(0, -1).every((chunk) => chunk.choices?.[0]?.finish_reason === null), `${model}: tool deltas must not finish the stream`);
+    const tools = chunks.flatMap((chunk) => chunk.choices?.[0]?.delta.tool_calls ?? []);
+    const expected = model === gemini ? "0,1,2,0,2,1,3,4" : "0,1,0,1,0,1";
+    assert(tools.map((tool) => tool.index).join(",") === expected, `${model}: indexes changed between fragments`);
+    const ids = tools.flatMap((tool) => tool.id ? [tool.id] : []);
+    const count = model === gemini ? 5 : 2;
+    assert(ids.length === count && new Set(ids).size === count, `${model}: tool IDs must be emitted once and be distinct`);
+    for (const [index, value] of (model === gemini ? ["a", "b", "c"] : ["a", "b"]).entries()) {
+      const args = tools.filter((tool) => tool.index === index).map((tool) => tool.function.arguments).join("");
+      assert(JSON.parse(args).value === value, `${model}: arguments crossed between parallel tools`);
+    }
+  }
+}));
+
+await scenario("reasoning: Anthropic and AgentRouter expose only public reasoning in JSON and SSE", () => withStreamingAccounts(async () => {
+  for (const model of ["claude-only", agentResponses, agentChat]) {
+    mockProvider.reset("thinking");
+    const res = await chat(model);
+    const json = await res.text();
+    const message = JSON.parse(json).choices[0].message;
+    assert(message.reasoning_content === "Check the example." && message.content === "mock hello", `${model}: wrong JSON reasoning`);
+    assert(!json.includes("private-") && !Object.hasOwn(message, "reasoning"), `${model}: exposed raw reasoning metadata`);
+
+    const streamed = await chat(model, { stream: true });
+    const text = await streamed.text();
+    const frames = packets(text);
+    const deltas = frames.flatMap((frame) => frame === "[DONE]" ? [] : frame.choices?.map((choice) => choice.delta) ?? []);
+    assert(deltas.map((delta) => delta.reasoning_content ?? "").join("") === "Check the example.", `${model}: missing streamed reasoning`);
+    assert(deltas.map((delta) => delta.content ?? "").join("") === "mock hello", `${model}: reasoning must not mix with answer text`);
+    assert(!text.includes("private-") && !text.includes('"reasoning":') && frames.at(-1) === "[DONE]", `${model}: leaked reasoning metadata or missed terminal`);
+  }
+}));
+
+await scenario("sse: keep-alives repeat only after the first chunk and stop on close, error, or abort", async () => {
+  const interval = 25;
+  ctx.env.SSE_KEEP_ALIVE_MS = String(interval);
+  try {
+    for (const end of ["complete", "error", "abort"] as const) {
+      const failuresBefore = targetHealth()?.consecutive_failures ?? 0;
+      mockProvider.reset();
+      const ready = Promise.withResolvers<ReturnType<typeof pausedOpenaiStream>>();
+      mockProvider.plan = (call) => {
+        const fixture = pausedOpenaiStream(call);
+        ready.resolve(fixture);
+        return fixture.response;
+      };
+      const aborter = new AbortController();
+      let returned = false;
+      const pending = chat("openai-only", { stream: true }, { signal: aborter.signal });
+      void pending.then(() => { returned = true; }, () => undefined);
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        const fixture = await within(ready.promise, "mock upstream start");
+        await new Promise((resolve) => setTimeout(resolve, interval * 3));
+        assert(!returned, "response must not be committed by a pre-first-chunk keep-alive");
+        fixture.sendFirst();
+        const res = await within(pending, "first data chunk");
+        reader = res.body!.getReader();
+        const decoder = new TextDecoder();
+        const first = await within(reader.read(), "first mapped chunk");
+        assert(decoder.decode(first.value).startsWith("data: "), "first bytes must be a mapped data chunk");
+        for (let i = 0; i < 2; i++) {
+          const heartbeat = await within(reader.read(), "idle keep-alive");
+          assert(decoder.decode(heartbeat.value) === ": keep-alive\n\n", "expected an SSE comment during the idle gap");
+        }
+        if (end === "complete") fixture.finish();
+        if (end === "error") fixture.drop();
+        if (end === "abort") aborter.abort();
+        let tail = "";
+        for (;;) {
+          const { done, value } = await within(reader.read(), "stream teardown");
+          if (done) break;
+          tail += decoder.decode(value);
+        }
+        if (end === "complete") assert(packets(tail).at(-1) === "[DONE]", "keep-alive must not disrupt completion");
+        if (end === "error") assertIncomplete(tail);
+        if (end === "abort") {
+          assert(tail === "", "cancellation must not send an extra frame");
+          await within(fixture.cancelled, "upstream cancellation");
+          await ctx.flush();
+          assert((targetHealth()?.consecutive_failures ?? 0) === failuresBefore, "client abort must not count as an upstream failure");
+        }
+      } finally {
+        aborter.abort();
+        await reader?.cancel();
+      }
+    }
+  } finally {
+    delete ctx.env.SSE_KEEP_ALIVE_MS;
+  }
 });
 
 await scenario("translator: Anthropic tool_use → OpenAI tool_calls round-trip", async () => {
@@ -161,25 +459,22 @@ await scenario("translator: Anthropic tool_use → OpenAI tool_calls round-trip"
   assert(choice.message.tool_calls[0].function.arguments === '{"city":"Jakarta"}', "expected JSON arguments");
 });
 
-await scenario("429: first attempt 429 falls back; account cools down for later requests", async () => {
-  let n = 0;
-  mockProvider.plan = () => (++n === 1 ? "429" : "normal");
-  const res = await chat("combo");
-  assert(res.status === 200, `expected fallback 200, got ${res.status}`);
-  assert(mockProvider.calls.length === 2, `expected 2 attempts, got ${mockProvider.calls.length}`);
-  const text = await res.text();
-  assert(!text.includes("do-not-expose"), "429 body must not leak to client");
-
-  const cooled = ctx.cooldowns.getByName(OPENAI_ACCOUNT).getCooldown()
-    ? { account: OPENAI_ACCOUNT, alias: "openai-only" }
-    : { account: ANTHROPIC_ACCOUNT, alias: "claude-only" };
-  assert(ctx.cooldowns.getByName(cooled.account).getCooldown()?.status === 429, "expected 429 cooldown");
+await scenario("429: shared model breaker honors Retry-After but leaves other models healthy", async () => {
+  mockProvider.plan = (call) => call.body.model === openaiKey[1] ? "429" : "normal";
+  const started = Date.now();
+  assert(await accepted() === "openai,anthropic", "expected fallback after 429");
+  const state = targetHealth();
+  assert(state?.state === "open" && state.status === 429, "expected 429 breaker");
+  assert(state.open_until >= started + 45_000 && state.open_until === state.hard_until, "expected a full 45s Retry-After hold");
 
   const before = mockProvider.calls.length;
-  const blocked = await chat(cooled.alias);
+  const blocked = await chat("openai-only");
   assert(blocked.status === 429, `expected short-circuited 429, got ${blocked.status}`);
-  assert(Number(blocked.headers.get("Retry-After")) > 0, "expected Retry-After");
-  assert(mockProvider.calls.length === before, "cooled account must not be called");
+  const retryAfter = Number(blocked.headers.get("Retry-After"));
+  assert(retryAfter > 0 && retryAfter <= 45, "expected remaining Retry-After in the client response");
+  assert(!(await blocked.text()).includes("do-not-expose"), "429 body must not leak to client");
+  assert(mockProvider.calls.length === before, "Retry-After must not be bypassed even when all targets are open");
+  assert(await accepted("openai/other") === "openai", "Retry-After should not block other models on the account");
 });
 
 await scenario("500: all providers fail → generic 502, no upstream body or secrets anywhere", async () => {
@@ -199,6 +494,364 @@ await scenario("500: all providers fail → generic 502, no upstream body or sec
   assert(rows[0].error_code === "upstream_unavailable", `expected upstream_unavailable, got ${rows[0].error_code}`);
 });
 
+await scenario("hop guard: caps ingress, forwards on router calls and retry, rejects self origin", async () => {
+  const savedKeys = ctx.env.PROVIDER_API_KEYS;
+  ctx.sqlite.exec(`INSERT INTO provider_accounts (id, label, provider, secret_ref)
+    VALUES ('local-agentrouter', 'AgentRouter local', 'agentrouter', 'test-agentrouter')`);
+  ctx.env.PROVIDER_API_KEYS = JSON.stringify({ ...JSON.parse(savedKeys), "test-agentrouter": "fake-agentrouter-secret" });
+  try {
+    const model = "agentrouter/hop-probe";
+    const headers = (count: string) => ({ ...authHeaders, "x-anyrouter-hop": count });
+    for (const [count, status, code] of [
+      ["3", 508, "routing_loop"], ["12", 508, "routing_loop"],
+      ["-1", 400, "invalid_hop_count"], ["1, 2", 400, "invalid_hop_count"],
+    ] as const) {
+      const rejected = await chat(model, {}, { headers: headers(count) });
+      assert(rejected.status === status, `unexpected status for hop ${count}: ${rejected.status}`);
+      assert((await rejected.json()).error.code === code, "expected a clear hop error");
+    }
+    const rejectedCalls = mockProvider.calls.length;
+    assert(rejectedCalls === 0, "rejected ingress must not reach any provider");
+
+    mockProvider.plan = (call) => call.url.endsWith("/chat/completions") ? "requires-responses" : "normal";
+    const routed = await chat(model, {}, { headers: headers("2") });
+    assert(routed.status === 200, `expected router retry to succeed, got ${routed.status}`);
+    const attempts = mockProvider.calls;
+    assert(attempts.length === 2 && attempts[1]?.url.endsWith("/responses"), "expected retry against Responses API");
+    assert(attempts.every((call) => call.headers["x-anyrouter-hop"] === "3"), "initial call and retry must receive hop + 1");
+
+    mockProvider.reset();
+    const catalog = await ctx.fetch("/v1/models", { headers: authHeaders });
+    assert(catalog.status === 200, "expected model list");
+    assert(mockProvider.calls.some((call) => call.provider === "agentrouter" && call.headers["x-anyrouter-hop"] === "1"), "initial router catalog hop must be 1");
+    assert(mockProvider.calls.filter((call) => call.provider !== "agentrouter").every((call) => !call.headers["x-anyrouter-hop"]), "direct providers must not receive the hop header");
+
+    mockProvider.reset();
+    const self = await ctx.fetch("https://agentrouter.org/v1/chat/completions", {
+      method: "POST", headers: authHeaders, body: JSON.stringify({ model, messages: [{ role: "user", content: "Hello" }] }),
+    });
+    assert(self.status === 508 && (await self.json()).error.code === "routing_loop", "expected own-origin target to be rejected");
+    assert(mockProvider.calls.length === 0, "own-origin target must not be fetched");
+    ctx.kv.clear();
+    const selfCatalog = await ctx.fetch("https://agentrouter.org/v1/models", { headers: authHeaders });
+    assert(selfCatalog.status === 200 && mockProvider.calls.every((call) => call.provider !== "agentrouter"), "catalog must skip own-origin target");
+
+    mockProvider.reset();
+    const adminModels = await ctx.fetch("/admin/api/accounts/local-agentrouter/models", {
+      headers: { Authorization: basic, "x-anyrouter-hop": "1" },
+    });
+    assert(adminModels.status === 200 && (await adminModels.json()).catalogOk, "expected admin catalog probe to succeed");
+    assert(mockProvider.calls[0]?.headers["x-anyrouter-hop"] === "2", "admin catalog probe must also increment the hop");
+
+    mockProvider.reset();
+    const mcpChat = await ctx.fetch("/mcp", {
+      method: "POST", headers: { "Content-Type": "application/json", "x-api-key": TEST_TOKEN, "x-anyrouter-hop": "1" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name: "chat_completion", arguments: { model, messages: [{ role: "user", content: "Hello" }] },
+      } }),
+    });
+    assert(mcpChat.status === 200 && !(await mcpChat.json()).result.isError, "expected MCP chat to succeed with x-api-key");
+    assert(mockProvider.calls[0]?.headers["x-anyrouter-hop"] === "2", "MCP chat must also increment the hop");
+  } finally {
+    ctx.sqlite.exec("DELETE FROM provider_accounts WHERE id = 'local-agentrouter'");
+    ctx.env.PROVIDER_API_KEYS = savedKeys;
+  }
+});
+
+await scenario("upstream status: 413 and 422 retained; 408 mapped to sanitized 504", async () => {
+  for (const [upstream, status, code, type] of [
+    ["413", 413, "provider_rejected_request", "invalid_request_error"],
+    ["422", 422, "provider_rejected_request", "invalid_request_error"],
+    ["408", 504, "upstream_timeout", "api_error"],
+  ] as const) {
+    mockProvider.reset(upstream);
+    const res = await chat("combo");
+    const { error } = await res.json();
+    assert(res.status === status, `upstream ${upstream}: expected ${status}, got ${res.status}`);
+    assert(error.code === code && error.type === type && typeof error.message === "string", "expected OpenAI error shape");
+    assert(!error.message.includes("raw-upstream-secret"), "upstream response content must not leak");
+    assert(mockProvider.calls.length === (upstream === "408" ? 2 : 1), "client rejections must not be retried or sent to the fallback");
+    await ctx.flush();
+    if (upstream !== "408") assert(!targetHealth(), "client rejections must not change breaker state");
+  }
+});
+
+await scenario("breaker: transient failures open it, a failed probe backs off, and exactly one half-open probe recovers", async () => {
+  await withClock(async (advance) => {
+    mockProvider.plan = (call) => call.body.model === openaiKey[1] ? "500" : "normal";
+    assert(await accepted() === "openai,anthropic", "first failure should fall back");
+    const first = targetHealth();
+    assert(first?.state === "closed" && first.consecutive_failures === 1, "first failure should count without opening");
+    const beforeOpen = Date.now();
+    assert(await accepted() === "openai,anthropic", "second failure should fall back");
+    const open = targetHealth();
+    assert(open?.state === "open" && open.backoff_level === 0, "second failure opens base breaker");
+    assert(open.open_until >= beforeOpen + 10_000 && open.open_until <= Date.now() + 12_000, "first open should be 10s plus jitter");
+    assert(await accepted() === "anthropic", "open target must be skipped while fallback is healthy");
+    assert(await accepted("openai/other") === "openai", "health must be scoped by account and model");
+
+    advance(open.open_until - Date.now() + 1);
+    const beforeReopen = Date.now();
+    assert(await accepted() === "openai,anthropic", "expired target must get a probe and fall back if it fails");
+    const reopened = targetHealth();
+    assert(reopened?.state === "open" && reopened.backoff_level === 1, "failed probe must increase backoff");
+    assert(reopened.open_until >= beforeReopen + 20_000 && reopened.open_until <= Date.now() + 24_000, "expected doubled backoff plus jitter");
+
+    advance(reopened.open_until - Date.now() + 1);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const stub = coordinator();
+    const stale = stub.snapshot([openaiKey, anthropicKey]);
+    const snapshot = stub.snapshot;
+    mockProvider.plan = async (call) => {
+      if (call.provider === "openai") {
+        entered.resolve();
+        await release.promise;
+      }
+      return "normal";
+    };
+    const recovery = accepted();
+    try {
+      await within(entered.promise, "half-open probe should enter provider");
+      assert(targetHealth()?.state === "half_open", "probe must claim a lease before fetch");
+      // Give the concurrent request the pre-claim view another isolate could have cached.
+      invalidateRoutingHealth(ctx.env);
+      stub.snapshot = () => stale;
+      assert(await within(accepted(), "concurrent fallback while probe is pending") === "anthropic", "DO must reject a second probe even with stale health");
+    } finally {
+      stub.snapshot = snapshot;
+      release.resolve();
+      await recovery;
+    }
+    const closed = targetHealth();
+    assert(closed?.state === "closed" && closed.consecutive_failures === 0 && closed.backoff_level === 0 && closed.open_until === 0,
+      "successful probe should reset the breaker");
+    advance(5_001);
+    assert(await accepted() === "openai", "recovered target should be first after the other isolate refreshes");
+  });
+});
+
+await scenario("breaker: when all targets are open, probe the one that reopens soonest", async () => {
+  await withClock(async (advance) => {
+    mockProvider.setMode("network-error");
+    // Open the second-priority target first so this cannot pass by just using priority order.
+    for (const alias of ["claude-only", "openai-only"]) {
+      for (let i = 0; i < 2; i++) {
+        const response = await chat(alias);
+        assert(response.status === 502 && !(await response.text()).includes("raw-upstream-secret"), "network errors should be sanitized 502s");
+        await ctx.flush();
+      }
+      advance(3_000);
+    }
+    const first = targetHealth(anthropicKey);
+    const second = targetHealth();
+    assert(first?.state === "open" && second?.state === "open" && first.open_until < second.open_until, "expected two soft-open targets with different deadlines");
+    mockProvider.setMode("normal");
+    assert(await accepted() === "anthropic", "all-open fallback must select the earliest deadline");
+    assert(targetHealth(anthropicKey)?.state === "closed" && targetHealth()?.state === "open", "only the probed target recovers");
+  });
+});
+
+await scenario("breaker: exponential backoff caps at ten minutes but accepts a longer HTTP-date Retry-After", async () => {
+  await withClock(async (advance) => {
+    mockProvider.setMode("500");
+    for (let i = 0; i < 8; i++) {
+      const started = Date.now();
+      const response = await chat("openai-only");
+      assert(response.status === 502, "expected sanitized transient failure");
+      await response.text();
+      await ctx.flush();
+      const state = targetHealth();
+      if (state?.state === "open") {
+        assert(state.open_until - Date.now() <= 600_000, "exponential backoff must never exceed ten minutes");
+        if (i === 7) assert(state.open_until >= started + 600_000, "backoff must reach the ten-minute cap");
+        advance(state.open_until - Date.now() + 1);
+      }
+    }
+    const retryAt = Math.ceil(Date.now() / 1000) * 1000 + 1_200_000;
+    mockProvider.plan = () => new Response(null, { status: 429, headers: { "Retry-After": new Date(retryAt).toUTCString() } });
+    const response = await chat("openai-only");
+    assert(response.status === 429, "expected rate-limit response");
+    await response.text();
+    await ctx.flush();
+    assert(targetHealth()?.open_until === retryAt, "a longer Retry-After date must override the backoff cap");
+  });
+});
+
+await scenario("reauth: 401/403 fall back and put the account in needsReauth for 30 minutes", async () => {
+  for (const mode of ["401", "403"] as const) {
+    const started = Date.now();
+    mockProvider.plan = (call) => call.provider === "openai" ? mode : "normal";
+    assert(await accepted() === "openai,anthropic", "auth errors should fall back");
+    const config = await ctx.fetch("/admin/api/config", { headers: { Authorization: basic } });
+    assert(config.status === 200, "expected admin account config");
+    const { accounts } = await config.json() as AdminConfig;
+    const account = accounts.find(({ id }) => id === OPENAI_ACCOUNT);
+    assert(account?.needsReauth && account.cooldownStatus === Number(mode), "admin should flag the auth failure");
+    assert(account.cooldownUntilMs !== null && account.cooldownUntilMs >= started + 30 * 60_000, "auth hold should last 30 minutes");
+    mockProvider.plan = null;
+    const before = mockProvider.calls.length;
+    const blocked = await chat("openai/other");
+    assert(blocked.status === 503 && mockProvider.calls.length === before, "auth hold should block all models on that account");
+    coordinator().clearAccount(OPENAI_ACCOUNT);
+    invalidateRoutingHealth(ctx.env);
+  }
+});
+
+await scenario("classified 4xx: short content hold, ten-minute model hold, and one fallback for other 4xx", async () => {
+  await withClock(async (advance) => {
+    for (const [mode, status, delay] of [["content-blocked", 400, 12_000], ["model-not-found", 404, 600_000]] as const) {
+      mockProvider.plan = (call) => call.body.model === openaiKey[1] ? mode : "normal";
+      const started = Date.now();
+      assert(await accepted() === "openai,anthropic", `${mode} should fall back`);
+      const state = targetHealth();
+      assert(state?.state === "open" && state.status === status && state.backoff_level === 0 && state.consecutive_failures === 0,
+        `expected ${mode} to hold only this model without breaker escalation`);
+      assert(state.open_until >= started + delay && state.open_until <= Date.now() + delay && state.open_until === state.hard_until, "unexpected hold duration");
+      assert(coordinator().snapshot([openaiKey]).accounts.length === 0, "model/content holds must not mark an account as needing reauth");
+      assert(await accepted("openai/other") === "openai", "the hold must not block a different model on the account");
+      mockProvider.plan = null;
+      assert(await accepted() === "anthropic", "held target must be skipped");
+      advance(state.open_until - Date.now() + 1);
+      assert(await accepted() === "openai", "target should recover after its hold expires");
+    }
+  });
+
+  ctx.sqlite.prepare("INSERT INTO model_routes (model_id, priority, account_id, upstream_model) VALUES ('combo', 3, ?, 'third-target')").run(OPENAI_ACCOUNT);
+  try {
+    mockProvider.reset();
+    mockProvider.plan = (call) => call.body.model === openaiKey[1] ? new Response("Endpoint not found", { status: 404 }) : "500";
+    const result = await chat("combo");
+    assert(result.status === 502 && mockProvider.calls.map(({ provider }) => provider).join(",") === "openai,anthropic",
+      "an unclassified 4xx permits only one fallback");
+    assert(targetHealth()?.state === "closed", "a generic HTTP 404 must not cool down the model");
+  } finally {
+    ctx.sqlite.exec("DELETE FROM model_routes WHERE model_id = 'combo' AND upstream_model = 'third-target'");
+  }
+});
+
+await scenario("priority: preserves stored order and uses stable rendezvous hashing only for ties", async () => {
+  const choose = (prompt: string) => accepted("combo", { messages: [{ role: "user", content: prompt }] });
+  const prompts = Array.from({ length: 16 }, (_, i) => `Prompt ${i}`);
+  for (const prompt of prompts) assert(await choose(prompt) === "openai", "priority must win over affinity");
+  ctx.sqlite.exec("UPDATE model_routes SET priority = 1 WHERE model_id = 'combo'");
+  try {
+    const chosen = new Set<string>();
+    for (const prompt of prompts) {
+      const first = await choose(prompt);
+      chosen.add(first);
+      assert(await choose(prompt) === first, "equal-priority ranking must be sticky to the prompt");
+    }
+    assert(chosen.size === 2, "rendezvous hashing should distribute equal-priority targets");
+  } finally {
+    ctx.sqlite.prepare("UPDATE model_routes SET priority = 2 WHERE model_id = 'combo' AND account_id = ?").run(ANTHROPIC_ACCOUNT);
+  }
+});
+
+await scenario("round robin: alternates with one batched DO read on cold requests and cached health for 5s", async () => {
+  await withStrategy("round_robin", () => withClock(async (advance) => {
+    const stub = coordinator();
+    const snapshot = stub.snapshot;
+    const sizes: number[] = [];
+    stub.snapshot = (keys, combo) => {
+      sizes.push(keys.length);
+      return snapshot.call(stub, keys, combo);
+    };
+    try {
+      for (const provider of ["openai", "anthropic", "openai", "anthropic"]) {
+        assert(await accepted() === provider, `expected ${provider} on its round-robin turn`);
+      }
+      assert(sizes.join(",") === "2", "expected one snapshot containing both targets across all warm requests");
+      advance(5_001);
+      assert(await accepted() === "openai" && sizes.join(",") === "2,2", "expired cache should refresh both targets with one read and preserve counter");
+    } finally { stub.snapshot = snapshot; }
+  }));
+});
+
+await scenario("weighted: admin saves strategy and weights; first choices follow an approximate 9:1 distribution", async () => {
+  const update = (strategy: string, weight: number) => ctx.fetch("/admin/api/combos/combo", {
+    method: "PUT", headers: { Authorization: basic, Origin: "https://local.test", "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: true, strategy, routes: [
+      { accountId: openaiKey[0], upstreamModel: openaiKey[1], weight },
+      { accountId: anthropicKey[0], upstreamModel: anthropicKey[1], weight: 1 },
+    ] }),
+  });
+  assert((await update("unknown", 9)).status === 400 && (await update("weighted", 0)).status === 400, "invalid strategy or weight must be rejected");
+  assert((await update("weighted", 9)).status === 200, "could not set weighted strategy");
+  const random = Math.random;
+  try {
+    const config = await ctx.fetch("/admin/api/config", { headers: { Authorization: basic } });
+    const combo = ((await config.json()) as AdminConfig).combos.find(({ id }) => id === "combo");
+    assert(combo?.strategy === "weighted" && combo.routes.map(({ weight }) => weight).join(",") === "9,1", "strategy and weights must round-trip");
+    let seed = 42;
+    Math.random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+    let primary = 0;
+    for (let i = 0; i < 100; i++) if (await accepted() === "openai") primary++;
+    assert(primary >= 80 && primary <= 98, `expected weighted random ~90/100 primary choices, got ${primary}`);
+  } finally {
+    Math.random = random;
+    await update("priority", 1);
+  }
+});
+
+await scenario("fastest: explores unsampled targets, throttles TTFB writes, and reorders by EWMA", async () => {
+  await withStrategy("fastest", () => withClock(async (advance) => {
+    mockProvider.plan = (call) => { advance(call.provider === "openai" ? 120 : 10); return "normal"; };
+    assert(await accepted() === "openai", "first unsampled target should use stored priority");
+    assert(await accepted() === "anthropic", "optimistic default should explore the other target");
+    const first = targetHealth()?.ttfb_ms;
+    const fast = targetHealth(anthropicKey);
+    assert(first && fast?.ttfb_ms && first > fast.ttfb_ms, "expected distinct initial latency samples");
+    assert(await accepted() === "anthropic" && targetHealth(anthropicKey)?.sampled_at === fast.sampled_at, "fastest wins without a second write inside sample interval");
+    advance(10_001);
+    mockProvider.plan = (call) => { advance(call.provider === "openai" ? 5 : 500); return "normal"; };
+    await accepted("openai-only");
+    await accepted("claude-only");
+    const ewma = targetHealth()?.ttfb_ms;
+    assert(ewma !== undefined && ewma !== null && Math.abs(ewma - (0.7 * first + 0.3 * 5)) < 15, "expected α=0.3 EWMA, not just the newest sample");
+    assert(await accepted() === "openai", "reversing measured latency should reverse target order");
+    advance(60_001);
+    assert(await accepted() === "openai" && await accepted() === "anthropic", "stale latency must allow fresh exploration");
+  }));
+});
+
+await scenario("capabilities and cheapest: filter tools/context before ranking, keep unknown, choose free first", async () => {
+  mockProvider.catalogs.set("openai", { data: [{ id: openaiKey[1], supports_tools: false, context_length: 200,
+    pricing: { prompt: "0.000002", completion: "0.000008" } }] });
+  mockProvider.catalogs.set("anthropic", { data: [{ id: anthropicKey[1], supported_parameters: ["tools"], context_length: 1000,
+    pricing: { prompt: "0", completion: "0" } }] });
+  const catalog = await ctx.fetch("/v1/models", { headers: authHeaders });
+  assert(catalog.status === 200, "could not prime catalog metadata");
+  await catalog.text();
+  await ctx.flush();
+  mockProvider.reset();
+  const tools = [{ type: "function", function: { name: "lookup" } }];
+  assert(await accepted("combo", { tools }) === "anthropic", "known non-tool target must not be attempted");
+  assert(await accepted("combo", { max_tokens: 200 }) === "anthropic", "known context length must fit prompt plus requested completion");
+  assert(await accepted("openai/other", { tools, max_tokens: 1200 }) === "openai", "unknown metadata must not exclude a target");
+  const before = mockProvider.calls.length;
+  const noFit = await chat("combo", { max_completion_tokens: 1000 });
+  assert(noFit.status === 400 && (await noFit.json()).error.code === "no_capable_target" && mockProvider.calls.length === before,
+    "requests with no capable targets must fail before fetch");
+  assert(await accepted() === "openai", "default strategy must honor stored priority");
+  await withStrategy("cheapest", async () => {
+    assert(await accepted() === "anthropic", "known free model must beat a paid model regardless of priority");
+  });
+});
+
+await scenario("DO outage: one failed snapshot does not prevent routing or poison the cache", async () => {
+  const stub = coordinator();
+  stub.recordOutcome(openaiKey, { startedAt: Date.now(), probeId: null,
+    outcome: { kind: "transient", status: 429, retryUntil: Date.now() + 60_000 } });
+  const snapshot = stub.snapshot;
+  let reads = 0;
+  stub.snapshot = () => { reads++; throw new Error("simulated DO outage"); };
+  try {
+    assert(await accepted() === "openai" && reads === 1, "failed snapshot must treat candidates as healthy");
+  } finally { stub.snapshot = snapshot; }
+  assert(await accepted() === "anthropic", "snapshot failure must not prevent a fresh read on the next request");
+});
+
 await scenario("slow: client abort during upstream wait → 499, no cooldown pollution", async () => {
   mockProvider.setMode("slow");
   const controller = new AbortController();
@@ -209,7 +862,7 @@ await scenario("slow: client abort during upstream wait → 499, no cooldown pol
   assert(Date.now() - started < 4_000, "abort should cut the 60s mock sleep promptly");
   assert(res.status === 499, `expected 499 client_disconnected, got ${res.status}`);
   await ctx.flush();
-  assert(ctx.cooldowns.getByName(OPENAI_ACCOUNT).getCooldown() === null,
+  assert(!targetHealth()?.consecutive_failures,
     "client abort must not cool the account down");
 });
 
@@ -219,8 +872,7 @@ await scenario("dropped: mid-stream drop → partial text + stream_incomplete, n
   assert(res.status === 200, `expected committed 200, got ${res.status}`);
   const text = await res.text();
   assert(text.includes('"content":"mock "'), "expected first chunk to reach client");
-  assert(text.includes("stream_incomplete"), `expected stream_incomplete frame, got: ${text}`);
-  assert(!text.includes("[DONE]"), "dropped stream must not claim success");
+  assertIncomplete(text);
   assert(mockProvider.calls.length === 1, "committed stream cannot fall back");
 });
 
@@ -250,6 +902,27 @@ await scenario("validation: bad JSON, unknown/disabled/empty model, search=nativ
   assert(mockProvider.calls[0].body.response_format !== undefined, "response_format forwarded today");
 });
 
+await scenario("schema: nested extras stripped; max_completion_tokens wins", async () => {
+  const res = await chat("openai-only", {
+    max_tokens: 7, max_completion_tokens: 11,
+    messages: [
+      { role: "user", extra: true, content: [{ type: "text", text: "Hello", extra: true }] },
+      { role: "assistant", extra: true, tool_calls: [{ id: "call_test", type: "function", extra: true, function: { name: "weather", arguments: "{}", extra: true } }] },
+      { role: "tool", content: "sunny", tool_call_id: "call_test", extra: true },
+    ],
+    tools: [{ type: "function", extra: true, function: { name: "weather", extra: true, parameters: { type: "object" } } }],
+    tool_choice: { type: "function", extra: true, function: { name: "weather", extra: true } },
+  });
+  assert(res.status === 200, `expected nested extras accepted, got ${res.status}`);
+  const body = mockProvider.calls[0]?.body;
+  assert(body?.max_completion_tokens === 11 && !("max_tokens" in body), "only winning token limit should reach upstream");
+  assert(!JSON.stringify(body).includes('"extra"'), "unknown fields should be stripped at every typed boundary");
+  assert(body.messages[0].content[0].text === "Hello" && body.messages[1].tool_calls[0].function.arguments === "{}", "known message fields must survive");
+  assert(body.tools[0].function.parameters.type === "object" && body.tool_choice.function.name === "weather", "known tool fields must survive");
+  const legacy = await chat("openai-only", { max_tokens: 7 });
+  assert(legacy.status === 200 && mockProvider.calls[1]?.body.max_tokens === 7, "legacy token limit should work by itself");
+});
+
 await scenario("admin: Basic auth, config contains no secrets, cooldown reset works", async () => {
   const anon = await ctx.fetch("/admin/api/config");
   assert(anon.status === 401, `expected 401, got ${anon.status}`);
@@ -269,7 +942,11 @@ await scenario("admin: Basic auth, config contains no secrets, cooldown reset wo
   assert(config.accounts.length === 2 && config.combos.some((c: { id: string }) => c.id === "combo"),
     "config shape mismatch");
 
-  ctx.cooldowns.getByName(OPENAI_ACCOUNT).extendCooldown(Date.now() + 60_000, 429);
+  await accepted("openai-only");
+  mockProvider.setMode("401");
+  assert((await chat("openai-only")).status === 502, "provider authentication failure must be sanitized");
+  await ctx.flush();
+  assert(coordinator().snapshot([openaiKey]).accounts.length === 1, "expected account reauth state before reset");
   const reset = await ctx.fetch(`/admin/api/accounts/${OPENAI_ACCOUNT}/reset-cooldown`, {
     method: "POST",
     headers: {
@@ -280,7 +957,266 @@ await scenario("admin: Basic auth, config contains no secrets, cooldown reset wo
     body: "{}",
   });
   assert(reset.status === 200, `expected reset 200, got ${reset.status}`);
-  assert(ctx.cooldowns.getByName(OPENAI_ACCOUNT).getCooldown() === null, "cooldown cleared");
+  const cleared = coordinator().snapshot([openaiKey]);
+  assert(cleared.targets.length === 0 && cleared.accounts.length === 0, "admin reset must clear breaker and reauth state");
+  mockProvider.setMode("normal");
+  assert(await accepted("openai-only") === "openai", "admin reset must also invalidate the local health cache");
+});
+
+const messagesPath = "/v1/messages";
+const responsesPath = "/v1/responses";
+const userTurn = [{ role: "user", content: "Hello" }];
+const claudeHeaders = { "x-api-key": TEST_TOKEN, "Content-Type": "application/json", "anthropic-version": "2023-06-01" };
+const weatherSchema = { type: "object", properties: { city: { type: "string" } } };
+
+await scenario("Messages: x-api-key, native system array, images, thinking, and filtered betas", async () => {
+  const system = [{ type: "text", text: "Be concise", cache_control: { type: "ephemeral" } }, { type: "text", text: "Say hello" }];
+  const messages = [{ role: "user", content: [{ type: "text", text: "Hello" },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "eA==" } },
+    { type: "image", source: { type: "url", url: "https://example.test/hello.png" } },
+  ] }];
+  const input = { model: "claude-only", max_tokens: 4096, messages, system, temperature: 0.4, stop_sequences: ["STOP"],
+    thinking: { type: "enabled", budget_tokens: 1024 },
+  };
+  const res = await postProtocol(messagesPath, input, { ...claudeHeaders, "anthropic-beta": "unknown, interleaved-thinking-2025-05-14" });
+  const data = await res.json();
+  assert(res.status === 200 && data.type === "message" && data.role === "assistant" && data.model === "claude-only", "native message shape");
+  assert(data.content[0]?.text === "mock hello" && data.stop_reason === "end_turn" && data.usage.input_tokens === 11, "native content or usage missing");
+  const call = mockProvider.calls[0]!;
+  assert(call.body.model === "upstream-claude" && JSON.stringify(call.body.system) === JSON.stringify(system), "native system array/cache metadata changed");
+  assert(JSON.stringify(call.body.messages) === JSON.stringify(messages) && call.body.thinking.budget_tokens === 1024, "native image or thinking data changed");
+  assert(call.body.temperature === 0.4 && call.body.stop_sequences[0] === "STOP" && call.body.max_tokens === 4096, "native generation settings changed");
+  assert(call.headers["anthropic-version"] === "2023-06-01" && call.headers["anthropic-beta"] === "interleaved-thinking-2025-05-14" &&
+    call.headers["x-api-key"] === "fake-anthropic-secret", "native headers should use stable version, supported betas and provider credential");
+
+  const translated = await postProtocol(messagesPath, { ...input, model: "openai-only" });
+  const chatBody = mockProvider.calls[1]?.body;
+  const result = await translated.json();
+  assert(translated.status === 200 && result.content[0]?.text === "mock hello" && result.usage.output_tokens === 7,
+    "Chat upstream must translate to Anthropic JSON");
+  assert(chatBody.messages[0].content[0].text === "Be concise" && !chatBody.messages[0].content[0].cache_control &&
+    chatBody.messages[1].content[1]?.image_url.url === "data:image/png;base64,eA==" &&
+    chatBody.messages[1].content[2]?.image_url.url === "https://example.test/hello.png" && !chatBody.thinking,
+    "translated system, image, or provider-specific field is wrong");
+
+  const unauthorized = await postProtocol(messagesPath, input, { "Content-Type": "application/json" });
+  assert(unauthorized.status === 401 && JSON.stringify(await unauthorized.json()) === JSON.stringify({ type: "error", error: {
+    type: "authentication_error", message: "Missing or invalid router API key",
+  } }), "Anthropic auth errors must use the Anthropic envelope");
+});
+
+await scenario("Messages: translated tool_use and tool_result round trip", async () => {
+  const tools = [{ name: "get_weather", input_schema: weatherSchema }];
+  const input = { model: "openai-only", max_tokens: 128, system: "Use a tool", tools, tool_choice: { type: "tool", name: "get_weather", disable_parallel_tool_use: true } };
+  mockProvider.setMode("toolcalls");
+  const first = await postProtocol(messagesPath, { ...input, messages: userTurn });
+  const result = await first.json();
+  const block = result.content[0];
+  assert(first.status === 200 && result.stop_reason === "tool_use" && block.type === "tool_use" && block.input.city === "Jakarta", "expected Anthropic tool call");
+  const outbound = mockProvider.calls[0]?.body;
+  assert(outbound.messages[0].content === "Use a tool" && outbound.tool_choice.function.name === "get_weather" && outbound.parallel_tool_calls === false,
+    "Anthropic system string or named tool choice was not translated");
+  mockProvider.setMode("normal");
+  const next = await postProtocol(messagesPath, { ...input, messages: [...userTurn,
+    { role: "assistant", content: result.content },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: block.id, content: [{ type: "text", text: "Sunny" }] }] },
+  ] });
+  const history = mockProvider.calls[1]?.body.messages;
+  assert(next.status === 200 && (await next.json()).content[0].text === "mock hello", "tool result follow-up should succeed");
+  assert(history[2].tool_calls[0].id === block.id && history[3].role === "tool" && history[3].tool_call_id === block.id &&
+    history[3].content === "Sunny", "tool result lost its call id, role or text");
+});
+
+await scenario("Messages streaming: thinking, text and input JSON deltas with usage and a terminal event", async () => {
+  for (const mode of ["thinking", "toolcalls"] as const) {
+    mockProvider.setMode(mode);
+    const res = await postProtocol(messagesPath, { model: "openai-only", max_tokens: 128, messages: userTurn, stream: true });
+    const sse = namedPackets(await res.text());
+    assert(res.status === 200 && sse[0]?.type === "message_start" && sse.at(-1)?.type === "message_stop", "invalid message stream envelope");
+    const change = sse.at(-2);
+    assert(change.type === "message_delta" && change.usage.input_tokens === 11 && change.usage.output_tokens === 7, "missing final token usage");
+    const deltas = sse.filter((event) => event.type === "content_block_delta").map(({ delta }) => delta);
+    if (mode === "thinking") {
+      assert(deltas[0]?.type === "thinking_delta" && deltas.filter((delta) => delta.type === "text_delta").map(({ text }) => text).join("") === "mock hello",
+        "thinking and text should be separate deltas");
+      assert(change.delta.stop_reason === "end_turn", "wrong text stop reason");
+    } else {
+      assert(JSON.parse(deltas.map((delta) => delta.partial_json).join("")).city === "Jakarta" && change.delta.stop_reason === "tool_use",
+        "streamed tool input/stop reason is wrong");
+    }
+    assert(sse.filter((event) => event.type === "content_block_start").length === sse.filter((event) => event.type === "content_block_stop").length,
+      "all content blocks must close");
+  }
+});
+
+await scenario("Messages streaming: native bytes stay intact and pings only follow a complete SSE frame", async () => {
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
+  mockProvider.plan = () => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const frame = 'event: message_start\r\ndata: { "type": "message_start", "message": { "id": "msg_native", "model": "upstream-claude" } }\r\n\r\n';
+  const tail = 'event: future_event\r\ndata: {"type":"future_event","memo":"native π"}\r\n\r\nevent: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n';
+  ctx.env.SSE_KEEP_ALIVE_MS = "25";
+  source.enqueue(encoder.encode(frame.slice(0, -1)));
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const res = await postProtocol(messagesPath, { model: "claude-only", max_tokens: 128, messages: userTurn, stream: true });
+    assert(res.status === 200 && res.body, "native stream did not start");
+    reader = res.body.getReader();
+    assert(decoder.decode((await within(reader.read(), "native first bytes")).value) === frame.slice(0, -1), "native bytes were parsed or rewritten");
+    let arrived = false;
+    const pending = reader.read().then((packet) => { arrived = true; return packet; });
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    assert(!arrived, "a ping must not be inserted in the middle of CRLF framing");
+    source.enqueue(encoder.encode(frame.slice(-1)));
+    assert(decoder.decode((await within(pending, "native frame remainder")).value) === frame.slice(-1), "native delimiter changed");
+    const ping = decoder.decode((await within(reader.read(), "native idle ping")).value);
+    assert(namedPackets(ping)[0]?.type === "ping", "expected ping at a safe frame boundary");
+    source.enqueue(encoder.encode(tail));
+    source.close();
+    assert(decoder.decode((await within(reader.read(), "native tail")).value) === tail && (await reader.read()).done, "native events or UTF-8 changed");
+  } finally {
+    delete ctx.env.SSE_KEEP_ALIVE_MS;
+    await reader?.cancel();
+  }
+});
+
+await scenario("count_tokens: local chars/4 estimate; no provider call", async () => {
+  const input = { model: "no-such-upstream", system: [{ type: "text", text: "1234" }], messages: [{ role: "user", content: "5678" }] };
+  const first = await postProtocol(`${messagesPath}/count_tokens`, input, claudeHeaders);
+  assert(first.status === 200 && (await first.json()).input_tokens === 2, "expected two estimated input tokens");
+  const tools = await postProtocol(`${messagesPath}/count_tokens`, { ...input, tools: [{ name: "get_weather", input_schema: weatherSchema }] }, claudeHeaders);
+  assert(tools.status === 200 && (await tools.json()).input_tokens > 2 && mockProvider.calls.length === 0, "count estimate should include tools without contacting providers");
+});
+
+await scenario("Responses: text, ordered SSE, usage, and a clear previous_response_id rejection", async () => {
+  const input = { model: "openai-only", input: "Hello", instructions: "Be brief", max_output_tokens: 64, store: true };
+  const res = await postProtocol(responsesPath, input);
+  const data = await res.json();
+  assert(res.status === 200 && data.status === "completed" && data.object === "response" && data.model === "openai-only" && data.store === false, "invalid response object");
+  assert(data.output[0].content[0].text === "mock hello" && data.usage.input_tokens === 11 && data.usage.total_tokens === 18, "wrong response text or usage");
+  const outbound = mockProvider.calls[0]?.body;
+  assert(outbound.messages[0].role === "system" && outbound.messages[0].content === "Be brief" && outbound.max_completion_tokens === 64 &&
+    !("store" in outbound), "instructions/token limit should translate, store must be ignored");
+
+  const stream = await postProtocol(responsesPath, { ...input, stream: true });
+  const events = namedPackets(await stream.text());
+  assert(stream.status === 200 && events.map((event) => event.type).join(",") === [
+    "response.created", "response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta",
+    "response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed",
+  ].join(","), "Responses SSE events out of order");
+  assert(events.every((event, index) => event.sequence_number === index) && events[0].response.id === events.at(-1).response.id &&
+    events.at(-1).response.usage.output_tokens === 7, "Responses event identity or usage is wrong");
+  const invalid = await postProtocol(responsesPath, { model: input.model, previous_response_id: data.id });
+  const { error } = await invalid.json();
+  assert(invalid.status === 400 && error.param === "previous_response_id" && error.message.includes("not supported") && mockProvider.calls.length === 2,
+    "previous_response_id must fail clearly before provider fetch");
+});
+
+await scenario("Responses: function call JSON and streaming round trip with function_call_output", async () => {
+  const tool = { type: "function", name: "get_weather", parameters: weatherSchema };
+  const input = { model: "openai-only", tools: [tool], tool_choice: { type: "function", name: tool.name },
+    input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Weather?" }] }],
+  };
+  mockProvider.setMode("toolcalls");
+  const res = await postProtocol(responsesPath, input);
+  const result = await res.json();
+  const call = result.output[0];
+  assert(res.status === 200 && call.type === "function_call" && call.call_id === "call_mock" && JSON.parse(call.arguments).city === "Jakarta",
+    "response did not include a usable function call");
+  const stream = await postProtocol(responsesPath, { ...input, stream: true });
+  const events = namedPackets(await stream.text());
+  const added = events.find((event) => event.type === "response.output_item.added");
+  const deltas = events.filter((event) => event.type === "response.function_call_arguments.delta");
+  assert(stream.status === 200 && deltas.length === 2 && deltas.every((event) => event.item_id === added.item.id && event.output_index === added.output_index) &&
+    JSON.parse(deltas.map((event) => event.delta).join("")).city === "Jakarta", "Responses function deltas must use one stable item id and index");
+  assert(events.at(-2)?.type === "response.output_item.done" && events.at(-1)?.response.output[0].call_id === call.call_id,
+    "Responses function call was not finalized");
+
+  mockProvider.setMode("normal");
+  const next = await postProtocol(responsesPath, { ...input, input: [...input.input, call, { type: "function_call_output", call_id: call.call_id, output: "Sunny" }] });
+  const history = mockProvider.calls[2]?.body.messages;
+  assert(next.status === 200 && (await next.json()).output[0].content[0].text === "mock hello", "function output follow-up failed");
+  assert(history[1].tool_calls[0].id === call.call_id && history[2].role === "tool" && history[2].tool_call_id === call.call_id &&
+    history[2].content === "Sunny", "function output lost its call id or text");
+});
+
+await scenario("models: known target metadata aggregates per alias; unknown values are omitted", async () => {
+  mockProvider.catalogs.set("openai", { data: [{ id: openaiKey[1], context_length: 32768, supports_tools: true,
+    supports_vision: true, supported_parameters: ["tools", "reasoning"],
+  }] });
+  mockProvider.catalogs.set("anthropic", { data: [{ id: anthropicKey[1], max_input_tokens: 16384,
+    capabilities: { image_input: { supported: false }, thinking: { supported: false } },
+  }] });
+  ctx.sqlite.exec("INSERT INTO models (id) VALUES ('metadata-unknown')");
+  ctx.sqlite.prepare("INSERT INTO model_routes (model_id, priority, account_id, upstream_model) VALUES ('metadata-unknown', 1, ?, 'unlisted')").run(OPENAI_ACCOUNT);
+  try {
+    const res = await ctx.fetch("/v1/models", { headers: authHeaders });
+    const { data } = await res.json();
+    const combo = data.find(({ id }: { id: string }) => id === "combo");
+    const unknown = data.find(({ id }: { id: string }) => id === "metadata-unknown");
+    assert(res.status === 200 && combo?.context_length === 16384 && combo.capabilities.tools === true &&
+      combo.capabilities.vision === false && combo.capabilities.reasoning === false, "combo must report the minimum known context/capabilities");
+    assert(unknown && !("context_length" in unknown) && !("capabilities" in unknown), "missing metadata must not be guessed");
+    const noThinking = await postProtocol(messagesPath, { model: "claude-only", max_tokens: 2048, messages: userTurn,
+      thinking: { type: "enabled", budget_tokens: 1024 },
+    });
+    assert(noThinking.status === 200 && !("thinking" in mockProvider.calls.at(-1)?.body), "do not forward thinking to a known unsupported native model");
+  } finally { ctx.sqlite.exec("DELETE FROM models WHERE id = 'metadata-unknown'"); }
+});
+
+await scenario("coding endpoints: shared fallback/cooldowns, immediate 422, and no replay after a stream starts", async () => {
+  for (const [path, params] of [[messagesPath, { max_tokens: 128, messages: userTurn }], [responsesPath, { input: "Hello" }]] as const) {
+    const input = { model: "combo", ...params };
+    for (const mode of ["500", "429", "401", "content-blocked", "422", "dropped"] as const) {
+      await ctx.flush();
+      coordinator().clearAccount(OPENAI_ACCOUNT);
+      invalidateRoutingHealth(ctx.env);
+      mockProvider.reset();
+      mockProvider.plan = ({ provider }) => provider === "openai" ? mode : "normal";
+      const stream = mode === "500" || mode === "dropped";
+      const res = await postProtocol(path, { ...input, stream });
+      const text = await res.text();
+      const providers = mockProvider.calls.map(({ provider }) => provider).join(",");
+      if (mode === "422") {
+        const error = JSON.parse(text);
+        assert(res.status === 422 && providers === "openai" && !text.includes("raw-upstream-secret"), `${path}: client error must not fall back`);
+        assert(path === messagesPath ? error.type === "error" && error.error.type === "invalid_request_error"
+          : error.error.code === "provider_rejected_request", `${path}: wrong error shape`);
+      } else if (mode === "dropped") {
+        assert(res.status === 200 && providers === "openai" && namedPackets(text).at(-1)?.type === "error", `${path}: replayed or hid failure after commitment`);
+      } else {
+        assert(res.status === 200 && providers === "openai,anthropic", `${path}: did not route to the fallback on ${mode}`);
+        if (stream) assert(namedPackets(text).at(-1)?.type === (path === messagesPath ? "message_stop" : "response.completed"), `${path}: fallback stream did not finish`);
+      }
+      await ctx.flush();
+      if (mode === "401") assert(coordinator().snapshot([openaiKey]).accounts[0]?.status === 401, `${path}: missing needs_reauth`);
+      if (mode === "content-blocked" || mode === "429") assert(targetHealth()?.status === (mode === "429" ? 429 : 400), `${path}: missing cooldown state`);
+    }
+  }
+});
+
+await scenario("usage: concurrent rows share a deferred D1 write", async () => {
+  const db: LocalD1 = ctx.env.DB;
+  const prepare = db.prepare;
+  let writes = 0;
+  db.prepare = function (sql) {
+    if (sql.includes("INSERT OR IGNORE INTO usage_logs")) writes++;
+    return prepare.call(this, sql);
+  };
+  const pending: Promise<unknown>[] = [];
+  try {
+    for (let i = 0; i < 3; i++) enqueueUsageLog(ctx.env.DB, {
+      requestId: `usage-batch-${i}`, routerKeyId: "client", accountId: i === 2 ? "removed-account" : OPENAI_ACCOUNT,
+      requestedModel: "combo", provider: "openai", upstreamModel: openaiKey[1], httpStatus: 200, errorCode: null,
+      streamed: false, latencyMs: 10, promptTokens: 11, completionTokens: 7, cachedTokens: null, costUsdMicros: null,
+    }, (task) => pending.push(task));
+    assert(writes === 0 && pending.length === 1, "usage must queue one waitUntil without writing inline");
+    await Promise.all(pending);
+    const rows = usageRows();
+    assert(Number(writes) === 1 && rows.length === 3 && rows[2].account_id === null, "one batched write should preserve all usage rows");
+  } finally { db.prepare = prepare; }
 });
 
 await scenario("redaction: shared redact() masks key-like material everywhere", async () => {

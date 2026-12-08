@@ -1,6 +1,8 @@
 import { Hono } from "hono";
+import { ROUTING_OBJECT } from "../account-cooldown";
 import type { ZodType } from "zod";
 import { errorResponse } from "../api/errors";
+import { guardRouterHop, routedProviderHeaders, type RouterHop } from "../api/hop";
 import { BodyLimitError, readJson } from "../api/json";
 import { invalidateAccountModelCache, parseProviderModelIds } from "../catalog";
 import { decryptCredential, encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
@@ -9,13 +11,14 @@ import { adapters } from "../providers";
 import type { ProviderName } from "../providers/types";
 import { readProviderKeys } from "../storage";
 import { redact } from "../redact";
+import { invalidateRoutingHealth } from "../routing-health";
 import { protectAdmin } from "./access";
 import type { RouterKey } from "./contracts";
 import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, antigravityPollSchema, providerModelsSchema, updateAccountSchema, updateComboSchema } from "./schema";
 import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, createPkcePair, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
 import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, writeCombo } from "./store";
 
-export const admin = new Hono<{ Bindings: Env }>();
+export const admin = new Hono<{ Bindings: Env; Variables: { routerHop: RouterHop } }>();
 const maxBodyBytes = 16 * 1024;
 const maxModelsBodyBytes = 256 * 1024;
 
@@ -51,11 +54,23 @@ async function secureCredential(env: Env, id: string, apiKey: string) {
   }
 }
 
+async function clearRoutingAccount(env: Env, id: string): Promise<void> {
+  await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).clearAccount(id);
+  invalidateRoutingHealth(env);
+}
+
+function afterCredentialUpdate(env: Env, id: string): Promise<void> {
+  return clearRoutingAccount(env, id).catch(() => {
+    console.warn(JSON.stringify({ message: "routing_reset_after_credential_update_failed", account_id: id }));
+  });
+}
+
 function notFound(message: string) {
   return errorResponse(404, "not_found", message);
 }
 
 admin.use("*", protectAdmin);
+admin.use("/api/*", guardRouterHop);
 admin.get("/", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/index.html"));
 admin.get("/favicon.svg", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/favicon.svg"));
 admin.get("/assets/:file", (c) => {
@@ -63,7 +78,9 @@ admin.get("/assets/:file", (c) => {
   if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2)$/.test(file)) return notFound("Asset not found");
   return c.env.ADMIN_ASSETS.fetch(`https://assets.local/assets/${file}`);
 });
-admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env, { refreshModels: c.req.query("refresh") === "1" })));
+admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env, {
+  refreshModels: c.req.query("refresh") === "1", routerHop: c.var.routerHop,
+})));
 
 admin.post("/api/accounts", async (c) => {
   const { label, provider, enabled, apiKey } = await parseBody(c.req.raw, createAccountSchema);
@@ -91,6 +108,7 @@ admin.patch("/api/accounts/:id", async (c) => {
   const [updated] = await db.batch(statements);
   if (updated?.meta.changes) {
     await invalidateAccountModelCache(c.env, existing.provider, id);
+    if (apiKey) await afterCredentialUpdate(c.env, id);
     return c.json({ id });
   }
   return notFound("Provider account not found");
@@ -219,6 +237,7 @@ admin.post("/api/freepi/poll", async (c) => {
       ]);
       if (!updated?.meta.changes) return notFound("FreePi provider account not found");
       await invalidateAccountModelCache(c.env, "freepi", accountId);
+      await afterCredentialUpdate(c.env, accountId);
       return c.json({ status: "complete", accountId });
     }
     const id = crypto.randomUUID();
@@ -291,6 +310,7 @@ admin.post("/api/antigravity/poll", async (c) => {
     ]);
     if (!updated?.meta.changes) return notFound("Antigravity provider account not found");
     await invalidateAccountModelCache(c.env, "antigravity", accountId);
+    await afterCredentialUpdate(c.env, accountId);
     return c.json({ status: "complete", accountId, ...(discovered.email ? { email: discovered.email } : {}) });
   }
   const id = crypto.randomUUID();
@@ -351,7 +371,7 @@ admin.post("/api/accounts/:id/reset-cooldown", async (c) => {
   const id = c.req.param("id");
   const exists = await c.env.DB.prepare("SELECT id FROM provider_accounts WHERE id = ?").bind(id).first<string>("id");
   if (!exists) return notFound("Provider account not found");
-  await c.env.ACCOUNT_COOLDOWN.getByName(id).clearCooldown();
+  await clearRoutingAccount(c.env, id);
   return c.json({ ok: true });
 });
 
@@ -389,10 +409,10 @@ admin.get("/api/accounts/:id/models", async (c) => {
       const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey, c.env);
       const res = await fetch(url, {
         method,
-        headers,
+        headers: routedProviderHeaders({ url, headers }, adapter.isRouter, c.var.routerHop),
         ...(reqBody !== undefined ? { body: reqBody } : {}),
         signal: AbortSignal.timeout(10_000),
-        redirect: "follow",
+        redirect: "error",
       });
       if (res.ok) {
         catalog = parseProviderModelIds(await res.json().catch(() => ({})));
@@ -465,7 +485,10 @@ admin.put("/api/accounts/:id/models", async (c) => {
       if (adapter?.models && apiKey) {
         try {
           const { url, headers } = await adapter.models(apiKey, c.env);
-          const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
+          const res = await fetch(url, {
+            headers: routedProviderHeaders({ url, headers }, adapter.isRouter, c.var.routerHop),
+            signal: AbortSignal.timeout(10_000), redirect: "error",
+          });
           if (res.ok) catalogIds = parseProviderModelIds(await res.json().catch(() => ({})));
         } catch { /* fallback to explicit changes */ }
       }
@@ -532,10 +555,10 @@ admin.post("/api/accounts/:id/test", async (c) => {
   try {
     const res = await fetch(url, {
       method,
-      headers,
+      headers: routedProviderHeaders({ url, headers }, adapter.isRouter, c.var.routerHop),
       ...(reqBody !== undefined ? { body: reqBody } : {}),
       signal: AbortSignal.timeout(10_000),
-      redirect: "follow",
+      redirect: "error",
     });
     const latencyMs = Date.now() - startedAt;
     if (!res.ok) {

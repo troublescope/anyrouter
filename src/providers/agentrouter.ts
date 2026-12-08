@@ -21,10 +21,10 @@ function isResponsesModel(model: string): boolean {
   return /^(gpt-|codex|o[134](?:-|$))/i.test(model);
 }
 
-function textFromContent(content: string | { type: "text"; text: string }[] | null | undefined): string {
+function textFromContent(content: ChatRequest["messages"][number]["content"]): string {
   if (!content) return "";
   if (typeof content === "string") return content;
-  return content.map((part) => part.text).join("");
+  return content.map((part) => part.type === "text" ? part.text : "").join("");
 }
 
 function toResponsesBody(input: ChatRequest, upstreamModel: string): object {
@@ -36,7 +36,11 @@ function toResponsesBody(input: ChatRequest, upstreamModel: string): object {
       const text = textFromContent(msg.content);
       if (text) instructions.push(text);
     } else if (msg.role === "user") {
-      items.push({ role: "user", content: textFromContent(msg.content) });
+      const content = Array.isArray(msg.content) && msg.content.some((part) => part.type === "image_url")
+        ? msg.content.map((part) => part.type === "text" ? { type: "input_text", text: part.text }
+          : { type: "input_image", image_url: part.image_url.url, detail: part.image_url.detail ?? "auto" })
+        : textFromContent(msg.content);
+      items.push({ role: "user", content });
     } else if (msg.role === "assistant") {
       const text = textFromContent(msg.content);
       if (text) {
@@ -105,6 +109,11 @@ function mapUsage(raw: unknown) {
   };
 }
 
+function publicReasoning(parts: unknown, type: "reasoning_text" | "summary_text"): string {
+  if (!Array.isArray(parts)) return "";
+  return parts.map((part) => isRecord(part) && part.type === type && typeof part.text === "string" ? part.text : "").join("");
+}
+
 function responsesToCompletion(body: unknown, call: ProviderCall): object {
   checkPayloadError(body);
   if (!isRecord(body) || body.object !== "response" || typeof body.id !== "string" || !Array.isArray(body.output)) {
@@ -112,6 +121,7 @@ function responsesToCompletion(body: unknown, call: ProviderCall): object {
   }
 
   let text = "";
+  let reasoning = "";
   const toolCalls: { id: string; type: "function"; function: { name: string; arguments: string } }[] = [];
 
   for (const item of body.output) {
@@ -122,6 +132,8 @@ function responsesToCompletion(body: unknown, call: ProviderCall): object {
           text += part.text;
         }
       }
+    } else if (item.type === "reasoning") {
+      reasoning += publicReasoning(item.content, "reasoning_text") || publicReasoning(item.summary, "summary_text");
     } else if (item.type === "function_call" && typeof item.name === "string") {
       toolCalls.push({
         id: typeof item.call_id === "string" ? item.call_id : (typeof item.id === "string" ? item.id : crypto.randomUUID()),
@@ -147,6 +159,7 @@ function responsesToCompletion(body: unknown, call: ProviderCall): object {
       message: {
         role: "assistant",
         content: text || (toolCalls.length ? null : ""),
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
         ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
       },
       finish_reason: finishReason,
@@ -158,21 +171,33 @@ function responsesToCompletion(body: unknown, call: ProviderCall): object {
 function responsesStream(call: ProviderCall): EventMapper {
   let responseId = `chatcmpl-${crypto.randomUUID()}`;
   let sentRole = false;
-  let toolIndex = -1;
-  let hasToolCalls = false;
-  const itemToolIndex = new Map<string, number>();
+  let nextTool = 0;
+  const toolIndexes = new Map<string, number>();
+  const outputIndexes = new Map<number, number>();
 
-  const makeChunk = (delta: object, finishReason: string | null = null, usage?: object) => ({
+  const findToolIndex = (id: unknown, outputIndex: unknown) =>
+    (typeof id === "string" ? toolIndexes.get(id) : undefined) ??
+    (typeof outputIndex === "number" ? outputIndexes.get(outputIndex) : undefined);
+
+  const makeChunk = (delta: object, finishReason: string | null = null) => ({
     id: responseId,
     object: "chat.completion.chunk",
     created: call.created,
     model: call.input.model,
     choices: [{ index: 0, delta, finish_reason: finishReason }],
-    ...(usage ? { usage } : {}),
   });
 
+  function emitDelta(delta: Record<string, unknown>) {
+    const chunks = [];
+    if (!sentRole) {
+      sentRole = true;
+      chunks.push(makeChunk({ role: "assistant", content: "tool_calls" in delta ? null : "" }));
+    }
+    chunks.push(makeChunk(delta));
+    return { chunks };
+  }
+
   return ({ data, event }) => {
-    if (data === "[DONE]") return { chunks: [], done: true };
     if (!data || event === "ping") return;
     const payload: unknown = JSON.parse(data);
     checkPayloadError(payload, event);
@@ -191,63 +216,62 @@ function responsesStream(call: ProviderCall): EventMapper {
 
     if (type === "response.output_item.added" && isRecord(payload.item)) {
       if (payload.item.type === "function_call" && typeof payload.item.name === "string") {
-        hasToolCalls = true;
-        toolIndex += 1;
-        const itemId = typeof payload.item.id === "string" ? payload.item.id : "";
-        if (itemId) itemToolIndex.set(itemId, toolIndex);
-        const callId = typeof payload.item.call_id === "string" ? payload.item.call_id : (itemId || crypto.randomUUID());
-        const chunks: object[] = [];
-        if (!sentRole) {
-          sentRole = true;
-          chunks.push(makeChunk({ role: "assistant", content: null }));
-        }
-        chunks.push(makeChunk({
+        const itemId = typeof payload.item.id === "string" && payload.item.id ? payload.item.id : undefined;
+        const callId = typeof payload.item.call_id === "string" && payload.item.call_id ? payload.item.call_id : undefined;
+        const existing = findToolIndex(itemId, payload.output_index) ?? findToolIndex(callId, undefined);
+        const index = existing ?? nextTool++;
+        if (itemId) toolIndexes.set(itemId, index);
+        if (callId) toolIndexes.set(callId, index);
+        if (typeof payload.output_index === "number") outputIndexes.set(payload.output_index, index);
+        if (existing !== undefined) return;
+        return emitDelta({
           tool_calls: [{
-            index: toolIndex,
-            id: callId,
+            index,
+            id: callId ?? itemId ?? crypto.randomUUID(),
             type: "function",
-            function: { name: payload.item.name, arguments: "" },
+            function: { name: payload.item.name, arguments: typeof payload.item.arguments === "string" ? payload.item.arguments : "" },
           }],
-        }));
-        return { chunks };
+        });
       }
       return;
     }
 
-    if (type === "response.output_text.delta" && typeof payload.delta === "string") {
-      const chunks: object[] = [];
-      if (!sentRole) {
-        sentRole = true;
-        chunks.push(makeChunk({ role: "assistant", content: "" }));
+    if (typeof payload.delta === "string") {
+      if (type === "response.output_text.delta") return emitDelta({ content: payload.delta });
+      if (type === "response.reasoning_text.delta" || type === "response.reasoning_summary_text.delta" || type === "response.reasoning.delta") {
+        return emitDelta({ reasoning_content: payload.delta });
       }
-      chunks.push(makeChunk({ content: payload.delta }));
-      return { chunks };
+      if (type === "response.function_call_arguments.delta") {
+        const index = findToolIndex(payload.item_id, payload.output_index);
+        if (index === undefined) throw new UpstreamError();
+        return emitDelta({ tool_calls: [{ index, function: { arguments: payload.delta } }] });
+      }
     }
 
-    if (type === "response.function_call_arguments.delta" && typeof payload.delta === "string") {
-      const idx = typeof payload.item_id === "string" ? (itemToolIndex.get(payload.item_id) ?? Math.max(0, toolIndex)) : Math.max(0, toolIndex);
-      return {
-        chunks: [makeChunk({
-          tool_calls: [{ index: idx, function: { arguments: payload.delta } }],
-        })],
-      };
-    }
-
-    if (type === "response.completed") {
+    if (type === "response.completed" || type === "response.failed" || type === "response.incomplete") {
       const usage = isRecord(payload.response) ? mapUsage(payload.response.usage) : undefined;
+      const terminal = type === "response.completed";
       return {
-        chunks: [makeChunk({}, hasToolCalls ? "tool_calls" : "stop", usage)],
-        done: true,
+        chunks: terminal ? [makeChunk({}, nextTool ? "tool_calls" : "stop")] : [],
+        usage, terminal, done: true,
       };
-    }
-
-    if (type === "response.failed" || type === "response.incomplete") {
-      throw new UpstreamError();
     }
   };
 }
 
+// The Chat Completions fallback can expose the same field under `reasoning`.
+function normalizeChatReasoning(body: object, field: "message" | "delta") {
+  if (!isRecord(body) || !Array.isArray(body.choices)) return;
+  for (const choice of body.choices) {
+    const part = isRecord(choice) ? choice[field] : undefined;
+    if (!isRecord(part) || typeof part.reasoning !== "string") continue;
+    if (typeof part.reasoning_content !== "string") part.reasoning_content = part.reasoning;
+    delete part.reasoning;
+  }
+}
+
 export const agentrouter: ProviderAdapter = {
+  isRouter: true,
   request(call, apiKey) {
     if (isResponsesModel(call.upstreamModel)) {
       return {
@@ -275,13 +299,20 @@ export const agentrouter: ProviderAdapter = {
     if (isRecord(body) && body.object === "response") {
       return responsesToCompletion(body, call);
     }
-    return chatFallback.completion(body, call);
+    const completion = chatFallback.completion(body, call);
+    normalizeChatReasoning(completion, "message");
+    return completion;
   },
 
   stream(call) {
     if (isResponsesModel(call.upstreamModel)) {
       return responsesStream(call);
     }
-    return chatFallback.stream(call);
+    const mapEvent = chatFallback.stream(call);
+    return (event) => {
+      const packet = mapEvent(event);
+      for (const chunk of packet?.chunks ?? []) normalizeChatReasoning(chunk, "delta");
+      return packet;
+    };
   },
 };

@@ -1,17 +1,37 @@
-import { readJson } from "../api/json";
+import type { ChatOutput } from "../api/chat-output";
+import { routedProviderHeaders } from "../api/hop";
+import { readJson, readText } from "../api/json";
 import { redact } from "../redact";
-import type { UpstreamUsage } from "../usage";
-import { normalizeStream } from "./sse";
-import { UpstreamError } from "./types";
-import type { ProviderAdapter, ProviderCall } from "./types";
+import { normalizeStream, passthroughStream, sseResponse } from "./sse";
+import { isRecord, providerErrorCode, UpstreamError } from "./types";
+import type { ProviderAdapter, ProviderCall, UpstreamUsage } from "./types";
 
 const START_TIMEOUT_MS = 25_000;
 const STREAM_TIMEOUT_MS = 5 * 60_000;
 const MAX_COMPLETION_BYTES = 8 * 1024 * 1024;
+const MAX_ERROR_BYTES = 64 * 1024;
 
 function upstreamError(error: unknown, signal: AbortSignal): UpstreamError {
-  if (signal.aborted) return new UpstreamError(504);
-  return error instanceof UpstreamError ? error : new UpstreamError();
+  if (signal.aborted || (error instanceof Error && error.name === "TimeoutError")) return new UpstreamError(504);
+  if (!(error instanceof UpstreamError)) return new UpstreamError();
+  return [408, 522, 524].includes(error.status) ? new UpstreamError(504, error.retryAfter) : error;
+}
+
+interface ExecutionOptions {
+  output?: ChatOutput;
+  onTtfb?: (ms: number) => void;
+  onUsage?: (usage: UpstreamUsage | undefined) => void;
+  stream?: {
+    keepAliveMs: number;
+    onFinish: (usage: UpstreamUsage | undefined, failure?: UpstreamError) => void;
+  };
+}
+
+function errorCode(status: number, raw: string | null) {
+  if ((status !== 400 && status !== 404) || !raw) return;
+  let body: unknown = raw;
+  try { body = JSON.parse(raw); } catch { /* Keep plain-text error bodies for classification. */ }
+  return providerErrorCode(status, body);
 }
 
 export async function executeProvider(
@@ -19,25 +39,28 @@ export async function executeProvider(
   call: ProviderCall,
   apiKey: string,
   clientSignal: AbortSignal,
-  notifyFailure: (error: UpstreamError) => Promise<void>,
-  onUsage?: (usage: UpstreamUsage) => void,
+  options?: ExecutionOptions,
 ): Promise<Response> {
   const controller = new AbortController();
   const signals = [clientSignal, controller.signal];
   if (call.input.stream) signals.push(AbortSignal.timeout(STREAM_TIMEOUT_MS));
   const signal = AbortSignal.any(signals);
   const timeout = setTimeout(() => controller.abort(), START_TIMEOUT_MS);
-  try {
-    const upstream = adapter.request(call, apiKey);
-    const headers = new Headers(upstream.headers);
+  const send = (upstream: ReturnType<ProviderAdapter["request"]>) => {
+    const headers = routedProviderHeaders(upstream, adapter.isRouter, call.routerHop);
     headers.set("Content-Type", "application/json");
     headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
-    let response = await fetch(upstream.url, {
+    return fetch(upstream.url, {
       method: "POST", headers, signal, redirect: "error", body: JSON.stringify(upstream.body),
     });
-    if (!response.ok) {
-      // Provider-specific self-recovery (e.g. FreePi session lease): release, then retry once.
-      const errorBody = await response.clone().text().catch(() => null);
+  };
+  try {
+    let upstream = adapter.request(call, apiKey);
+    const upstreamStartedAt = Date.now();
+    let response = await send(upstream);
+    for (let attempt = 0; !response.ok; attempt++) {
+      const errorBody = await readText(response.body, MAX_ERROR_BYTES).catch(() => null);
+      const code = errorCode(response.status, errorBody);
       console.error(JSON.stringify({
         message: "upstream_execute_failed",
         method: "POST",
@@ -46,34 +69,48 @@ export async function executeProvider(
         status: response.status,
         body: redact(errorBody ?? "", [apiKey]).slice(0, 300),
       }));
-      const retry = adapter.recover
+      // A wrong AgentRouter endpoint is recoverable; client rejections are not replayed.
+      // FreePi can release an obsolete session lease, but the 429 still counts and falls back.
+      const recoverable = response.status === 400
+        ? !code && errorBody?.includes("/v1/responses")
+        : (response.status === 409 || response.status === 429 && !response.headers.has("Retry-After")) && errorBody?.includes("concurrent_session");
+      const recovered = attempt === 0 && recoverable && adapter.recover
         ? await adapter.recover(call, apiKey, response.status, errorBody).catch(() => false)
         : false;
-      if (!retry) throw new UpstreamError(response.status, response.headers.get("Retry-After"));
-      const retriedUpstream = adapter.request(call, apiKey);
-      const retryHeaders = new Headers(retriedUpstream.headers);
-      retryHeaders.set("Content-Type", "application/json");
-      retryHeaders.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
-      response = await fetch(retriedUpstream.url, {
-        method: "POST", headers: retryHeaders, signal, redirect: "error", body: JSON.stringify(retriedUpstream.body),
-      });
+      if (response.status !== 400 || !recovered) throw new UpstreamError(response.status, response.headers.get("Retry-After"), code);
+      upstream = adapter.request(call, apiKey);
+      response = await send(upstream);
     }
-    if (!response.ok) throw new UpstreamError(response.status, response.headers.get("Retry-After"));
+    const headerTtfb = Date.now() - upstreamStartedAt;
     const mediaType = response.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
+    const nativeMessages = call.nativeMessages && adapter.nativeMessages;
     if (!call.input.stream) {
       if (mediaType !== "application/json") throw new UpstreamError();
-      const completion = adapter.completion(await readJson(response.body, MAX_COMPLETION_BYTES), call);
-      return Response.json(completion);
+      const body = await readJson(response.body, MAX_COMPLETION_BYTES);
+      options?.onTtfb?.(headerTtfb);
+      if (nativeMessages) {
+        const completion = nativeMessages(body, call);
+        options?.onUsage?.(completion.usage);
+        return Response.json(completion.body);
+      }
+      const completion = adapter.completion(body, call);
+      const usage = (completion as { usage?: unknown }).usage;
+      options?.onUsage?.(isRecord(usage) ? usage as UpstreamUsage : undefined);
+      return Response.json(options?.output?.completion(completion, call.input) ?? completion);
     }
     if (!response.body || mediaType !== "text/event-stream") throw new UpstreamError();
-    const stream = await normalizeStream(response.body, adapter.stream(call), clientSignal, async (error) => {
-      const failure = upstreamError(error, signal);
-      await notifyFailure(failure);
-      return failure;
-    }, onUsage);
-    return new Response(stream, {
-      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform" },
-    });
+    const streamOptions = {
+      signal, clientSignal,
+      includeUsage: call.input.stream_options?.include_usage === true,
+      keepAliveMs: options?.stream?.keepAliveMs,
+      output: options?.output?.stream(call.input),
+      onFailure: (error: unknown) => upstreamError(error, signal),
+      onFinish: options?.stream?.onFinish,
+    };
+    const stream = nativeMessages ? await passthroughStream(response.body, streamOptions)
+      : await normalizeStream(response.body, adapter.stream(call), streamOptions);
+    options?.onTtfb?.(Date.now() - upstreamStartedAt);
+    return sseResponse(stream);
   } catch (error) {
     console.error(JSON.stringify({ message: "upstream_execute_error", detail: redact(error instanceof Error ? error.message : String(error), [apiKey]) }));
     const failure = upstreamError(error, signal);

@@ -1,12 +1,4 @@
-export interface UpstreamUsage {
-  prompt_tokens?: number;
-  completion_tokens?: number;
-  cache_read_input_tokens?: number;
-  cache_creation_input_tokens?: number;
-  prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number };
-  buyer_cost_micro?: number;
-  cost?: number;
-}
+import type { UpstreamUsage } from "./providers/types";
 
 export interface UsageLogInput {
   requestId: string;
@@ -73,52 +65,40 @@ function estimateCostMicros(model: string | null, prompt: number, completion: nu
   return Math.max(0, Math.round(usd * 1_000_000));
 }
 
-export async function writeUsageLog(db: D1Database, entry: UsageLogInput): Promise<void> {
-  try {
-    await db.prepare(`INSERT OR IGNORE INTO usage_logs (
-      request_id, router_key_id, account_id, requested_model, provider, upstream_model,
-      http_status, error_code, streamed, latency_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd_micros
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(
-        entry.requestId,
-        entry.routerKeyId,
-        entry.accountId,
-        entry.requestedModel,
-        entry.provider,
-        entry.upstreamModel,
-        entry.httpStatus,
-        entry.errorCode,
-        Number(entry.streamed),
-        Math.max(0, Math.round(entry.latencyMs)),
-        entry.promptTokens,
-        entry.completionTokens,
-        entry.cachedTokens,
-        entry.costUsdMicros,
-      ).run();
-  } catch {
-    // Never fail user requests due to telemetry write errors.
-  }
-}
+const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
+  request_id, router_key_id, account_id, requested_model, provider, upstream_model,
+  http_status, error_code, streamed, latency_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd_micros
+) SELECT json_extract(entry.value, '$.requestId'),
+  (SELECT id FROM router_keys WHERE id = json_extract(entry.value, '$.routerKeyId')),
+  (SELECT id FROM provider_accounts WHERE id = json_extract(entry.value, '$.accountId')),
+  json_extract(entry.value, '$.requestedModel'), json_extract(entry.value, '$.provider'),
+  json_extract(entry.value, '$.upstreamModel'), json_extract(entry.value, '$.httpStatus'),
+  json_extract(entry.value, '$.errorCode'), json_extract(entry.value, '$.streamed'),
+  MAX(0, json_extract(entry.value, '$.latencyMs')), json_extract(entry.value, '$.promptTokens'),
+  json_extract(entry.value, '$.completionTokens'), json_extract(entry.value, '$.cachedTokens'),
+  json_extract(entry.value, '$.costUsdMicros') FROM json_each(?) entry`;
 
-export async function updateUsageMetrics(
-  db: D1Database,
-  requestId: string,
-  metrics: { promptTokens: number | null; completionTokens: number | null; cachedTokens: number | null; costUsdMicros: number | null },
-  latencyMs: number,
-): Promise<void> {
-  try {
-    await db.prepare(`UPDATE usage_logs
-      SET prompt_tokens = ?, completion_tokens = ?, cached_tokens = ?, cost_usd_micros = ?, latency_ms = ?
-      WHERE request_id = ?`)
-      .bind(
-        metrics.promptTokens,
-        metrics.completionTokens,
-        metrics.cachedTokens,
-        metrics.costUsdMicros,
-        Math.max(0, Math.round(latencyMs)),
-        requestId,
-      ).run();
-  } catch {
-    // Never fail user requests due to telemetry write errors.
+const pendingUsage = new WeakMap<D1Database, UsageLogInput[]>();
+const MAX_BATCH_ROWS = 32;
+const BATCH_WINDOW_MS = 25;
+
+export function enqueueUsageLog(db: D1Database, entry: UsageLogInput, waitUntil?: (promise: Promise<unknown>) => void): void {
+  const pending = pendingUsage.get(db);
+  if (pending && pending.length < MAX_BATCH_ROWS) {
+    pending.push(entry);
+    return;
   }
+  const batch = [entry];
+  pendingUsage.set(db, batch);
+  // Only share plain rows across requests. The request that starts a batch owns its timer and D1 I/O.
+  const task = (async () => {
+    await new Promise<void>((resolve) => setTimeout(resolve, BATCH_WINDOW_MS));
+    if (pendingUsage.get(db) === batch) pendingUsage.delete(db);
+    try {
+      await db.prepare(INSERT_USAGE).bind(JSON.stringify(batch)).run();
+    } catch {
+      console.warn(JSON.stringify({ message: "usage_batch_write_failed", rows: batch.length }));
+    }
+  })();
+  waitUntil?.(task);
 }

@@ -1,4 +1,6 @@
-import { discoverPrefixedModels } from "./catalog";
+import type { ComboStrategy, ModelMetadata } from "./admin/contracts";
+import type { RouterHop } from "./api/hop";
+import { discoverPrefixedModelsWithMeta, type ListedModel } from "./catalog";
 import { hashRouterKey } from "./credentials";
 import type { EncryptedCredential } from "./credentials";
 import type { ProviderName } from "./providers/types";
@@ -8,16 +10,29 @@ export interface RouteTarget {
   provider: ProviderName;
   secret_ref: string;
   upstream_model: string;
+  priority: number;
+  weight: number;
+  metadata?: ModelMetadata;
   credential: EncryptedCredential | null;
 }
 
-type RouteRow = { [Key in keyof Omit<RouteTarget, "credential">]: RouteTarget[Key] | null } & {
+type RouteRow = { [Key in keyof Omit<RouteTarget, "credential" | "metadata">]: RouteTarget[Key] | null } & {
+  strategy: ComboStrategy;
   iv: string | null;
   ciphertext: string | null;
 };
 
-export async function findRouterKey(db: D1Database, authorization: string | undefined): Promise<string | null> {
-  const token = authorization?.match(/^Bearer +(ar_[0-9a-f]{64})$/i)?.[1];
+const keyEncoder = new TextEncoder();
+
+export async function findRouterKey(
+  db: D1Database, authorization: string | undefined, apiKey?: string,
+): Promise<string | null> {
+  const bearer = authorization?.match(/^Bearer +(ar_[0-9a-f]{64})$/i)?.[1];
+  const headerKey = apiKey?.match(/^(ar_[0-9a-f]{64})$/i)?.[1];
+  if ((authorization !== undefined && !bearer) || (apiKey !== undefined && !headerKey)) return null;
+  // Parsed keys are fixed-length ASCII. Compare both without an early-exit string check.
+  if (bearer && headerKey && !crypto.subtle.timingSafeEqual(keyEncoder.encode(bearer), keyEncoder.encode(headerKey))) return null;
+  const token = bearer ?? headerKey;
   if (!token) return null;
   const hash = await hashRouterKey(token);
   return db.prepare(`SELECT id FROM router_keys
@@ -25,17 +40,33 @@ export async function findRouterKey(db: D1Database, authorization: string | unde
     .bind(hash).first<string>("id");
 }
 
-export async function listModels(env: Env) {
-  const [{ results }, discovered] = await Promise.all([
-    env.DB.prepare(`SELECT m.id, m.created_at AS created FROM models m
-      WHERE m.enabled = 1 AND EXISTS (
-        SELECT 1 FROM model_routes r JOIN provider_accounts a ON a.id = r.account_id
-        WHERE r.model_id = m.id AND a.enabled = 1
-      ) ORDER BY m.id`).all<{ id: string; created: number }>(),
-    discoverPrefixedModels(env),
+export async function listModels(env: Env, routerHop?: RouterHop) {
+  type Capability = "tools" | "vision" | "reasoning";
+  type ComboModel = ListedModel & { context_length?: number; capabilities?: Partial<Record<Capability, boolean>> };
+  const [{ results }, { models: discovered, accountMetadata }] = await Promise.all([
+    env.DB.prepare(`SELECT m.id, m.created_at AS created, a.id AS account_id, r.upstream_model
+      FROM models m JOIN model_routes r ON r.model_id = m.id JOIN provider_accounts a ON a.id = r.account_id
+      WHERE m.enabled = 1 AND a.enabled = 1 ORDER BY m.id`)
+      .all<{ id: string; created: number; account_id: string; upstream_model: string }>(),
+    discoverPrefixedModelsWithMeta(env, { routerHop }),
   ]);
-  const combos = results.map((model) => ({ ...model, object: "model" as const, owned_by: "anyrouter" }));
-  const comboIds = new Set(combos.map((model) => model.id));
+  const byId = new Map<string, ComboModel>();
+  for (const { id, created, account_id, upstream_model } of results) {
+    let combo = byId.get(id);
+    if (!combo) byId.set(id, combo = { id, created, object: "model", owned_by: "anyrouter" });
+    const catalog = accountMetadata.get(account_id);
+    const meta = catalog && Object.hasOwn(catalog, upstream_model) ? catalog[upstream_model] : undefined;
+    if (!meta) continue;
+    if (meta.contextLength !== undefined) combo.context_length = Math.min(combo.context_length ?? Infinity, meta.contextLength);
+    for (const [flag, value] of [["tools", meta.supportsTools], ["vision", meta.supportsVision], ["reasoning", meta.supportsReasoning]] as const) {
+      if (value !== undefined) {
+        const flags = combo.capabilities ??= {};
+        flags[flag] = (flags[flag] ?? true) && value;
+      }
+    }
+  }
+  const combos = [...byId.values()];
+  const comboIds = new Set(byId.keys());
   const autoEntry = !comboIds.has("auto") && discovered.length
     ? [{ id: "auto", object: "model" as const, created: Math.floor(Date.now() / 1000), owned_by: "anyrouter" }]
     : [];
@@ -43,18 +74,20 @@ export async function listModels(env: Env) {
   return [...combos, ...autoEntry, ...discovered.filter((model) => !comboIds.has(model.id))];
 }
 
-export async function findTargets(db: D1Database, model: string): Promise<RouteTarget[] | null> {
-  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, r.upstream_model, k.iv, k.ciphertext
+export async function findTargets(db: D1Database, model: string): Promise<{ strategy: ComboStrategy; targets: RouteTarget[] } | null> {
+  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, r.upstream_model,
+    r.priority, r.weight, m.strategy, k.iv, k.ciphertext
     FROM models m
     LEFT JOIN model_routes r ON r.model_id = m.id
     LEFT JOIN provider_accounts a ON a.id = r.account_id AND a.enabled = 1
     LEFT JOIN provider_credentials k ON k.account_id = a.id
-    WHERE m.id = ? AND m.enabled = 1 ORDER BY r.priority`).bind(model).all<RouteRow>();
+    WHERE m.id = ? AND m.enabled = 1 ORDER BY a.id IS NULL, r.priority, a.id, r.upstream_model LIMIT 8`).bind(model).all<RouteRow>();
   if (!results.length) return null;
-  return results.flatMap(({ account_id, provider, secret_ref, upstream_model, iv, ciphertext }) =>
-    account_id && provider && secret_ref && upstream_model ? [{
-      account_id, provider, secret_ref, upstream_model, credential: iv && ciphertext ? { iv, ciphertext } : null,
+  const targets = results.flatMap(({ account_id, provider, secret_ref, upstream_model, priority, weight, iv, ciphertext }) =>
+    account_id && provider && secret_ref && upstream_model && priority !== null && weight !== null ? [{
+      account_id, provider, secret_ref, upstream_model, priority, weight, credential: iv && ciphertext ? { iv, ciphertext } : null,
     }] : []);
+  return { strategy: results[0]!.strategy, targets };
 }
 
 export function readProviderKeys(secret: string | undefined): ReadonlyMap<string, string> {

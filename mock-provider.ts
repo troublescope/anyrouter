@@ -6,12 +6,14 @@
  * answers per provider shape (OpenAI chat / Anthropic messages / Responses /
  * Antigravity envelope), and records calls (url, headers, parsed body).
  *
- * Modes: normal | sse | 429 | 500 | slow | dropped | toolcalls
+ * Modes include status errors, response-format retry, slow or dropped streams, and tool calls.
  * Per-request behaviour can be overridden with `plan(call)` (e.g. "first call
  * 429, the rest normal" to exercise fallback deterministically).
  */
 
-export type MockMode = "normal" | "sse" | "429" | "500" | "slow" | "dropped" | "toolcalls";
+export type MockMode = "normal" | "sse" | "401" | "403" | "408" | "413" | "422" | "429" | "500" | "content-blocked" | "model-not-found"
+  | "requires-responses" | "slow" | "dropped" | "toolcalls" | "network-error"
+  | "unfinished-eof" | "unfinished-done" | "bare-done" | "terminal-eof" | "thinking";
 
 export interface MockCall {
   url: string;
@@ -24,6 +26,9 @@ export interface MockCall {
 }
 
 const encoder = new TextEncoder();
+const doneFrame = "data: [DONE]\n\n";
+const incomplete = (mode: MockMode) => mode === "unfinished-eof" || mode === "unfinished-done";
+const publicReasoning = "Check the example.";
 
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -103,20 +108,21 @@ function openaiJson(call: MockCall, mode: MockMode): object {
     object: "chat.completion",
     created: 1,
     model: call.body?.model ?? "upstream",
-    choices: [{ index: 0, message: { role: "assistant", content: "mock hello" }, finish_reason: "stop" }],
+    choices: [{ index: 0, message: {
+      role: "assistant", content: "mock hello", ...(mode === "thinking" ? { reasoning: publicReasoning } : {}),
+    }, finish_reason: "stop" }],
     usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
   };
 }
 
-function openaiFrames(call: MockCall): string[] {
-  const mk = (delta: object, finish: string | null = null, usage?: object) =>
+function openaiFrames(call: MockCall, mode: MockMode = "normal"): string[] {
+  const mk = (delta: object, finish: string | null = null) =>
     `data: ${JSON.stringify({
       id: "chatcmpl_mock",
       object: "chat.completion.chunk",
       created: 1,
       model: call.body?.model ?? "upstream",
       choices: [{ index: 0, delta, finish_reason: finish }],
-      ...(usage ? { usage } : {}),
     })}\n\n`;
   const usageFrame = `data: ${JSON.stringify({
     id: "chatcmpl_mock",
@@ -126,14 +132,39 @@ function openaiFrames(call: MockCall): string[] {
     choices: [],
     usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
   })}\n\n`;
+  const output = mode === "toolcalls" ? [
+    mk({ tool_calls: [{ index: 0, id: "call_mock", type: "function", function: { name: "get_weather", arguments: '{"city":' } }] }),
+    mk({ tool_calls: [{ index: 0, function: { arguments: '"Jakarta"}' } }] }),
+  ] : [mk({ content: "mock " }), mk({ content: "hello" })];
   return [
     mk({ role: "assistant", content: "" }),
-    mk({ content: "mock " }),
-    mk({ content: "hello" }),
-    mk({}, "stop"),
-    usageFrame,
-    "data: [DONE]\n\n",
+    ...(mode === "thinking" ? [mk({ reasoning: publicReasoning })] : []),
+    ...output,
+    ...(incomplete(mode) ? [] : [mk({}, mode === "toolcalls" ? "tool_calls" : "stop")]),
+    ...(call.body?.stream_options?.include_usage === true ? [usageFrame] : []),
+    ...(mode === "unfinished-eof" || mode === "terminal-eof" ? [] : [doneFrame]),
   ];
+}
+
+/** Explicit gates let the heartbeat tests control when each idle period ends. */
+export function pausedOpenaiStream(call: MockCall) {
+  const [first, ...rest] = openaiFrames(call);
+  const cancelled = Promise.withResolvers<void>();
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) { source = controller; },
+    cancel() { cancelled.resolve(); },
+  });
+  return {
+    response: new Response(body, { headers: { "Content-Type": "text/event-stream" } }),
+    cancelled: cancelled.promise,
+    sendFirst: () => source.enqueue(encoder.encode(first!)),
+    finish() {
+      source.enqueue(encoder.encode(rest.join("")));
+      source.close();
+    },
+    drop() { source.error(new Error("socket dropped")); },
+  };
 }
 
 function anthropicJson(mode: MockMode): object {
@@ -153,43 +184,114 @@ function anthropicJson(mode: MockMode): object {
     type: "message",
     role: "assistant",
     model: "upstream-claude",
-    content: [{ type: "text", text: "mock hello" }],
+    content: [
+      ...(mode === "thinking" ? [
+        { type: "thinking", thinking: publicReasoning, signature: "private-signature" },
+        { type: "redacted_thinking", data: "private-thinking" },
+      ] : []),
+      { type: "text", text: "mock hello" },
+    ],
     stop_reason: "end_turn",
     usage: { input_tokens: 11, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 7 },
   };
 }
 
-function anthropicFrames(): string[] {
+function anthropicFrames(mode: MockMode = "normal"): string[] {
   const ev = (type: string, data: object) => `event: ${type}\r\ndata: ${JSON.stringify({ type, ...data })}\r\n\r\n`;
-  return [
-    ev("message_start", {
-      message: {
-        id: "msg_mock",
-        type: "message",
-        role: "assistant",
-        model: "upstream-claude",
-        content: [],
-        stop_reason: null,
-        usage: { input_tokens: 11, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 7 },
-      },
-    }),
-    ev("content_block_start", { index: 0, content_block: { type: "text", text: "" } }),
-    ev("content_block_delta", { index: 0, delta: { type: "text_delta", text: "mock hello" } }),
-    ev("content_block_stop", { index: 0 }),
-    ev("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 7 } }),
-    ev("message_stop", {}),
-  ];
+  const start = (index: number, content_block: object) => ev("content_block_start", { index, content_block });
+  const delta = (index: number, change: object) => ev("content_block_delta", { index, delta: change });
+  const stop = (index: number) => ev("content_block_stop", { index });
+  const frames = [ev("message_start", {
+    message: {
+      id: "msg_mock", type: "message", role: "assistant", model: "upstream-claude", content: [], stop_reason: null,
+      usage: { input_tokens: 11, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 },
+    },
+  })];
+  if (mode === "thinking") {
+    frames.push(
+      start(1, { type: "thinking", thinking: "Check " }),
+      delta(1, { type: "thinking_delta", thinking: "the example." }),
+      delta(1, { type: "signature_delta", signature: "private-signature" }),
+      stop(1), start(2, { type: "redacted_thinking", data: "private-thinking" }), stop(2),
+    );
+  }
+  frames.push(start(0, { type: "text", text: "" }), delta(0, { type: "text_delta", text: "mock hello" }), stop(0));
+  if (mode === "toolcalls") {
+    frames.push(
+      start(1, { type: "tool_use", id: "toolu_a", name: "lookup", input: {} }),
+      start(2, { type: "tool_use", id: "toolu_b", name: "lookup", input: {} }),
+      delta(1, { type: "input_json_delta", partial_json: '{"value":' }),
+      delta(2, { type: "input_json_delta", partial_json: '{"value":' }),
+      delta(1, { type: "input_json_delta", partial_json: '"a"}' }), stop(1),
+      delta(2, { type: "input_json_delta", partial_json: '"b"}' }), stop(2),
+    );
+  }
+  frames.push(
+    ev("message_delta", { delta: { stop_reason: mode === "toolcalls" ? "tool_use" : "end_turn" }, usage: { output_tokens: 5 } }),
+    ev("message_delta", { delta: {}, usage: { output_tokens: 7 } }),
+  );
+  if (!incomplete(mode)) frames.push(ev("message_stop", {}));
+  if (mode === "unfinished-done") frames.push(doneFrame);
+  return frames;
+}
+
+function responsesFrames(mode: MockMode): string[] {
+  const ev = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+  const frames = [ev("response.created", { response: { id: "resp_mock" } })];
+  if (mode === "thinking") {
+    frames.push(
+      ev("response.reasoning_summary_text.delta", { delta: "Check " }),
+      ev("response.reasoning_text.delta", { delta: "the example." }),
+    );
+  }
+  if (mode === "toolcalls") {
+    const add = (output_index: number, id: string, call_id: string) => ev("response.output_item.added", {
+      output_index, item: { type: "function_call", id, call_id, name: "lookup", arguments: "" },
+    });
+    const args = (ref: object, delta: string) => ev("response.function_call_arguments.delta", { ...ref, delta });
+    frames.push(
+      add(2, "fc_a", "call_a"), add(5, "fc_b", "call_b"),
+      args({ item_id: "fc_a" }, '{"value":'), args({ output_index: 5 }, '{"value":'),
+      args({ output_index: 2 }, '"a"}'), args({ item_id: "fc_b" }, '"b"}'),
+    );
+  } else {
+    frames.push(ev("response.output_text.delta", { delta: "mock hello" }));
+  }
+  if (!incomplete(mode)) {
+    frames.push(ev("response.completed", { response: { id: "resp_mock", usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } } }));
+  }
+  if (mode === "unfinished-done") frames.push(doneFrame);
+  return frames;
+}
+
+function antigravityFrames(mode: MockMode): string[] {
+  const data = (response: object) => `data: ${JSON.stringify({ response })}\n\n`;
+  const chunk = (parts: object[], finishReason?: string) => data({ candidates: [{ content: { parts }, finishReason }] });
+  const tool = (ref: object, args: string | object) => ({ functionCall: { name: "lookup", ...ref, args } });
+  const frames = mode === "toolcalls" ? [
+    chunk([tool({ id: "call_a" }, '{"value":')]),
+    chunk([tool({ index: 5 }, '{"value":'), tool({ name: "legacy" }, '{"value":')]),
+    chunk([tool({ id: "call_a" }, '"a"}')]),
+    chunk([tool({ name: "legacy" }, '"c"}'), tool({ index: 5 }, '"b"}')]),
+    chunk([tool({}, {}), tool({}, {})]),
+  ] : incomplete(mode) ? [chunk([tool({ id: "call_a" }, {})])] : [chunk([{ text: "mock hello" }])];
+  if (!incomplete(mode)) frames.push(chunk([], "STOP"));
+  frames.push(data({ usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 7, totalTokenCount: 18 } }));
+  if (mode === "unfinished-done") frames.push(doneFrame);
+  return frames;
 }
 
 export class MockProvider {
   mode: MockMode = "normal";
-  plan: ((call: MockCall) => MockMode | null) | null = null;
+  plan: ((call: MockCall) => MockMode | Response | null | Promise<MockMode | Response | null>) | null = null;
   calls: MockCall[] = [];
+  catalogs = new Map<string, object>();
 
   reset(mode: MockMode = "normal"): void {
     this.calls = [];
     this.mode = mode;
     this.plan = null;
+    this.catalogs.clear();
   }
 
   setMode(mode: MockMode): void {
@@ -221,6 +323,8 @@ export class MockProvider {
 
     // --- catalog / models endpoints -------------------------------------
     if (url.includes("/models") || url.includes("fetchAvailableModels") || url.includes("/client-version")) {
+      const catalog = this.catalogs.get(call.provider);
+      if (catalog) return Response.json(catalog);
       if (call.provider === "freepi") return Response.json({ latest: "0.6.32" });
       if (call.provider === "antigravity") return Response.json({ models: [{ id: "mock-antigravity" }] });
       const id = call.provider === "anthropic" ? "upstream-claude" : "upstream-openai";
@@ -228,7 +332,8 @@ export class MockProvider {
     }
     if (call.provider === "unknown") throw new Error(`Unexpected outbound fetch: ${url}`);
 
-    const mode = this.plan?.(call) ?? this.mode;
+    const mode = (await this.plan?.(call)) ?? this.mode;
+    if (mode instanceof Response) return mode;
     const signal: AbortSignal | undefined = init?.signal;
 
     switch (mode) {
@@ -237,11 +342,24 @@ export class MockProvider {
           status: 429,
           headers: { "Retry-After": "45", "Content-Type": "text/plain" },
         });
+      case "content-blocked":
+        return Response.json({ error: { code: "content-blocked", message: "raw-upstream-secret" } }, { status: 400 });
+      case "model-not-found":
+        return Response.json({ error: { code: "model_not_found", message: "raw-upstream-secret" } }, { status: 404 });
+      case "network-error":
+        throw new TypeError("raw-upstream-secret");
+      case "401":
+      case "403":
+      case "408":
+      case "413":
+      case "422":
       case "500":
         return new Response("raw-upstream-secret", {
-          status: 500,
+          status: Number(mode),
           headers: { "Content-Type": "text/plain" },
         });
+      case "requires-responses":
+        return Response.json({ error: { message: "Use /v1/responses" } }, { status: 400 });
       case "slow":
         await sleepAbortable(60_000, signal);
         return this.normal(call, mode);
@@ -264,7 +382,10 @@ export class MockProvider {
         id: "resp_mock",
         object: "response",
         created_at: 1,
-        output: [{ type: "message", content: [{ type: "output_text", text: "mock hello" }] }],
+        output: [
+          ...(mode === "thinking" ? [{ type: "reasoning", summary: [{ type: "summary_text", text: publicReasoning }], encrypted_content: "private-thinking" }] : []),
+          { type: "message", content: [{ type: "output_text", text: "mock hello" }] },
+        ],
         usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 },
       });
     }
@@ -283,26 +404,11 @@ export class MockProvider {
   }
 
   private streaming(call: MockCall, mode: MockMode = "sse"): Response {
-    if (call.provider === "anthropic") return sseResponse(anthropicFrames());
-    if (call.provider === "agentrouter" && call.url.includes("/responses")) {
-      const ev = (type: string, data: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
-      return sseResponse([
-        ev("response.created", { response: { id: "resp_mock" } }),
-        ev("response.output_text.delta", { delta: "mock hello" }),
-        ev("response.completed", { response: { id: "resp_mock", usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } } }),
-      ]);
-    }
-    if (call.provider === "antigravity") {
-      const payload = {
-        response: {
-          candidates: [{ content: { parts: [{ text: "mock hello" }] }, finishReason: "STOP" }],
-          usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 7, totalTokenCount: 18 },
-        },
-      };
-      return sseResponse([`data: ${JSON.stringify(payload)}\n\n`, "data: [DONE]\n\n"]);
-    }
-    void mode;
-    return sseResponse(openaiFrames(call));
+    if (mode === "bare-done") return sseResponse([doneFrame]);
+    if (call.provider === "anthropic") return sseResponse(anthropicFrames(mode));
+    if (call.provider === "agentrouter" && call.url.endsWith("/responses")) return sseResponse(responsesFrames(mode));
+    if (call.provider === "antigravity") return sseResponse(antigravityFrames(mode));
+    return sseResponse(openaiFrames(call, mode));
   }
 }
 

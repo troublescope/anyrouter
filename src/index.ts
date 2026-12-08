@@ -1,21 +1,50 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import type { ZodType } from "zod";
+import { cors } from "hono/cors";
 import { protectAdmin } from "./admin/access";
 import { admin } from "./admin/routes";
 import { chatSchema } from "./api/chat-schema";
-import { errorResponse } from "./api/errors";
+import { anthropicErrorResponse, errorForPath, errorResponse } from "./api/errors";
+import { countTokensSchema, estimateInputTokens, messagesSchema, messagesToChat, nativeMessagesRequest } from "./api/messages-input";
+import { messagesOutput } from "./api/messages-output";
+import { responsesSchema, responsesToChat, responsesOutput } from "./api/responses";
+import { guardRouterHop, type RouterHop } from "./api/hop";
 import { BodyLimitError, readJson } from "./api/json";
 import { FirecrawlError, firecrawlFetch, hasFirecrawlKey, webfetchSchema } from "./firecrawl";
 import { renderWebFetchSkill } from "./skills/webfetch";
 import type { FirecrawlEnv } from "./firecrawl";
 import { mcp } from "./mcp";
 import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
-import { routeChat } from "./router";
+import { routeChat, type RouteChatMeta } from "./router";
 import { findRouterKey, listModels } from "./storage";
 
 export { AccountCooldown } from "./account-cooldown";
 
 const MAX_CHAT_BYTES = 1024 * 1024;
-const app = new Hono<{ Bindings: Env; Variables: { requestId: string; routerKeyId: string | null } }>();
+type GatewayEnv = { Bindings: Env; Variables: { requestId: string; routerKeyId: string | null; routerHop: RouterHop } };
+const app = new Hono<GatewayEnv>();
+
+function routingMeta(c: Context<GatewayEnv>): RouteChatMeta {
+  return {
+    routerKeyId: c.var.routerKeyId ?? null,
+    routerHop: c.var.routerHop,
+    waitUntil(promise) { try { c.executionCtx.waitUntil(promise); } catch {} },
+  };
+}
+
+async function parseCodingRequest<T>(request: Request, schema: ZodType<T>, respond: typeof errorResponse): Promise<T | Response> {
+  let body: unknown;
+  try {
+    body = await readJson(request.body, MAX_CHAT_BYTES);
+  } catch (error) {
+    if (error instanceof BodyLimitError) return respond(413, "body_too_large", "Maximum request body is 1 MiB");
+    return respond(400, "invalid_json", "Expected a valid JSON request body");
+  }
+  const result = schema.safeParse(body);
+  if (result.success) return result.data;
+  const issue = result.error.issues[0];
+  return respond(400, "invalid_request", issue?.message ?? "Invalid request", { param: issue?.path.map(String).join(".") || null });
+}
 
 app.use("*", async (c, next) => {
   const requestId = crypto.randomUUID();
@@ -25,10 +54,22 @@ app.use("*", async (c, next) => {
   if (!c.res.headers.has("Cache-Control")) c.header("Cache-Control", "no-store");
 });
 
+app.use("/v1/*", cors({
+  origin: (origin, c) => {
+    const configured = (c.env as Env).CORS_ALLOWED_ORIGINS?.trim() ?? "*";
+    if (configured === "*") return "*";
+    return origin && configured.split(",").some((allowed) => allowed.trim() === origin) ? origin : null;
+  },
+  allowMethods: ["GET", "HEAD", "POST", "OPTIONS"],
+  allowHeaders: ["authorization", "x-api-key", "content-type", "anthropic-version", "anthropic-beta"],
+  maxAge: 600,
+}));
+app.use("/v1/*", guardRouterHop);
+
 app.use("/v1/*", async (c, next) => {
-  const keyId = await findRouterKey(c.env.DB, c.req.header("Authorization"));
+  const keyId = await findRouterKey(c.env.DB, c.req.header("Authorization"), c.req.header("x-api-key"));
   if (!keyId) {
-    return errorResponse(401, "invalid_api_key", "Missing or invalid router API key", {
+    return errorForPath(c.req.path)(401, "invalid_api_key", "Missing or invalid router API key", {
       headers: { "WWW-Authenticate": 'Bearer realm="anyrouter"' },
     });
   }
@@ -39,14 +80,14 @@ app.use("/v1/*", async (c, next) => {
     apiKeyRateLimitPerMinute(c.env),
   );
   if (!verdict.allowed) {
-    return errorResponse(429, "rate_limit_exceeded", "Router API key rate limit exceeded", {
+    return errorForPath(c.req.path)(429, "rate_limit_exceeded", "Router API key rate limit exceeded", {
       headers: { "Retry-After": String(verdict.retryAfterSeconds) },
     });
   }
   await next();
 });
 
-app.get("/v1/models", async (c) => c.json({ object: "list", data: await listModels(c.env) }));
+app.get("/v1/models", async (c) => c.json({ object: "list", data: await listModels(c.env, c.var.routerHop) }));
 
 app.post("/v1/chat/completions", async (c) => {
   let body: unknown;
@@ -59,10 +100,8 @@ app.post("/v1/chat/completions", async (c) => {
   const result = chatSchema.safeParse(body);
   if (!result.success) {
     const issue = result.error.issues[0];
-    const path = issue?.path.map(String).join(".");
-    const unknownKey = issue?.code === "unrecognized_keys" ? issue.keys[0] : undefined;
-    return errorResponse(400, "invalid_request", unknownKey ? "Unsupported chat parameter" : issue?.message ?? "Invalid request", {
-      param: [path, unknownKey?.slice(0, 80)].filter(Boolean).join(".") || null,
+    return errorResponse(400, "invalid_request", issue?.message ?? "Invalid request", {
+      param: issue?.path.map(String).join(".") || null,
     });
   }
   if (result.data.search === "native") {
@@ -76,12 +115,30 @@ app.post("/v1/chat/completions", async (c) => {
       return errorResponse(503, "firecrawl_not_configured", "Configure Firecrawl API key in the admin dashboard before using search=auto");
     }
   }
-  return routeChat(c.env, result.data, c.req.raw.signal, c.var.requestId, {
-    routerKeyId: c.var.routerKeyId ?? null,
-    waitUntil: (promise) => {
-      try { c.executionCtx.waitUntil(promise); } catch {}
-    },
+  return routeChat(c.env, result.data, c.req.raw.signal, c.var.requestId, routingMeta(c));
+});
+
+app.post("/v1/messages", async (c) => {
+  const input = await parseCodingRequest(c.req.raw, messagesSchema, anthropicErrorResponse);
+  if (input instanceof Response) return input;
+  return routeChat(c.env, messagesToChat(input), c.req.raw.signal, c.var.requestId, {
+    ...routingMeta(c), output: messagesOutput,
+    nativeMessages: nativeMessagesRequest(input, c.req.header("anthropic-beta")),
   });
+});
+
+app.post("/v1/messages/count_tokens", async (c) => {
+  const input = await parseCodingRequest(c.req.raw, countTokensSchema, anthropicErrorResponse);
+  if (input instanceof Response) return input;
+  return c.json({ input_tokens: estimateInputTokens(input) });
+});
+
+app.post("/v1/responses", async (c) => {
+  const input = await parseCodingRequest(c.req.raw, responsesSchema, errorResponse);
+  if (input instanceof Response) return input;
+  const chat = responsesToChat(input);
+  if (!chat.messages.length) return errorResponse(400, "invalid_request", "Provide a message or tool item in input", { param: "input" });
+  return routeChat(c.env, chat, c.req.raw.signal, c.var.requestId, { ...routingMeta(c), output: responsesOutput });
 });
 
 app.post("/v1/webfetch", async (c) => {
@@ -116,10 +173,10 @@ app.get("/admin/", protectAdmin, (c) => c.redirect("/admin", 308));
 app.route("/mcp", mcp);
 app.route("/admin", admin);
 
-app.notFound(() => errorResponse(404, "not_found", "Route not found"));
+app.notFound((c) => errorForPath(c.req.path)(404, "not_found", "Route not found"));
 app.onError((_error, c) => {
   console.error(JSON.stringify({ message: "unhandled_request_error", request_id: c.var.requestId }));
-  return errorResponse(500, "internal_error", "Unexpected router error");
+  return errorForPath(c.req.path)(500, "internal_error", "Unexpected router error");
 });
 
 export default app;

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { COMBO_STRATEGIES } from "./contracts";
 
 const label = z.string().trim().min(1).max(100);
 const apiKey = z.string().trim().min(1).max(4096).regex(/^[\x21-\x7e]+$/);
@@ -14,11 +15,12 @@ export const updateAccountSchema = z.strictObject({ label, apiKey, enabled: z.bo
 const routes = z.array(z.strictObject({
   accountId: z.string().min(1).max(100),
   upstreamModel: z.string().trim().min(1).max(200),
+  weight: z.int().min(1).max(1000).optional(),
 })).min(1).max(8).refine((targets) =>
   new Set(targets.map(({ accountId, upstreamModel }) => JSON.stringify([accountId, upstreamModel]))).size === targets.length,
 { message: "Remove duplicate targets" });
 
-export const updateComboSchema = z.strictObject({ enabled: z.boolean(), routes });
+export const updateComboSchema = z.strictObject({ enabled: z.boolean(), strategy: z.enum(COMBO_STRATEGIES).optional(), routes });
 export const createComboSchema = updateComboSchema.extend({ id: alias });
 export const createKeySchema = z.strictObject({ label, expiresInDays: z.int().min(1).max(3650).optional() });
 export const freepiPollSchema = z.strictObject({

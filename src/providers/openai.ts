@@ -1,5 +1,5 @@
 import { checkPayloadError, isRecord, UpstreamError } from "./types";
-import type { ProviderAdapter } from "./types";
+import type { ProviderAdapter, UpstreamUsage } from "./types";
 
 export function createOpenAICompatibleAdapter(
   url: string,
@@ -9,9 +9,7 @@ export function createOpenAICompatibleAdapter(
   return {
     request({ input, upstreamModel }, apiKey) {
       const { search: _search, ...body } = input;
-      const streamOptions = body.stream && body.stream_options === undefined
-        ? { stream_options: { include_usage: true } }
-        : {};
+      const streamOptions = body.stream ? { stream_options: { include_usage: true } } : {};
       return {
         url,
         headers: { ...extraHeaders, Authorization: `Bearer ${apiKey}` },
@@ -31,26 +29,28 @@ export function createOpenAICompatibleAdapter(
     },
 
     stream({ input }) {
-      let finished = false;
       return ({ data, event }) => {
-        if (data === "[DONE]") {
-          if (!finished) throw new UpstreamError();
-          return { chunks: [], done: true };
-        }
         if (event === "ping") return;
         const chunk: unknown = JSON.parse(data);
         checkPayloadError(chunk, event);
         if (!isRecord(chunk) || chunk.object !== "chat.completion.chunk" || typeof chunk.id !== "string" ||
             !Array.isArray(chunk.choices)) throw new UpstreamError();
-        if (chunk.choices.some((choice) => isRecord(choice) && typeof choice.finish_reason === "string")) finished = true;
-        return { chunks: [{ ...chunk, model: input.model }] };
+        const { usage, ...output } = chunk;
+        return {
+          chunks: chunk.choices.length ? [{ ...output, model: input.model }] : [],
+          usage: isRecord(usage) ? usage as UpstreamUsage : undefined,
+          terminal: chunk.choices.some((choice) => isRecord(choice) && typeof choice.finish_reason === "string"),
+        };
       };
     },
   };
 }
 
 export const openai = createOpenAICompatibleAdapter("https://api.openai.com/v1/chat/completions");
-export const openrouter = createOpenAICompatibleAdapter("https://openrouter.ai/api/v1/chat/completions");
+export const openrouter: ProviderAdapter = {
+  ...createOpenAICompatibleAdapter("https://openrouter.ai/api/v1/chat/completions"),
+  isRouter: true,
+};
 // agentrouter lives in ./agentrouter (CLI-shaped User-Agent + /v1/responses support).
 export const opencode = createOpenAICompatibleAdapter("https://opencode.ai/zen/v1/chat/completions");
 // freepi lives in ./freepi (dedicated adapter: CLI-shaped headers/session/turn).
