@@ -8,6 +8,7 @@ import { FirecrawlError, firecrawlFetch, hasFirecrawlKey, webfetchSchema } from 
 import { renderWebFetchSkill } from "./skills/webfetch";
 import type { FirecrawlEnv } from "./firecrawl";
 import { mcp } from "./mcp";
+import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
 import { routeChat } from "./router";
 import { findRouterKey, listModels } from "./storage";
 
@@ -32,6 +33,16 @@ app.use("/v1/*", async (c, next) => {
     });
   }
   c.set("routerKeyId", keyId);
+  const verdict = await checkFixedWindow(
+    c.env.SEARCH_CACHE,
+    `apikey:${keyId}`,
+    apiKeyRateLimitPerMinute(c.env),
+  );
+  if (!verdict.allowed) {
+    return errorResponse(429, "rate_limit_exceeded", "Router API key rate limit exceeded", {
+      headers: { "Retry-After": String(verdict.retryAfterSeconds) },
+    });
+  }
   await next();
 });
 

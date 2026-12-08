@@ -1,9 +1,40 @@
+/* Self-hosted variable fonts (latin subset, from Google Fonts). The admin
+   CSP is default-src 'none' + font-src 'self', so external font CSS never
+   loads; these files are bundled by Vite into /admin/assets/. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./assets/fonts/inter-latin-var.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("./assets/fonts/jetbrains-mono-latin-var.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Space Grotesk";
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+  src: url("./assets/fonts/space-grotesk-latin-var.woff2") format("woff2");
+}
+
 @layer base, layout, components, utilities;
 
 @layer base {
   :root {
-    --font-sans: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
-    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    --font-brand: "Space Grotesk", "Inter", system-ui, -apple-system, sans-serif;
+    --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --font-sans: var(--font-ui);
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+
+    /* Wordmark (dark values; light overrides in the @supports block below) */
+    --brand-any: #e6fffb;
+    --brand-router: #2dd4bf;
 
     /* Neutral Graphite (Dark-first) */
     --rail-dark: #0f0f10;
@@ -120,6 +151,9 @@
       --danger-text: light-dark(var(--danger-text-light), var(--danger-text-dark));
       --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
       --danger-bg-ink: light-dark(var(--danger-bg-ink-light), var(--danger-bg-ink-dark));
+      /* #e6fffb would vanish on the light rail; use the logo tile ink instead. */
+      --brand-any: light-dark(#0f2a27, #e6fffb);
+      --brand-router: light-dark(#0a6e5b, #2dd4bf);
     }
 
     color-scheme: dark;
@@ -156,16 +190,17 @@
     gap: 12px 8px;
   }
   .rail-top { display: flex; align-items: center; justify-content: flex-start; gap: 8px; flex: 1 1 auto; min-inline-size: 0; }
-  .brand { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); white-space: nowrap; }
+  .brand { display: flex; align-items: center; gap: 8px; font-family: var(--font-brand); font-size: 15px; font-weight: 600; letter-spacing: -0.02em; color: var(--brand-any); white-space: nowrap; }
+  .brand-any { color: var(--brand-any); }
+  .brand-router { color: var(--brand-router); }
   .brand-mark {
     display: grid; place-items: center;
     inline-size: 28px; block-size: 28px;
-    border-radius: 6px;
-    background: var(--accent-pale);
-    color: var(--accent-text);
-    border: 1px solid rgba(45, 212, 191, 0.22);
+    border-radius: 7px;
+    overflow: hidden;
     flex-shrink: 0;
   }
+  .brand-mark svg { inline-size: 100%; block-size: 100%; display: block; }
   .brand-tag {
     font-family: var(--font-mono);
     font-size: 11px;

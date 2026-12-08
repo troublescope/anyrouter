@@ -9,6 +9,9 @@ interface __BaseEnv_Env {
 	PROVIDER_API_KEYS: string;
 	ADMIN_CREDENTIALS_KEY: string;
 	ADMIN_PASSWORD: string;
+	// Optional secrets/vars (hand-added; regenerate with `wrangler types`):
+	ANTIGRAVITY_CLIENT_SECRET?: string;
+	RATE_LIMIT_RPM?: string;
 	ACCOUNT_COOLDOWN: DurableObjectNamespace<import("./src/index").AccountCooldown>;
 }
 declare namespace Cloudflare {

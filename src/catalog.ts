@@ -3,6 +3,7 @@ import { adapters } from "./providers";
 import { noteFreePiClientVersion } from "./providers/freepi";
 import type { ProviderName } from "./providers/types";
 import { readProviderKeys } from "./storage";
+import { redact } from "./redact";
 import type { RouteTarget } from "./storage";
 
 const CATALOG_FRESH_TTL_MS = 60 * 60 * 1000; // 1 hour fresh cache
@@ -144,7 +145,7 @@ async function fetchAccountModels(
     };
   }
 
-  const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey);
+  const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey, env);
   try {
     const res = await fetch(url, {
       method,
@@ -163,7 +164,7 @@ async function fetchAccountModels(
         url,
         modelId: null,
         status: res.status,
-        body: body.replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]").replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]").slice(0, 300),
+        body: redact(body, [apiKey]).slice(0, 300),
       }));
       if (cached && Array.isArray(cached.ids)) {
         return {

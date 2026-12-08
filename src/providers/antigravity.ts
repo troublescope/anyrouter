@@ -159,7 +159,7 @@ function parseBundle(apiKey: string): CredentialBundle {
   return { accessToken: apiKey }; // raw access token (no refresh possible)
 }
 
-async function accessTokenFor(apiKey: string): Promise<string | null> {
+async function accessTokenFor(apiKey: string, env?: { ANTIGRAVITY_CLIENT_SECRET?: string }): Promise<string | null> {
   const bundle = parseBundle(apiKey);
   const key = bundle.email ?? bundle.projectId ?? "default";
   const now = Date.now();
@@ -167,7 +167,15 @@ async function accessTokenFor(apiKey: string): Promise<string | null> {
   if (hit && hit.expiresAt > now + 5 * 60_000) return hit.accessToken;
   if (!bundle.refreshToken) return bundle.accessToken || null;
   const { refreshAntigravityToken } = await import("../antigravity-oauth");
-  const refreshed = await refreshAntigravityToken(bundle.refreshToken);
+  let refreshed;
+  try {
+    refreshed = await refreshAntigravityToken(bundle.refreshToken, env);
+  } catch {
+    // Missing ANTIGRAVITY_CLIENT_SECRET (or refresh failure): keep serving the
+    // stored token for the models endpoint instead of failing discovery.
+    console.error(JSON.stringify({ message: "antigravity_token_refresh_unavailable" }));
+    return bundle.accessToken || null;
+  }
   if (!refreshed) return bundle.accessToken || null;
   tokenCache.set(key, { accessToken: refreshed.accessToken, expiresAt: now + (refreshed.expiresIn ?? 3600) * 1000 });
   return refreshed.accessToken;
@@ -318,9 +326,9 @@ export function createAntigravityAdapter(): ProviderAdapter {
       };
     },
 
-    async models(apiKey) {
+    async models(apiKey, env) {
       const bundle = parseBundle(apiKey);
-      const token = await accessTokenFor(apiKey);
+      const token = await accessTokenFor(apiKey, env);
       return {
         url: `${BASE_URL}/v1internal:fetchAvailableModels`,
         method: "POST",

@@ -8,9 +8,15 @@ preview_urls = false
 
 [vars]
 ADMIN_USERNAME = "admin"
+# Per-router-key request limit (fixed window, KV-backed); see src/rate-limit.ts.
+RATE_LIMIT_RPM = "300"
 
 [secrets]
 required = ["PROVIDER_API_KEYS", "ADMIN_CREDENTIALS_KEY", "ADMIN_PASSWORD"]
+# Optional secret (not required above): ANTIGRAVITY_CLIENT_SECRET — needed only
+# to add/refresh Antigravity accounts. Set with:
+#   wrangler secret put ANTIGRAVITY_CLIENT_SECRET
+# There is no hardcoded fallback; Antigravity login fails clearly without it.
 
 [assets]
 directory = "./admin/dist"

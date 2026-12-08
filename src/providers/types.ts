@@ -28,9 +28,13 @@ export interface ProviderModelsRequest {
   body?: string;
 }
 
+export interface ProviderModelsEnv {
+  ANTIGRAVITY_CLIENT_SECRET?: string;
+}
+
 export interface ProviderAdapter {
   request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };
-  models?(apiKey: string): ProviderModelsRequest | Promise<ProviderModelsRequest>; 
+  models?(apiKey: string, env?: ProviderModelsEnv): ProviderModelsRequest | Promise<ProviderModelsRequest>; 
   /**
    * Optional recovery for a rejected upstream response (non-blocking clone of its body).
    * Return true to retry the request once (e.g. FreePi concurrent-session lease reset).

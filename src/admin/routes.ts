@@ -8,6 +8,7 @@ import { FIRECRAWL_CREDENTIAL_ID, readStoredFirecrawlKeys, type FirecrawlEnv } f
 import { adapters } from "../providers";
 import type { ProviderName } from "../providers/types";
 import { readProviderKeys } from "../storage";
+import { redact } from "../redact";
 import { protectAdmin } from "./access";
 import type { RouterKey } from "./contracts";
 import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, antigravityPollSchema, providerModelsSchema, updateAccountSchema, updateComboSchema } from "./schema";
@@ -56,9 +57,10 @@ function notFound(message: string) {
 
 admin.use("*", protectAdmin);
 admin.get("/", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/index.html"));
+admin.get("/favicon.svg", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/favicon.svg"));
 admin.get("/assets/:file", (c) => {
   const file = c.req.param("file");
-  if (!/^[A-Za-z0-9_-]+\.(?:js|css)$/.test(file)) return notFound("Asset not found");
+  if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2)$/.test(file)) return notFound("Asset not found");
   return c.env.ADMIN_ASSETS.fetch(`https://assets.local/assets/${file}`);
 });
 admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env, { refreshModels: c.req.query("refresh") === "1" })));
@@ -264,7 +266,7 @@ admin.post("/api/antigravity/poll", async (c) => {
   }
   let tokens;
   try {
-    tokens = await exchangeAntigravityCode(code, ANTIGRAVITY_REDIRECT_URI, codeVerifier);
+    tokens = await exchangeAntigravityCode(code, ANTIGRAVITY_REDIRECT_URI, codeVerifier, c.env);
   } catch (error) {
     throw new AdminError(502, "antigravity_upstream_error", `Token exchange failed: ${error instanceof Error ? error.message : "network error"}`);
   }
@@ -384,7 +386,7 @@ admin.get("/api/accounts/:id/models", async (c) => {
   const apiKey = await loadAccountKey(c.env, id, row);
   if (adapter?.models && apiKey) {
     try {
-      const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey);
+      const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey, c.env);
       const res = await fetch(url, {
         method,
         headers,
@@ -462,7 +464,7 @@ admin.put("/api/accounts/:id/models", async (c) => {
       const apiKey = await loadAccountKey(c.env, id, row);
       if (adapter?.models && apiKey) {
         try {
-          const { url, headers } = await adapter.models(apiKey);
+          const { url, headers } = await adapter.models(apiKey, c.env);
           const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
           if (res.ok) catalogIds = parseProviderModelIds(await res.json().catch(() => ({})));
         } catch { /* fallback to explicit changes */ }
@@ -485,17 +487,12 @@ admin.put("/api/accounts/:id/models", async (c) => {
   return c.json({ ok: true, count: stats?.count ?? updates.size, enabledCount: stats?.enabledCount ?? 0 });
 });
 
-function sanitizeErrorText(text: string): string {
-  return text
-    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]")
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 300);
+function sanitizeErrorText(text: string, knownSecrets?: readonly (string | undefined)[]): string {
+  return redact(text, knownSecrets).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
-function extractUpstreamErrorMessage(status: number, bodyText: string): string {
-  const sanitized = sanitizeErrorText(bodyText);
+function extractUpstreamErrorMessage(status: number, bodyText: string, knownSecrets?: readonly (string | undefined)[]): string {
+  const sanitized = sanitizeErrorText(bodyText, knownSecrets);
   if (!sanitized) return `HTTP ${status}`;
   try {
     const parsed = JSON.parse(bodyText) as { error?: { message?: unknown } | string; message?: unknown };
@@ -506,7 +503,7 @@ function extractUpstreamErrorMessage(status: number, bodyText: string): string {
         : typeof parsed.message === "string"
           ? parsed.message
           : null;
-    if (msg) return `HTTP ${status}: ${sanitizeErrorText(msg)}`;
+    if (msg) return `HTTP ${status}: ${sanitizeErrorText(msg, knownSecrets)}`;
   } catch {
     // Plain text / HTML error body (e.g. Google 404 page)
   }
@@ -530,7 +527,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
 
   const adapter = adapters[row.provider];
   if (!adapter?.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
-  const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey);
+  const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey, c.env);
   const startedAt = Date.now();
   try {
     const res = await fetch(url, {
@@ -543,7 +540,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
     const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
       const rawBody = await res.text().catch(() => "");
-      const errorMsg = extractUpstreamErrorMessage(res.status, rawBody);
+      const errorMsg = extractUpstreamErrorMessage(res.status, rawBody, [apiKey]);
       console.error(JSON.stringify({
         message: "provider_test_failed",
         provider: row.provider,
@@ -552,7 +549,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
         url,
         modelId: null,
         status: res.status,
-        body: sanitizeErrorText(rawBody),
+        body: sanitizeErrorText(rawBody, [apiKey]),
       }));
       return c.json({ ok: false, status: res.status, latencyMs, modelCount: 0, error: errorMsg });
     }
@@ -567,14 +564,14 @@ admin.post("/api/accounts/:id/test", async (c) => {
       method,
       url,
       modelId: null,
-      detail: sanitizeErrorText(detail),
+      detail: sanitizeErrorText(detail, [apiKey]),
     }));
     return c.json({
       ok: false,
       status: 502,
       latencyMs: Date.now() - startedAt,
       modelCount: 0,
-      error: sanitizeErrorText(detail),
+      error: sanitizeErrorText(detail, [apiKey]),
     });
   }
 });
@@ -583,6 +580,6 @@ admin.onError((error) => {
   if (error instanceof AdminError) return errorResponse(error.status, error.code, error.message, { param: error.param });
   if (error.message.includes("UNIQUE constraint failed")) return errorResponse(409, "conflict", "That alias or target already exists");
   if (error.message.includes("FOREIGN KEY constraint failed")) return errorResponse(409, "stale_account", "A referenced account no longer exists. Reload the configuration and try again");
-  console.error(JSON.stringify({ message: "admin_request_failed", detail: error.message }));
-  return errorResponse(500, "internal_error", `Unable to save or load the admin configuration: ${error.message}`);
+  console.error(JSON.stringify({ message: "admin_request_failed", detail: redact(error.message) }));
+  return errorResponse(500, "internal_error", "Unable to save or load the admin configuration");
 });

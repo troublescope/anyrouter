@@ -43,6 +43,10 @@ Contoh struktur secret (ganti dengan kredensial asli):
 
 ```dotenv
 PROVIDER_API_KEYS='{"openai-primary":"<openai-key>","anthropic-primary":"<anthropic-key>"}'
+# Optional, only for Antigravity accounts (no hardcoded fallback; login fails clearly without it):
+# ANTIGRAVITY_CLIENT_SECRET='<antigravity-oauth-client-secret>'
+# Optional var: per-router-key request limit per minute (default 300, wrangler.toml [vars]):
+# RATE_LIMIT_RPM='300'
 ```
 
 Nilai `secret_ref` di D1 merujuk ke nama properti di objek tersebut. Akun tanpa secret dilewati. Ubah `upstream_model` di [`examples/seed.sql`](examples/seed.sql) sebelum menjalankan seed jika model contoh tidak tersedia di akun Anda. Untuk konfigurasi yang sudah dimasukkan, gunakan `UPDATE` langsung di D1. Operator dapat menonaktifkan alias/akun dengan `enabled = 0`; revoke key dengan mengisi `revoked_at = unixepoch()` atau atur `expires_at` sebagai Unix timestamp detik.

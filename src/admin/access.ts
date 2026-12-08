@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from "hono";
 import { errorResponse } from "../api/errors";
+import { adminAuthLockedUntil, clearAdminAuthFailures, recordAdminAuthFailure } from "../rate-limit";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
@@ -43,6 +44,17 @@ export const protectAdmin: MiddlewareHandler<{ Bindings: Env }> = async (c, next
   }
   const expectedUsername = c.env.ADMIN_USERNAME?.trim() || "admin";
 
+  // Lockout after repeated failed attempts (KV-backed, per client IP). The
+  // counter is only incremented for presented-but-invalid credentials, and
+  // cleared on success below. Comparison itself stays constant-time.
+  const clientIp = c.req.header("CF-Connecting-IP") ?? "unknown";
+  const lockedUntil = await adminAuthLockedUntil(c.env.SEARCH_CACHE, clientIp);
+  if (lockedUntil > Date.now()) {
+    return errorResponse(429, "auth_locked_out", "Too many failed admin sign-in attempts; try again later", {
+      headers: { "Retry-After": String(Math.max(1, Math.ceil((lockedUntil - Date.now()) / 1000))) },
+    });
+  }
+
   const credentials = parseBasicAuth(c.req.header("Authorization"));
   if (!credentials) return unauthorized();
 
@@ -50,7 +62,11 @@ export const protectAdmin: MiddlewareHandler<{ Bindings: Env }> = async (c, next
     constantTimeEqual(credentials.username, expectedUsername),
     constantTimeEqual(credentials.password, expectedPassword),
   ]);
-  if (!usernameOk || !passwordOk) return unauthorized();
+  if (!usernameOk || !passwordOk) {
+    await recordAdminAuthFailure(c.env.SEARCH_CACHE, clientIp);
+    return unauthorized();
+  }
+  await clearAdminAuthFailures(c.env.SEARCH_CACHE, clientIp);
 
   const method = c.req.method;
   if (method !== "GET" && method !== "HEAD") {
@@ -64,7 +80,7 @@ export const protectAdmin: MiddlewareHandler<{ Bindings: Env }> = async (c, next
   }
 
   await next();
-  c.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'sha256-RGLnrLwcrcipe70ga8REcWLRWh3YXphn/rC+J9Jc2ws='; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  c.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'sha256-RGLnrLwcrcipe70ga8REcWLRWh3YXphn/rC+J9Jc2ws='; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Cache-Control", "no-store");

@@ -5,3 +5,7 @@ ADMIN_CREDENTIALS_KEY=''
 # /admin remains closed until ADMIN_PASSWORD is set.
 ADMIN_USERNAME='admin'
 ADMIN_PASSWORD=''
+# Optional: only needed to add/refresh Antigravity accounts (no fallback value).
+# ANTIGRAVITY_CLIENT_SECRET=''
+# Optional: per-router-key requests/minute (default in code: 300).
+# RATE_LIMIT_RPM='300'

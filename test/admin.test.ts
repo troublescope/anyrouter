@@ -33,11 +33,12 @@ beforeEach(async () => {
 
 afterEach(() => vi.unstubAllGlobals());
 
-function admin(path: string, { auth = validAuth, origin: sender = origin, method = "GET", body }: {
-  auth?: string; origin?: string; method?: string; body?: object;
+function admin(path: string, { auth = validAuth, origin: sender = origin, method = "GET", body, ip }: {
+  auth?: string; origin?: string; method?: string; body?: object; ip?: string;
 } = {}) {
   const headers = new Headers({ Origin: sender });
   if (auth) headers.set("Authorization", auth);
+  if (ip) headers.set("CF-Connecting-IP", ip);
   if (body) headers.set("Content-Type", "application/json");
   return exports.default.fetch(`${origin}/admin${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
 }
@@ -68,6 +69,34 @@ describe("admin dashboard", () => {
     expect((await exports.default.fetch(`${origin}/index.html`)).status).toBe(404);
   });
 
+  it("locks out admin sign-in after repeated failed password attempts", async () => {
+    const ip = "203.0.113.99";
+    try {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        expect((await admin("/api/config", { auth: wrongPass, ip })).status).toBe(401);
+      }
+      const locked = await admin("/api/config", { ip });
+      expect(locked.status).toBe(429);
+      expect(Number(locked.headers.get("Retry-After"))).toBeGreaterThan(0);
+      expect(await locked.json()).toMatchObject({ error: { code: "auth_locked_out" } });
+      expect((await admin("/api/config", { auth: wrongPass, ip })).status).toBe(429);
+    } finally {
+      await env.SEARCH_CACHE.delete(`ratelimit:admin-auth:${ip}`);
+    }
+    expect((await admin("/api/config", { ip })).status).toBe(200);
+  });
+
+  it("fails Antigravity login clearly when ANTIGRAVITY_CLIENT_SECRET is not configured", async () => {
+    const response = await admin("/api/antigravity/poll", {
+      method: "POST",
+      body: { code: "test-code", label: "Antigravity" },
+    });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({
+      error: { code: "antigravity_upstream_error", message: expect.stringContaining("ANTIGRAVITY_CLIENT_SECRET") },
+    });
+  });
+
   it("serves only signed-in browser requests for the real Vite HTML and assets", async () => {
     const response = await admin("");
     expect(response.status).toBe(200);
@@ -84,6 +113,10 @@ describe("admin dashboard", () => {
       expect(authorized.status).toBe(200);
       await authorized.body?.cancel();
     }
+    expect((await admin("/favicon.svg", { auth: "" })).status).toBe(401);
+    const favicon = await admin("/favicon.svg");
+    expect(favicon.status).toBe(200);
+    expect(await favicon.text()).toContain('viewBox="0 0 64 64"');
   });
 
   it("rejects cross-origin mutations even when the Access token is valid", async () => {

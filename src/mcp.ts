@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { chatSchema } from "./api/chat-schema";
+import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
 import { BodyLimitError, readJson } from "./api/json";
 import { routeChat } from "./router";
 import { findRouterKey, listModels } from "./storage";
@@ -135,6 +136,18 @@ mcp.use("*", async (c, next) => {
     });
   }
   c.set("routerKeyId", keyId);
+  const verdict = await checkFixedWindow(
+    c.env.SEARCH_CACHE,
+    `apikey:${keyId}`,
+    apiKeyRateLimitPerMinute(c.env),
+  );
+  if (!verdict.allowed) {
+    return c.json(
+      { jsonrpc: "2.0", id: null, error: { code: -32001, message: "Router API key rate limit exceeded" } },
+      429,
+      { "Retry-After": String(verdict.retryAfterSeconds) },
+    );
+  }
   await next();
 });
 

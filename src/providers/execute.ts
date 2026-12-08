@@ -1,4 +1,5 @@
 import { readJson } from "../api/json";
+import { redact } from "../redact";
 import type { UpstreamUsage } from "../usage";
 import { normalizeStream } from "./sse";
 import { UpstreamError } from "./types";
@@ -43,10 +44,7 @@ export async function executeProvider(
         url: upstream.url,
         modelId: call.upstreamModel,
         status: response.status,
-        body: (errorBody ?? "")
-          .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]")
-          .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
-          .slice(0, 300),
+        body: redact(errorBody ?? "", [apiKey]).slice(0, 300),
       }));
       const retry = adapter.recover
         ? await adapter.recover(call, apiKey, response.status, errorBody).catch(() => false)
@@ -77,7 +75,7 @@ export async function executeProvider(
       headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform" },
     });
   } catch (error) {
-    console.error(JSON.stringify({ message: "upstream_execute_error", detail: error instanceof Error ? error.message : String(error) }));
+    console.error(JSON.stringify({ message: "upstream_execute_error", detail: redact(error instanceof Error ? error.message : String(error), [apiKey]) }));
     const failure = upstreamError(error, signal);
     controller.abort(); // also discards bodies of unsuccessful upstream responses
     throw failure;

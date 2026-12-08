@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { decryptCredential, sha256Hex } from "./credentials";
+import { redact } from "./redact";
 import type { EncryptedCredential } from "./credentials";
 
 const FIRECRAWL_API_URL = "https://api.firecrawl.dev/v1";
@@ -343,6 +344,6 @@ export async function runFirecrawlTool(
     }
     return JSON.stringify({ error: "Invalid tool arguments" });
   } catch (error) {
-    return JSON.stringify({ error: error instanceof Error ? error.message : "Firecrawl tool failed" });
+    return JSON.stringify({ error: redact(error instanceof Error ? error.message : "Firecrawl tool failed") });
   }
 }

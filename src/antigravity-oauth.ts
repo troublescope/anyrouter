@@ -2,14 +2,28 @@
  * Google OAuth for the Antigravity IDE client (authorization_code flow),
  * mirroring 9Router's `src/lib/oauth/providers/antigravity.js` +
  * `services/antigravity.js`. The client id is the public desktop OAuth
- * client shipped with Antigravity itself; the client secret is provided
- * via the ANTIGRAVITY_CLIENT_SECRET worker secret (secrets are not
- * committed to this repository), falling back to the public one only when
- * the secret is unset. Google accepts the loopback redirect below.
+ * client shipped with Antigravity itself. The client secret is read ONLY
+ * from the ANTIGRAVITY_CLIENT_SECRET env binding (wrangler secret) passed in
+ * by callers that hold `env`, falling back to process.env for local Node
+ * runs; there is no hardcoded fallback, and a missing secret fails clearly.
+ * Google accepts the loopback redirect below.
  */
 export const ANTIGRAVITY_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
-export const ANTIGRAVITY_CLIENT_SECRET =
-  process.env.ANTIGRAVITY_CLIENT_SECRET ?? "GOCSPX-K58";
+
+export interface AntigravitySecretEnv {
+  ANTIGRAVITY_CLIENT_SECRET?: string;
+}
+
+export function resolveAntigravityClientSecret(env?: AntigravitySecretEnv): string {
+  const secret = env?.ANTIGRAVITY_CLIENT_SECRET ?? process.env.ANTIGRAVITY_CLIENT_SECRET;
+  if (!secret?.trim()) {
+    throw new Error(
+      "ANTIGRAVITY_CLIENT_SECRET secret is not configured; " +
+      "set it with `wrangler secret put ANTIGRAVITY_CLIENT_SECRET` (only needed for Antigravity accounts)",
+    );
+  }
+  return secret.trim();
+}
 export const ANTIGRAVITY_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 export const ANTIGRAVITY_TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const ANTIGRAVITY_USERINFO_URL = "https://www.googleapis.com/oauth2/v1/userinfo";
@@ -86,11 +100,12 @@ export async function exchangeAntigravityCode(
   code: string,
   redirectUri: string,
   codeVerifier?: string,
+  env?: AntigravitySecretEnv,
 ): Promise<AntigravityTokens> {
   const tokens = await tokenRequest(new URLSearchParams({
     grant_type: "authorization_code",
     client_id: ANTIGRAVITY_CLIENT_ID,
-    client_secret: ANTIGRAVITY_CLIENT_SECRET,
+    client_secret: resolveAntigravityClientSecret(env),
     code,
     redirect_uri: redirectUri,
     ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
@@ -107,13 +122,16 @@ export async function exchangeAntigravityCode(
 }
 
 /** Refresh an access token (same endpoint/credentials as the code exchange). */
-export async function refreshAntigravityToken(refreshToken: string): Promise<AntigravityTokens | null> {
+export async function refreshAntigravityToken(refreshToken: string, env?: AntigravitySecretEnv): Promise<AntigravityTokens | null> {
+  // Resolved outside the try below so a missing secret fails clearly
+  // instead of looking like a transient refresh failure.
+  const clientSecret = resolveAntigravityClientSecret(env);
   try {
     const tokens = await tokenRequest(new URLSearchParams({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
       client_id: ANTIGRAVITY_CLIENT_ID,
-      client_secret: ANTIGRAVITY_CLIENT_SECRET,
+      client_secret: clientSecret,
     }));
     if (!tokens.access_token) return null;
     return {
