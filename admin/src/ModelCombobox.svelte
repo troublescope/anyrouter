@@ -52,6 +52,7 @@
     type="text"
     role="combobox"
     aria-expanded={open}
+    aria-controls={`${id}-listbox`}
     aria-autocomplete="list"
     autocomplete="off"
     {value}
@@ -67,7 +68,7 @@
     onkeydown={onKeyDown}
   />
   {#if open && filtered.length > 0}
-    <ul class="combobox-list" role="listbox">
+    <ul id={`${id}-listbox`} class="combobox-list" role="listbox">
       {#each filtered as opt, idx (opt)}
         <li>
           <button

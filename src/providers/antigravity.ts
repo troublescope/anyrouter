@@ -319,14 +319,17 @@ export function createAntigravityAdapter(): ProviderAdapter {
     },
 
     async models(apiKey) {
+      const bundle = parseBundle(apiKey);
       const token = await accessTokenFor(apiKey);
       return {
         url: `${BASE_URL}/v1internal:fetchAvailableModels`,
+        method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
           "User-Agent": ANTIGRAVITY_USER_AGENT,
         },
+        body: JSON.stringify(bundle.projectId ? { project: bundle.projectId } : {}),
       };
     },
 

@@ -77,26 +77,143 @@ async function readStoredFirecrawlRow(env: FirecrawlEnv): Promise<EncryptedCrede
   }
 }
 
-export async function hasFirecrawlKey(env: FirecrawlEnv): Promise<boolean> {
-  if (env.FIRECRAWL_API_KEY?.trim()) return true;
-  return Boolean(await readStoredFirecrawlRow(env));
+export interface StoredFirecrawlKey {
+  id: string;
+  label: string;
+  apiKey: string;
 }
 
-async function requireFirecrawlKey(env: FirecrawlEnv): Promise<string> {
-  const row = await readStoredFirecrawlRow(env);
-  if (row) {
+export interface FirecrawlKeySummary {
+  id: string;
+  label: string;
+  masked: string;
+  source: "encrypted" | "worker-secret";
+}
+
+function maskApiKey(key: string): string {
+  const trimmed = key.trim();
+  if (trimmed.length <= 10) return "••••••••";
+  return `${trimmed.slice(0, 5)}…${trimmed.slice(-4)}`;
+}
+
+export function parseStoredFirecrawlKeys(raw: string): StoredFirecrawlKey[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
     try {
-      const decrypted = await decryptCredential(env.ADMIN_CREDENTIALS_KEY, FIRECRAWL_CREDENTIAL_ID, row);
-      if (decrypted.trim()) return decrypted.trim();
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item): item is StoredFirecrawlKey =>
+            Boolean(item && typeof item === "object" && typeof (item as StoredFirecrawlKey).id === "string" &&
+              typeof (item as StoredFirecrawlKey).label === "string" && typeof (item as StoredFirecrawlKey).apiKey === "string" &&
+              (item as StoredFirecrawlKey).apiKey.trim().length > 0))
+          .map((item) => ({ id: item.id, label: item.label.trim() || "Firecrawl", apiKey: item.apiKey.trim() }));
+      }
     } catch {
-      throw new FirecrawlError(503, "firecrawl_not_configured", "Stored Firecrawl API key could not be decrypted");
+      return [];
     }
   }
-  const key = env.FIRECRAWL_API_KEY?.trim();
-  if (!key) {
-    throw new FirecrawlError(503, "firecrawl_not_configured", "Configure Firecrawl API key in the admin dashboard before using webfetch");
+  return [{ id: "default", label: "Default", apiKey: trimmed }];
+}
+
+function envFirecrawlKeys(env: FirecrawlEnv): string[] {
+  const raw = env.FIRECRAWL_API_KEY?.trim();
+  if (!raw) return [];
+  return raw.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+export async function readStoredFirecrawlKeys(env: FirecrawlEnv): Promise<StoredFirecrawlKey[]> {
+  const row = await readStoredFirecrawlRow(env);
+  if (!row) return [];
+  try {
+    const decrypted = await decryptCredential(env.ADMIN_CREDENTIALS_KEY, FIRECRAWL_CREDENTIAL_ID, row);
+    return parseStoredFirecrawlKeys(decrypted);
+  } catch {
+    throw new FirecrawlError(503, "firecrawl_not_configured", "Stored Firecrawl API keys could not be decrypted");
   }
-  return key;
+}
+
+export async function listFirecrawlKeySummaries(env: FirecrawlEnv): Promise<FirecrawlKeySummary[]> {
+  const stored = await readStoredFirecrawlKeys(env).catch(() => [] as StoredFirecrawlKey[]);
+  const summaries: FirecrawlKeySummary[] = stored.map(({ id, label, apiKey }) => ({
+    id,
+    label,
+    masked: maskApiKey(apiKey),
+    source: "encrypted",
+  }));
+  const envKeys = envFirecrawlKeys(env);
+  envKeys.forEach((key, idx) => {
+    summaries.push({
+      id: `worker-secret-${idx + 1}`,
+      label: envKeys.length > 1 ? `Worker secret #${idx + 1}` : "Worker secret",
+      masked: maskApiKey(key),
+      source: "worker-secret",
+    });
+  });
+  return summaries;
+}
+
+export async function hasFirecrawlKey(env: FirecrawlEnv): Promise<boolean> {
+  if (envFirecrawlKeys(env).length > 0) return true;
+  const stored = await readStoredFirecrawlKeys(env).catch(() => [] as StoredFirecrawlKey[]);
+  return stored.length > 0;
+}
+
+async function requireFirecrawlKeys(env: FirecrawlEnv): Promise<string[]> {
+  const stored = await readStoredFirecrawlKeys(env);
+  const all = [...stored.map((k) => k.apiKey), ...envFirecrawlKeys(env)];
+  const unique = [...new Set(all)];
+  if (!unique.length) {
+    throw new FirecrawlError(503, "firecrawl_not_configured", "Configure at least one Firecrawl API key in the admin dashboard before using webfetch");
+  }
+  return unique;
+}
+
+async function callFirecrawlWithKeys<T>(
+  env: FirecrawlEnv,
+  keys: string[],
+  runner: (apiKey: string) => Promise<{ status: number; data?: T; errorMessage?: string }>,
+): Promise<T> {
+  const keyHashes = await Promise.all(keys.map((k) => sha256Hex(k)));
+  const cooldowns = await Promise.all(
+    keyHashes.map((h) => env.SEARCH_CACHE.get(`firecrawl:cd:${h}`).catch(() => null)),
+  );
+  const ready: { key: string; hash: string }[] = [];
+  const cooling: { key: string; hash: string }[] = [];
+  keys.forEach((key, idx) => {
+    const item = { key, hash: keyHashes[idx]! };
+    if (cooldowns[idx]) cooling.push(item);
+    else ready.push(item);
+  });
+  const ordered = [...ready, ...cooling];
+
+  let lastError: FirecrawlError | null = null;
+  for (const { key, hash } of ordered) {
+    try {
+      const outcome = await runner(key);
+      if (outcome.data !== undefined) {
+        return outcome.data;
+      }
+      const status = outcome.status;
+      if (status === 429 || status === 401 || status === 402 || status === 403 || status >= 500) {
+        const ttl = status === 401 || status === 402 || status === 403 ? 600 : 60;
+        await env.SEARCH_CACHE.put(`firecrawl:cd:${hash}`, String(status), { expirationTtl: ttl }).catch(() => {});
+      }
+      lastError = new FirecrawlError(
+        status === 429 ? 429 : 502,
+        "firecrawl_upstream_error",
+        outcome.errorMessage ?? `Firecrawl request failed (${status})`,
+      );
+    } catch (error) {
+      if (error instanceof FirecrawlError) {
+        lastError = error;
+      } else {
+        lastError = new FirecrawlError(502, "firecrawl_upstream_error", error instanceof Error ? error.message : "Firecrawl request failed");
+      }
+    }
+  }
+  throw lastError ?? new FirecrawlError(502, "firecrawl_upstream_error", "All Firecrawl API keys failed");
 }
 
 function requestSignal(signal?: AbortSignal): AbortSignal {
@@ -105,44 +222,49 @@ function requestSignal(signal?: AbortSignal): AbortSignal {
 }
 
 export async function firecrawlFetch(env: FirecrawlEnv, input: WebFetchInput, signal?: AbortSignal): Promise<WebFetchResult> {
-  const apiKey = await requireFirecrawlKey(env);
+  const keys = await requireFirecrawlKeys(env);
   const url = validatePublicUrl(input.url);
   const cacheKey = `webfetch:v1:${await sha256Hex(JSON.stringify({ url, formats: input.formats, onlyMainContent: input.onlyMainContent }))}`;
 
   const cached = await env.SEARCH_CACHE.get<Omit<WebFetchResult, "cached">>(cacheKey, "json").catch(() => null);
   if (cached) return { ...cached, cached: true };
 
-  const res = await fetch(`${FIRECRAWL_API_URL}/scrape`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ url, formats: input.formats, onlyMainContent: input.onlyMainContent }),
-    signal: requestSignal(signal),
-    redirect: "error",
+  const result = await callFirecrawlWithKeys<Omit<WebFetchResult, "cached">>(env, keys, async (apiKey) => {
+    const res = await fetch(`${FIRECRAWL_API_URL}/scrape`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ url, formats: input.formats, onlyMainContent: input.onlyMainContent }),
+      signal: requestSignal(signal),
+      redirect: "error",
+    });
+    if (!res.ok) {
+      return { status: res.status, errorMessage: `Firecrawl scrape failed (${res.status})` };
+    }
+    const payload = await res.json<{
+      success?: boolean;
+      data?: { markdown?: string; html?: string; links?: string[]; metadata?: { title?: string; sourceURL?: string } };
+    }>();
+    if (!payload.success || !payload.data) {
+      return { status: 502, errorMessage: "Firecrawl returned an empty scrape response" };
+    }
+    return {
+      status: res.status,
+      data: {
+        url: payload.data.metadata?.sourceURL || url,
+        ...(payload.data.metadata?.title ? { title: payload.data.metadata.title } : {}),
+        ...(payload.data.markdown !== undefined ? { markdown: payload.data.markdown } : {}),
+        ...(payload.data.html !== undefined ? { html: payload.data.html } : {}),
+        ...(payload.data.links !== undefined ? { links: payload.data.links } : {}),
+      },
+    };
   });
-  if (!res.ok) {
-    throw new FirecrawlError(res.status === 429 ? 429 : 502, "firecrawl_upstream_error", `Firecrawl scrape failed (${res.status})`);
-  }
-  const payload = await res.json<{
-    success?: boolean;
-    data?: { markdown?: string; html?: string; links?: string[]; metadata?: { title?: string; sourceURL?: string } };
-  }>();
-  if (!payload.success || !payload.data) {
-    throw new FirecrawlError(502, "firecrawl_upstream_error", "Firecrawl returned an empty scrape response");
-  }
 
-  const result: Omit<WebFetchResult, "cached"> = {
-    url: payload.data.metadata?.sourceURL || url,
-    ...(payload.data.metadata?.title ? { title: payload.data.metadata.title } : {}),
-    ...(payload.data.markdown !== undefined ? { markdown: payload.data.markdown } : {}),
-    ...(payload.data.html !== undefined ? { html: payload.data.html } : {}),
-    ...(payload.data.links !== undefined ? { links: payload.data.links } : {}),
-  };
   await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
   return { ...result, cached: false };
 }
 
 export async function firecrawlSearch(env: FirecrawlEnv, query: string, limit = 5, signal?: AbortSignal) {
-  const apiKey = await requireFirecrawlKey(env);
+  const keys = await requireFirecrawlKeys(env);
   const trimmed = query.trim();
   if (!trimmed) throw new FirecrawlError(400, "invalid_query", "Search query cannot be empty");
   const cacheKey = `websearch:v1:${await sha256Hex(JSON.stringify({ query: trimmed, limit }))}`;
@@ -150,22 +272,26 @@ export async function firecrawlSearch(env: FirecrawlEnv, query: string, limit = 
   const cached = await env.SEARCH_CACHE.get<unknown[]>(cacheKey, "json").catch(() => null);
   if (cached) return { results: cached, cached: true };
 
-  const res = await fetch(`${FIRECRAWL_API_URL}/search`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ query: trimmed, limit }),
-    signal: requestSignal(signal),
-    redirect: "error",
+  const results = await callFirecrawlWithKeys<unknown[]>(env, keys, async (apiKey) => {
+    const res = await fetch(`${FIRECRAWL_API_URL}/search`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ query: trimmed, limit }),
+      signal: requestSignal(signal),
+      redirect: "error",
+    });
+    if (!res.ok) {
+      return { status: res.status, errorMessage: `Firecrawl search failed (${res.status})` };
+    }
+    const payload = await res.json<{ success?: boolean; data?: unknown[] }>();
+    if (!payload.success || !Array.isArray(payload.data)) {
+      return { status: 502, errorMessage: "Firecrawl returned an empty search response" };
+    }
+    return { status: res.status, data: payload.data };
   });
-  if (!res.ok) {
-    throw new FirecrawlError(res.status === 429 ? 429 : 502, "firecrawl_upstream_error", `Firecrawl search failed (${res.status})`);
-  }
-  const payload = await res.json<{ success?: boolean; data?: unknown[] }>();
-  if (!payload.success || !Array.isArray(payload.data)) {
-    throw new FirecrawlError(502, "firecrawl_upstream_error", "Firecrawl returned an empty search response");
-  }
-  await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(payload.data), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
-  return { results: payload.data, cached: false };
+
+  await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(results), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
+  return { results, cached: false };
 }
 
 export const FIRECRAWL_TOOLS = [

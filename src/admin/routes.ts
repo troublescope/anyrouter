@@ -4,7 +4,7 @@ import { errorResponse } from "../api/errors";
 import { BodyLimitError, readJson } from "../api/json";
 import { invalidateAccountModelCache, parseProviderModelIds } from "../catalog";
 import { decryptCredential, encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
-import { FIRECRAWL_CREDENTIAL_ID } from "../firecrawl";
+import { FIRECRAWL_CREDENTIAL_ID, readStoredFirecrawlKeys, type FirecrawlEnv } from "../firecrawl";
 import { adapters } from "../providers";
 import type { ProviderName } from "../providers/types";
 import { readProviderKeys } from "../storage";
@@ -302,10 +302,42 @@ admin.post("/api/antigravity/poll", async (c) => {
 });
 
 admin.put("/api/settings/firecrawl", async (c) => {
-  const { apiKey } = await parseBody(c.req.raw, firecrawlKeySchema);
-  const credential = await secureCredential(c.env, FIRECRAWL_CREDENTIAL_ID, apiKey);
+  const { apiKey, label } = await parseBody(c.req.raw, firecrawlKeySchema);
+  const existing = await readStoredFirecrawlKeys(c.env as FirecrawlEnv).catch(() => []);
+  const next = [
+    ...existing,
+    { id: crypto.randomUUID(), label: label ?? `Firecrawl #${existing.length + 1}`, apiKey },
+  ].slice(0, 20);
+  const credential = await secureCredential(c.env, FIRECRAWL_CREDENTIAL_ID, JSON.stringify(next));
   await replaceGatewaySetting(c.env.DB, GATEWAY_FIRECRAWL_KEY, credential).run();
-  return c.json({ configured: true });
+  return c.json({ configured: true, count: next.length });
+});
+
+admin.post("/api/settings/firecrawl/keys", async (c) => {
+  const { apiKey, label } = await parseBody(c.req.raw, firecrawlKeySchema);
+  const existing = await readStoredFirecrawlKeys(c.env as FirecrawlEnv).catch(() => []);
+  if (existing.length >= 20) {
+    throw new AdminError(400, "too_many_keys", "Maximum of 20 Firecrawl keys supported");
+  }
+  const id = crypto.randomUUID();
+  const next = [...existing, { id, label: label ?? `Firecrawl #${existing.length + 1}`, apiKey }];
+  const credential = await secureCredential(c.env, FIRECRAWL_CREDENTIAL_ID, JSON.stringify(next));
+  await replaceGatewaySetting(c.env.DB, GATEWAY_FIRECRAWL_KEY, credential).run();
+  return c.json({ id, count: next.length }, 201);
+});
+
+admin.delete("/api/settings/firecrawl/keys/:id", async (c) => {
+  const keyId = c.req.param("id");
+  const existing = await readStoredFirecrawlKeys(c.env as FirecrawlEnv).catch(() => []);
+  const next = existing.filter((k) => k.id !== keyId);
+  if (next.length === existing.length) return notFound("Firecrawl key not found");
+  if (next.length === 0) {
+    await c.env.DB.prepare("DELETE FROM gateway_settings WHERE key = ?").bind(GATEWAY_FIRECRAWL_KEY).run();
+    return c.body(null, 204);
+  }
+  const credential = await secureCredential(c.env, FIRECRAWL_CREDENTIAL_ID, JSON.stringify(next));
+  await replaceGatewaySetting(c.env.DB, GATEWAY_FIRECRAWL_KEY, credential).run();
+  return c.body(null, 204);
 });
 
 admin.delete("/api/settings/firecrawl", async (c) => {
@@ -352,8 +384,14 @@ admin.get("/api/accounts/:id/models", async (c) => {
   const apiKey = await loadAccountKey(c.env, id, row);
   if (adapter?.models && apiKey) {
     try {
-      const { url, headers } = await adapter.models(apiKey);
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
+      const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey);
+      const res = await fetch(url, {
+        method,
+        headers,
+        ...(reqBody !== undefined ? { body: reqBody } : {}),
+        signal: AbortSignal.timeout(10_000),
+        redirect: "follow",
+      });
       if (res.ok) {
         catalog = parseProviderModelIds(await res.json().catch(() => ({})));
         catalogOk = true;
@@ -492,11 +530,16 @@ admin.post("/api/accounts/:id/test", async (c) => {
 
   const adapter = adapters[row.provider];
   if (!adapter?.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
-  const { url, headers } = await adapter.models(apiKey);
-  const method = "GET";
+  const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey);
   const startedAt = Date.now();
   try {
-    const res = await fetch(url, { method, headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
+    const res = await fetch(url, {
+      method,
+      headers,
+      ...(reqBody !== undefined ? { body: reqBody } : {}),
+      signal: AbortSignal.timeout(10_000),
+      redirect: "follow",
+    });
     const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
       const rawBody = await res.text().catch(() => "");

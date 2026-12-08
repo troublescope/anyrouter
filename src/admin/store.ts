@@ -1,7 +1,7 @@
 import type { AdminConfig, Combo, ProviderAccount, UsageLogEntry, UsageSummary } from "./contracts";
 import { discoverPrefixedModelsWithMeta } from "../catalog";
 import type { EncryptedCredential } from "../credentials";
-import { FIRECRAWL_SETTING_KEY, hasFirecrawlKey } from "../firecrawl";
+import { FIRECRAWL_SETTING_KEY, listFirecrawlKeySummaries } from "../firecrawl";
 import type { FirecrawlEnv } from "../firecrawl";
 import { providerNames } from "../providers";
 import { readProviderKeys } from "../storage";
@@ -15,7 +15,7 @@ type AccountRow = Omit<ProviderAccount, "enabled" | "credentialSource"> & {
 export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt`;
 
 export async function listAdminConfig(env: Env, options: { refreshModels?: boolean } = {}): Promise<AdminConfig> {
-  const [accounts, combos, routes, keys, firecrawlConfigured, summaryRow, logRows, discovered, metricRows] = await Promise.all([
+  const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, discovered, metricRows] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
       k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
@@ -23,7 +23,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     env.DB.prepare(`SELECT model_id, account_id AS accountId, upstream_model AS upstreamModel
       FROM model_routes ORDER BY model_id, priority`).all<Combo["routes"][number] & { model_id: string }>(),
     env.DB.prepare(`SELECT ${keyFields} FROM router_keys ORDER BY created_at DESC, id`).all<AdminConfig["keys"][number]>(),
-    hasFirecrawlKey(env as FirecrawlEnv),
+    listFirecrawlKeySummaries(env as FirecrawlEnv),
     env.DB.prepare(`SELECT COUNT(*) AS totalRequests,
       SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS successRequests,
       COALESCE(AVG(latency_ms), 0) AS avgLatencyMs,
@@ -98,7 +98,8 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     providers: providerNames,
     combos: [...byModel.values()],
     keys: keys.results,
-    firecrawlConfigured,
+    firecrawlConfigured: firecrawlKeys.length > 0,
+    firecrawlKeys,
     usageSummary,
     recentLogs: logRows.results.map((row) => ({ ...row, streamed: row.streamed === 1 })),
     discoveredModels: discovered.models.map((item) => item.id),

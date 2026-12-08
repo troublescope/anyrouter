@@ -21,9 +21,16 @@ export interface StreamPacket {
 
 export type EventMapper = (event: EventSourceMessage) => StreamPacket | undefined;
 
+export interface ProviderModelsRequest {
+  url: string;
+  headers: HeadersInit;
+  method?: "GET" | "POST";
+  body?: string;
+}
+
 export interface ProviderAdapter {
   request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };
-  models?(apiKey: string): { url: string; headers: HeadersInit } | Promise<{ url: string; headers: HeadersInit }>; 
+  models?(apiKey: string): ProviderModelsRequest | Promise<ProviderModelsRequest>; 
   /**
    * Optional recovery for a rejected upstream response (non-blocking clone of its body).
    * Return true to retry the request once (e.g. FreePi concurrent-session lease reset).

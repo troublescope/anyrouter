@@ -39,7 +39,7 @@
       .join(" ");
   }
 
-  let chronological = $derived([...config.recentLogs].reverse());
+  let chronological = $derived(config.recentLogs.toReversed());
 
   // Sparkline series derived strictly from real recentLogs
   let reqSeries = $derived(chronological.map((_, idx) => idx + 1));

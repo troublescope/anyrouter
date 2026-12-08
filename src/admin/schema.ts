@@ -54,4 +54,7 @@ export const providerModelsSchema = z.union([
     })).max(2000),
   }),
 ]);
-export const firecrawlKeySchema = z.strictObject({ apiKey });
+export const firecrawlKeySchema = z.strictObject({
+  apiKey,
+  label: label.optional(),
+});

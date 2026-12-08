@@ -3,7 +3,7 @@
   import { Activity, Copy, Globe, KeyRound, Layers3, Search, Server } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
 
-  export type PageId = "dashboard" | "accounts" | "models" | "combos" | "keys" | "webfetch";
+  export type PageId = "dashboard" | "accounts" | "models" | "combos" | "keys" | "webfetch" | "skills" | "setup";
 
   interface CommandItem {
     id: string;
@@ -44,6 +44,8 @@
       { id: "page-combos", group: "Pages", title: "Model combos", meta: `${config?.combos.length ?? 0} aliases`, icon: "page", action: () => onNavigate("combos") },
       { id: "page-keys", group: "Pages", title: "Router keys", meta: `${config?.keys.length ?? 0} keys`, icon: "page", action: () => onNavigate("keys") },
       { id: "page-webfetch", group: "Pages", title: "WebFetch", meta: config?.firecrawlConfigured ? "Configured" : "Unconfigured", icon: "page", action: () => onNavigate("webfetch") },
+      { id: "page-skills", group: "Pages", title: "Skills", meta: "SKILL.md", icon: "page", action: () => onNavigate("skills") },
+      { id: "page-setup", group: "Pages", title: "Agent setup", meta: "Tools", icon: "page", action: () => onNavigate("setup") },
     ];
 
     const combos: CommandItem[] = (config?.combos ?? []).map((c) => ({

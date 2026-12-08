@@ -20,10 +20,24 @@
       if (dialogEl?.open) dialogEl.close();
     };
   });
+  const supportsClosedBy = typeof HTMLDialogElement !== "undefined" && "closedBy" in HTMLDialogElement.prototype;
+
+  function handleBackdropClick(event: MouseEvent) {
+    if (busy || supportsClosedBy || !dialogEl || event.target !== dialogEl) return;
+    const rect = dialogEl.getBoundingClientRect();
+    const inside =
+      rect.top <= event.clientY &&
+      event.clientY <= rect.top + rect.height &&
+      rect.left <= event.clientX &&
+      event.clientX <= rect.left + rect.width;
+    if (!inside) dialogEl.close();
+  }
 </script>
 
 <dialog
   bind:this={dialogEl}
+  closedby={busy ? "none" : "any"}
+  onclick={handleBackdropClick}
   onclose={onClose}
   oncancel={(e) => { if (busy) e.preventDefault(); }}
 >

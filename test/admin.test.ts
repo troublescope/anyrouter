@@ -240,4 +240,14 @@ describe("admin dashboard", () => {
     const rejected = await admin("/api/accounts", { method: "POST", body: { label: oversizedLabel, provider: "openai", apiKey: "sk-1" } });
     expect(rejected.status).toBe(413);
   });
+
+  it("serves /skills/anyrouter-webfetch/SKILL.md with the request origin only", async () => {
+    const res = await app.request("https://example.com/skills/anyrouter-webfetch/SKILL.md");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("text/markdown");
+    const body = await res.text();
+    expect(body).toContain("https://example.com/v1/webfetch");
+    expect(body).not.toContain("thekai");
+    expect(body).not.toContain("workers.dev");
+  });
 });

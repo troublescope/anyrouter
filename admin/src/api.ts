@@ -66,7 +66,18 @@ export interface AccountTestResult {
   error?: string;
 }
 
-export const saveFirecrawlKey = (apiKey: string) => request<{ configured: boolean }>("/settings/firecrawl", { method: "PUT", body: { apiKey } });
+export const saveFirecrawlKey = (apiKey: string, label?: string) =>
+  request<{ configured: boolean; count?: number }>("/settings/firecrawl", {
+    method: "PUT",
+    body: { apiKey, ...(label ? { label } : {}) },
+  });
+export const addFirecrawlKey = (label: string, apiKey: string) =>
+  request<{ id: string; count: number }>("/settings/firecrawl/keys", {
+    method: "POST",
+    body: { label, apiKey },
+  });
+export const deleteFirecrawlKey = (id: string) =>
+  request<void>(`/settings/firecrawl/keys/${encodeURIComponent(id)}`, { method: "DELETE" });
 export const clearFirecrawlKey = () => request<void>("/settings/firecrawl", { method: "DELETE" });
 export const testAccount = (id: string) => request<AccountTestResult>(`/accounts/${encodeURIComponent(id)}/test`, { method: "POST", body: {} });
 export interface ProviderModelSelection { id: string; enabled: boolean; custom: boolean }

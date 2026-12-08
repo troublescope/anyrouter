@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import {
     Activity,
+    BookOpen,
     GitBranch,
     Globe,
     KeyRound,
@@ -13,16 +14,19 @@
     Server,
     ShieldCheck,
     Sun,
+    Wrench,
   } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
   import { loadConfig, type AccountTestResult } from "./api";
   import { clearAdminCache, hydrateConfigFromCache, readAdminCache, writeAdminCache } from "./cache";
+  import AgentSetupPage from "./AgentSetupPage.svelte";
   import CommandPalette, { type PageId } from "./CommandPalette.svelte";
   import CombosPage from "./CombosPage.svelte";
   import Dashboard from "./Dashboard.svelte";
   import KeysPage from "./KeysPage.svelte";
   import ModelsPage from "./ModelsPage.svelte";
   import ProvidersPage from "./ProvidersPage.svelte";
+  import SkillsPage from "./SkillsPage.svelte";
   import WebFetchPage from "./WebFetchPage.svelte";
 
   const initialCache = readAdminCache();
@@ -142,6 +146,8 @@
     combos: ["Model combos", "Configure fallback aliases and upstream route priority"],
     keys: ["Router keys", "Issue and revoke Bearer keys for /v1 clients"],
     webfetch: ["WebFetch & Search", "Firecrawl API configuration for /v1/webfetch"],
+    skills: ["Skills", "Install or share AnyRouter agent skills"],
+    setup: ["Agent setup", "Configure coding tools to route through AnyRouter"],
   };
 </script>
 
@@ -201,6 +207,18 @@
           <button type="button" class={activePage === "webfetch" ? "active" : ""} onclick={() => { activePage = "webfetch"; }}>
             <span class="nav-left"><Globe size={16} strokeWidth={1.5} aria-hidden="true" /> WebFetch</span>
             <span class="nav-count">{config?.firecrawlConfigured ? "On" : "Off"}</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class={activePage === "skills" ? "active" : ""} onclick={() => { activePage = "skills"; }}>
+            <span class="nav-left"><BookOpen size={16} strokeWidth={1.5} aria-hidden="true" /> Skills</span>
+            <span class="nav-count">1</span>
+          </button>
+        </li>
+        <li>
+          <button type="button" class={activePage === "setup" ? "active" : ""} onclick={() => { activePage = "setup"; }}>
+            <span class="nav-left"><Wrench size={16} strokeWidth={1.5} aria-hidden="true" /> Agent setup</span>
+            <span class="nav-count">7</span>
           </button>
         </li>
       </ul>
@@ -281,6 +299,15 @@
         <KeysPage {config} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "webfetch"}
         <WebFetchPage {config} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+      {:else if activePage === "skills"}
+        <SkillsPage onNotify={showNotice} />
+      {:else if activePage === "setup"}
+        <AgentSetupPage
+          {config}
+          onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }}
+          onNavigateSkills={() => { activePage = "skills"; }}
+          onNotify={showNotice}
+        />
       {/if}
     {/if}
   </main>

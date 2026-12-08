@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-const DEFAULT_BASE_URL = "https://anyrouter.thekai.workers.dev/v1";
+const DEFAULT_BASE_URL = "https://your-anyrouter.example.com/v1";
 const MAX_OUTPUT_CHARS = 30_000;
 
 export default function (pi: ExtensionAPI) {

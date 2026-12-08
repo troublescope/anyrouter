@@ -70,12 +70,20 @@ export interface ProviderMetric {
   sampleCount: number;
 }
 
+export interface FirecrawlKeyEntry {
+  id: string;
+  label: string;
+  masked: string;
+  source: "encrypted" | "worker-secret";
+}
+
 export interface AdminConfig {
   accounts: ProviderAccount[];
   providers: string[];
   combos: Combo[];
   keys: RouterKey[];
   firecrawlConfigured: boolean;
+  firecrawlKeys?: FirecrawlKeyEntry[];
   usageSummary: UsageSummary;
   recentLogs: UsageLogEntry[];
   discoveredModels: string[];

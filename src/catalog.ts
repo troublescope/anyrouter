@@ -51,7 +51,15 @@ export function parseProviderModelMeta(payload: unknown): {
 } {
   if (!payload || typeof payload !== "object") return { ids: [], meta: {} };
   const record = payload as { data?: unknown; models?: unknown };
-  const items = Array.isArray(record.data) ? record.data : Array.isArray(record.models) ? record.models : [];
+  const items: unknown[] = Array.isArray(record.data)
+    ? record.data
+    : Array.isArray(record.models)
+      ? record.models
+      : record.models && typeof record.models === "object"
+        ? Object.entries(record.models as Record<string, unknown>).map(([id, val]) =>
+            val && typeof val === "object" ? { id, ...(val as Record<string, unknown>) } : { id },
+          )
+        : [];
   const ids: string[] = [];
   const meta: Record<string, Omit<CatalogModelMeta, "id">> = {};
   for (const item of items) {
@@ -136,10 +144,15 @@ async function fetchAccountModels(
     };
   }
 
-  const { url, headers } = await adapter.models(apiKey);
-  const method = "GET";
+  const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey);
   try {
-    const res = await fetch(url, { method, headers, signal: AbortSignal.timeout(5_000), redirect: "follow" });
+    const res = await fetch(url, {
+      method,
+      headers,
+      ...(reqBody !== undefined ? { body: reqBody } : {}),
+      signal: AbortSignal.timeout(5_000),
+      redirect: "follow",
+    });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       console.error(JSON.stringify({

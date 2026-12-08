@@ -5,6 +5,7 @@ import { chatSchema } from "./api/chat-schema";
 import { errorResponse } from "./api/errors";
 import { BodyLimitError, readJson } from "./api/json";
 import { FirecrawlError, firecrawlFetch, hasFirecrawlKey, webfetchSchema } from "./firecrawl";
+import { renderWebFetchSkill } from "./skills/webfetch";
 import type { FirecrawlEnv } from "./firecrawl";
 import { mcp } from "./mcp";
 import { routeChat } from "./router";
@@ -93,6 +94,11 @@ app.post("/v1/webfetch", async (c) => {
     if (error instanceof FirecrawlError) return errorResponse(error.status, error.code, error.message);
     return errorResponse(502, "firecrawl_upstream_error", "Firecrawl webfetch failed");
   }
+});
+
+app.get("/skills/anyrouter-webfetch/SKILL.md", (c) => {
+  const origin = new URL(c.req.url).origin;
+  return c.text(renderWebFetchSkill(origin), 200, { "Content-Type": "text/markdown; charset=utf-8" });
 });
 
 app.get("/admin/", protectAdmin, (c) => c.redirect("/admin", 308));
