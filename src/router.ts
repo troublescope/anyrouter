@@ -197,6 +197,8 @@ export async function routeChat(
 
     async function recordFailure(failure: UpstreamError, phase: "initial" | "stream") {
       console.warn(JSON.stringify({ message: "provider_attempt_failed", ...logFields, status: failure.status, phase }));
+      // Don't lock out client retries on transient 5xx when there is only one target to try.
+      if (orderedTargets.length === 1 && failure.status !== 429 && failure.status !== 401 && failure.status !== 403) return;
       const delay = cooldownMs(failure);
       if (!delay) return;
       const retryAt = Date.now() + delay;
