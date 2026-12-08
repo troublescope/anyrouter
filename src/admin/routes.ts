@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { ZodType } from "zod";
 import { errorResponse } from "../api/errors";
 import { BodyLimitError, readJson } from "../api/json";
-import { parseProviderModelIds } from "../catalog";
+import { invalidateAccountModelCache, parseProviderModelIds } from "../catalog";
 import { decryptCredential, encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
 import { FIRECRAWL_CREDENTIAL_ID } from "../firecrawl";
 import { adapters } from "../providers";
@@ -11,11 +11,12 @@ import { readProviderKeys } from "../storage";
 import { protectAdmin } from "./access";
 import type { RouterKey } from "./contracts";
 import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, antigravityPollSchema, providerModelsSchema, updateAccountSchema, updateComboSchema } from "./schema";
-import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
+import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, createPkcePair, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
 import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, writeCombo } from "./store";
 
 export const admin = new Hono<{ Bindings: Env }>();
 const maxBodyBytes = 16 * 1024;
+const maxModelsBodyBytes = 256 * 1024;
 
 class AdminError extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly param: string | null = null) {
@@ -23,12 +24,14 @@ class AdminError extends Error {
   }
 }
 
-async function parseBody<T>(request: Request, schema: ZodType<T>): Promise<T> {
+async function parseBody<T>(request: Request, schema: ZodType<T>, limitBytes = maxBodyBytes): Promise<T> {
   let value: unknown;
   try {
-    value = await readJson(request.body, maxBodyBytes);
+    value = await readJson(request.body, limitBytes);
   } catch (error) {
-    if (error instanceof BodyLimitError) throw new AdminError(413, "body_too_large", "Maximum admin request body is 16 KiB");
+    if (error instanceof BodyLimitError) {
+      throw new AdminError(413, "body_too_large", `Maximum admin request body is ${Math.round(limitBytes / 1024)} KiB`);
+    }
     throw new AdminError(400, "invalid_json", "Expected a JSON request body");
   }
   const result = schema.safeParse(value);
@@ -58,7 +61,7 @@ admin.get("/assets/:file", (c) => {
   if (!/^[A-Za-z0-9_-]+\.(?:js|css)$/.test(file)) return notFound("Asset not found");
   return c.env.ADMIN_ASSETS.fetch(`https://assets.local/assets/${file}`);
 });
-admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env)));
+admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env, { refreshModels: c.req.query("refresh") === "1" })));
 
 admin.post("/api/accounts", async (c) => {
   const { label, provider, enabled, apiKey } = await parseBody(c.req.raw, createAccountSchema);
@@ -78,23 +81,32 @@ admin.patch("/api/accounts/:id", async (c) => {
   const id = c.req.param("id");
   const { label, enabled, apiKey } = await parseBody(c.req.raw, updateAccountSchema);
   const db = c.env.DB;
+  const existing = await db.prepare("SELECT provider FROM provider_accounts WHERE id = ?").bind(id).first<{ provider: string }>();
+  if (!existing) return notFound("Provider account not found");
   const statements = [db.prepare(`UPDATE provider_accounts SET label = COALESCE(?, label), enabled = COALESCE(?, enabled)
     WHERE id = ?`).bind(label ?? null, enabled === undefined ? null : Number(enabled), id)];
   if (apiKey) statements.push(replaceCredential(db, id, await secureCredential(c.env, id, apiKey)));
   const [updated] = await db.batch(statements);
-  return updated?.meta.changes ? c.json({ id }) : notFound("Provider account not found");
+  if (updated?.meta.changes) {
+    await invalidateAccountModelCache(c.env, existing.provider, id);
+    return c.json({ id });
+  }
+  return notFound("Provider account not found");
 });
 
 admin.delete("/api/accounts/:id", async (c) => {
   const id = c.req.param("id");
   const db = c.env.DB;
+  const existing = await db.prepare("SELECT provider FROM provider_accounts WHERE id = ?").bind(id).first<{ provider: string }>();
+  if (!existing) return notFound("Provider account not found");
   const removed = await db.prepare(`DELETE FROM provider_accounts WHERE id = ? AND NOT EXISTS (
     SELECT 1 FROM model_routes WHERE account_id = ?
   )`).bind(id, id).run();
-  if (removed.meta.changes) return c.body(null, 204);
-  const exists = await db.prepare("SELECT id FROM provider_accounts WHERE id = ?").bind(id).first<string>("id");
-  return exists ? errorResponse(409, "account_in_use", "Remove this account from its combos before deleting it")
-    : notFound("Provider account not found");
+  if (removed.meta.changes) {
+    await invalidateAccountModelCache(c.env, existing.provider, id);
+    return c.body(null, 204);
+  }
+  return errorResponse(409, "account_in_use", "Remove this account from its combos before deleting it");
 });
 
 admin.post("/api/combos", async (c) => {
@@ -204,6 +216,7 @@ admin.post("/api/freepi/poll", async (c) => {
         replaceCredential(db, accountId, credential),
       ]);
       if (!updated?.meta.changes) return notFound("FreePi provider account not found");
+      await invalidateAccountModelCache(c.env, "freepi", accountId);
       return c.json({ status: "complete", accountId });
     }
     const id = crypto.randomUUID();
@@ -227,17 +240,36 @@ admin.post("/api/freepi/poll", async (c) => {
   return c.json({ status: "pending" });
 });
 
+admin.post("/api/antigravity/session", async (c) => {
+  const state = crypto.randomUUID();
+  const { verifier, challenge } = await createPkcePair();
+  await c.env.SEARCH_CACHE.put(`antigravity_oauth:${state}`, verifier, { expirationTtl: 600 }).catch(() => {});
+  const url = buildAntigravityAuthUrl(ANTIGRAVITY_REDIRECT_URI, state, challenge);
+  return c.json({ url, state });
+});
+
 admin.get("/api/antigravity/login", async (c) => {
   return c.redirect(buildAntigravityAuthUrl(ANTIGRAVITY_REDIRECT_URI, crypto.randomUUID()));
 });
 
 admin.post("/api/antigravity/poll", async (c) => {
-  const { code, accountId, label, enabled } = await parseBody(c.req.raw, antigravityPollSchema);
+  const { code, state, accountId, label, enabled } = await parseBody(c.req.raw, antigravityPollSchema);
+  let codeVerifier: string | undefined;
+  if (state) {
+    const stored = await c.env.SEARCH_CACHE.get(`antigravity_oauth:${state}`).catch(() => null);
+    if (!stored) {
+      return errorResponse(400, "invalid_oauth_state", "OAuth session expired or state is invalid. Generate a new sign-in link.");
+    }
+    codeVerifier = stored;
+  }
   let tokens;
   try {
-    tokens = await exchangeAntigravityCode(code, ANTIGRAVITY_REDIRECT_URI);
+    tokens = await exchangeAntigravityCode(code, ANTIGRAVITY_REDIRECT_URI, codeVerifier);
   } catch (error) {
-    throw new AdminError(502, "antigravity_upstream_error", `Could not exchange Antigravity code: ${error instanceof Error ? error.message : "network error"}`);
+    throw new AdminError(502, "antigravity_upstream_error", `Token exchange failed: ${error instanceof Error ? error.message : "network error"}`);
+  }
+  if (state) {
+    await c.env.SEARCH_CACHE.delete(`antigravity_oauth:${state}`).catch(() => {});
   }
   const discovered: { email?: string; projectId?: string } = await discoverAntigravityAccount(tokens.accessToken).catch(() => ({}));
   const bundle = JSON.stringify({
@@ -256,7 +288,8 @@ admin.post("/api/antigravity/poll", async (c) => {
       replaceCredential(db, accountId, credential),
     ]);
     if (!updated?.meta.changes) return notFound("Antigravity provider account not found");
-    return c.json({ status: "complete", accountId });
+    await invalidateAccountModelCache(c.env, "antigravity", accountId);
+    return c.json({ status: "complete", accountId, ...(discovered.email ? { email: discovered.email } : {}) });
   }
   const id = crypto.randomUUID();
   const credential = await secureCredential(c.env, id, bundle);
@@ -265,7 +298,7 @@ admin.post("/api/antigravity/poll", async (c) => {
       .bind(id, finalLabel, id, Number(enabled)),
     replaceCredential(db, id, credential),
   ]);
-  return c.json({ status: "complete", accountId: id }, 201);
+  return c.json({ status: "complete", accountId: id, ...(discovered.email ? { email: discovered.email } : {}) }, 201);
 });
 
 admin.put("/api/settings/firecrawl", async (c) => {
@@ -305,6 +338,9 @@ async function loadAccountKey(env: Env, id: string, row: { secret_ref: string; i
 admin.get("/api/accounts/:id/models", async (c) => {
   const { id, row } = await loadAccountRow(c);
   if (!row) return notFound("Provider account not found");
+  if (c.req.query("refresh") === "1") {
+    await invalidateAccountModelCache(c.env, row.provider, id);
+  }
   const { results: saved } = await c.env.DB.prepare("SELECT model_id, enabled FROM provider_models WHERE account_id = ? ORDER BY model_id")
     .bind(id).all<{ model_id: string; enabled: number }>();
   const savedMap = new Map(saved.map((r) => [r.model_id, r.enabled === 1]));
@@ -331,20 +367,113 @@ admin.get("/api/accounts/:id/models", async (c) => {
   return c.json({ models, configured, catalogOk });
 });
 
+const D1_ROWS_PER_STATEMENT = 25;
+const D1_STATEMENTS_PER_BATCH = 20;
+
+async function upsertProviderModelsBatch(
+  db: D1Database,
+  accountId: string,
+  entries: readonly [string, boolean][],
+): Promise<void> {
+  if (!entries.length) return;
+  const statements: D1PreparedStatement[] = [];
+  for (let i = 0; i < entries.length; i += D1_ROWS_PER_STATEMENT) {
+    const slice = entries.slice(i, i + D1_ROWS_PER_STATEMENT);
+    const placeholders = slice.map(() => "(?, ?, ?)").join(", ");
+    const params: (string | number)[] = [];
+    for (const [modelId, enabled] of slice) {
+      params.push(accountId, modelId, Number(enabled));
+    }
+    statements.push(
+      db.prepare(`INSERT INTO provider_models (account_id, model_id, enabled) VALUES ${placeholders}
+        ON CONFLICT(account_id, model_id) DO UPDATE SET enabled = excluded.enabled`).bind(...params),
+    );
+  }
+  for (let i = 0; i < statements.length; i += D1_STATEMENTS_PER_BATCH) {
+    await db.batch(statements.slice(i, i + D1_STATEMENTS_PER_BATCH));
+  }
+}
+
 admin.put("/api/accounts/:id/models", async (c) => {
   const id = c.req.param("id");
-  const { models } = await parseBody(c.req.raw, providerModelsSchema);
-  const exists = await c.env.DB.prepare("SELECT id FROM provider_accounts WHERE id = ?").bind(id).first<string>("id");
-  if (!exists) return notFound("Provider account not found");
-  const unique = [...new Map(models.map((m) => [m.id, m.enabled])).entries()];
-  const statements = [c.env.DB.prepare("DELETE FROM provider_models WHERE account_id = ?").bind(id)];
-  for (const [modelId, enabled] of unique) {
-    statements.push(c.env.DB.prepare("INSERT INTO provider_models (account_id, model_id, enabled) VALUES (?, ?, ?)")
-      .bind(id, modelId, Number(enabled)));
+  const body = await parseBody(c.req.raw, providerModelsSchema, maxModelsBodyBytes);
+  const { row } = await loadAccountRow(c);
+  if (!row) return notFound("Provider account not found");
+
+  const db = c.env.DB;
+  if ("models" in body) {
+    const unique = [...new Map(body.models.map((m) => [m.id, m.enabled])).entries()];
+    await db.prepare("DELETE FROM provider_models WHERE account_id = ?").bind(id).run();
+    await upsertProviderModelsBatch(db, id, unique);
+    await invalidateAccountModelCache(c.env, row.provider, id);
+    return c.json({ ok: true, count: unique.length, enabledCount: unique.filter(([, e]) => e).length });
   }
-  await c.env.DB.batch(statements);
-  return c.json({ ok: true, count: unique.length, enabledCount: unique.filter(([, e]) => e).length });
+
+  const enableSet = new Set(body.enable);
+  const disableSet = new Set(body.disable);
+  const { results: existingRows } = await db.prepare("SELECT model_id, enabled FROM provider_models WHERE account_id = ?")
+    .bind(id).all<{ model_id: string; enabled: number }>();
+
+  const updates = new Map<string, boolean>();
+  if (existingRows.length === 0 && disableSet.size > 0) {
+    // First-time configuration with disabled models: preserve other catalog models as enabled.
+    const cached = await c.env.SEARCH_CACHE.get<{ ids?: unknown }>(`catalog:v2:${row.provider}:${id}`, "json").catch(() => null);
+    let catalogIds = Array.isArray(cached?.ids) ? cached.ids.filter((x): x is string => typeof x === "string") : [];
+    if (!catalogIds.length) {
+      const adapter = adapters[row.provider];
+      const apiKey = await loadAccountKey(c.env, id, row);
+      if (adapter?.models && apiKey) {
+        try {
+          const { url, headers } = await adapter.models(apiKey);
+          const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
+          if (res.ok) catalogIds = parseProviderModelIds(await res.json().catch(() => ({})));
+        } catch { /* fallback to explicit changes */ }
+      }
+    }
+    for (const modelId of catalogIds) {
+      updates.set(modelId, !disableSet.has(modelId));
+    }
+  }
+
+  for (const modelId of enableSet) updates.set(modelId, true);
+  for (const modelId of disableSet) updates.set(modelId, false);
+
+  await upsertProviderModelsBatch(db, id, [...updates.entries()]);
+  await invalidateAccountModelCache(c.env, row.provider, id);
+
+  const stats = await db.prepare(
+    "SELECT COUNT(*) AS count, COALESCE(SUM(enabled), 0) AS enabledCount FROM provider_models WHERE account_id = ?",
+  ).bind(id).first<{ count: number; enabledCount: number }>();
+  return c.json({ ok: true, count: stats?.count ?? updates.size, enabledCount: stats?.enabledCount ?? 0 });
 });
+
+function sanitizeErrorText(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 300);
+}
+
+function extractUpstreamErrorMessage(status: number, bodyText: string): string {
+  const sanitized = sanitizeErrorText(bodyText);
+  if (!sanitized) return `HTTP ${status}`;
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: { message?: unknown } | string; message?: unknown };
+    const msg = typeof parsed.error === "object" && parsed.error && typeof parsed.error.message === "string"
+      ? parsed.error.message
+      : typeof parsed.error === "string"
+        ? parsed.error
+        : typeof parsed.message === "string"
+          ? parsed.message
+          : null;
+    if (msg) return `HTTP ${status}: ${sanitizeErrorText(msg)}`;
+  } catch {
+    // Plain text / HTML error body (e.g. Google 404 page)
+  }
+  return `HTTP ${status}: ${sanitized}`;
+}
 
 admin.post("/api/accounts/:id/test", async (c) => {
   const id = c.req.param("id");
@@ -364,20 +493,45 @@ admin.post("/api/accounts/:id/test", async (c) => {
   const adapter = adapters[row.provider];
   if (!adapter?.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
   const { url, headers } = await adapter.models(apiKey);
+  const method = "GET";
   const startedAt = Date.now();
   try {
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
+    const res = await fetch(url, { method, headers, signal: AbortSignal.timeout(10_000), redirect: "follow" });
     const latencyMs = Date.now() - startedAt;
-    if (!res.ok) return c.json({ ok: false, status: res.status, latencyMs, modelCount: 0, error: `HTTP ${res.status}` });
+    if (!res.ok) {
+      const rawBody = await res.text().catch(() => "");
+      const errorMsg = extractUpstreamErrorMessage(res.status, rawBody);
+      console.error(JSON.stringify({
+        message: "provider_test_failed",
+        provider: row.provider,
+        accountId: id,
+        method,
+        url,
+        modelId: null,
+        status: res.status,
+        body: sanitizeErrorText(rawBody),
+      }));
+      return c.json({ ok: false, status: res.status, latencyMs, modelCount: 0, error: errorMsg });
+    }
     const ids = parseProviderModelIds(await res.json().catch(() => ({})));
     return c.json({ ok: true, status: res.status, latencyMs, modelCount: ids.length });
   } catch (error) {
+    const detail = error instanceof Error ? error.message : "Connection failed";
+    console.error(JSON.stringify({
+      message: "provider_test_exception",
+      provider: row.provider,
+      accountId: id,
+      method,
+      url,
+      modelId: null,
+      detail: sanitizeErrorText(detail),
+    }));
     return c.json({
       ok: false,
       status: 502,
       latencyMs: Date.now() - startedAt,
       modelCount: 0,
-      error: error instanceof Error ? error.message : "Connection failed",
+      error: sanitizeErrorText(detail),
     });
   }
 });

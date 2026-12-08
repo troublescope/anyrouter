@@ -3,24 +3,32 @@ import type { ChatRequest } from "../api/chat-schema";
 import { checkPayloadError, isRecord, UpstreamError } from "./types";
 import type { EventMapper, ProviderAdapter, ProviderCall } from "./types";
 
-type TextBlock = { type: "text"; text: string };
-type ToolUse = { type: "tool_use"; id: string; name: string; input: Record<string, unknown> };
-type ToolResult = { type: "tool_result"; tool_use_id: string; content: TextBlock[] };
+type CacheControl = Record<string, unknown>;
+type TextBlock = { type: "text"; text: string; cache_control?: CacheControl };
+type ToolUse = { type: "tool_use"; id: string; name: string; input: Record<string, unknown>; cache_control?: CacheControl };
+type ToolResult = { type: "tool_result"; tool_use_id: string; content: TextBlock[]; cache_control?: CacheControl };
 type AnthropicMessage = { role: "user" | "assistant"; content: (TextBlock | ToolUse | ToolResult)[] };
 
-function textBlocks(content: string | TextBlock[] | null | undefined): TextBlock[] {
-  const blocks: TextBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : content ?? [];
-  return blocks.filter((block) => block.text !== "");
+function textBlocks(content: string | TextBlock[] | null | undefined, messageCacheControl?: CacheControl): TextBlock[] {
+  const blocks: TextBlock[] = typeof content === "string"
+    ? [{ type: "text", text: content, ...(messageCacheControl ? { cache_control: messageCacheControl } : {}) }]
+    : (content ?? []).map((b) => ({ type: "text" as const, text: b.text, ...(b.cache_control ? { cache_control: b.cache_control } : {}) }));
+  const filtered = blocks.filter((block) => block.text !== "");
+  if (messageCacheControl && filtered.length && !filtered[filtered.length - 1]!.cache_control) {
+    filtered[filtered.length - 1] = { ...filtered[filtered.length - 1]!, cache_control: messageCacheControl };
+  }
+  return filtered;
 }
 
 function convertMessages(input: ChatRequest) {
   const system: TextBlock[] = [];
   const messages: AnthropicMessage[] = [];
   for (const message of input.messages) {
+    const msgCache = message.cache_control as CacheControl | undefined;
     if (message.role === "system" || message.role === "developer") {
       // The Messages API's top-level system prompt cannot preserve the position of late instructions.
       if (messages.length) throw new UpstreamError(400);
-      system.push(...textBlocks(message.content));
+      system.push(...textBlocks(message.content, msgCache));
       continue;
     }
 
@@ -31,12 +39,19 @@ function convertMessages(input: ChatRequest) {
       messages.push(current);
     }
     if (message.role === "tool") {
-      current.content.push({ type: "tool_result", tool_use_id: message.tool_call_id, content: textBlocks(message.content) });
+      current.content.push({
+        type: "tool_result",
+        tool_use_id: message.tool_call_id,
+        content: textBlocks(message.content),
+        ...(msgCache ? { cache_control: msgCache } : {}),
+      });
     } else {
-      current.content.push(...textBlocks(message.content));
+      const hasToolCalls = message.role === "assistant" && Boolean(message.tool_calls?.length);
+      current.content.push(...textBlocks(message.content, hasToolCalls ? undefined : msgCache));
       if (message.role === "assistant") {
         current.content.push(...textBlocks(message.refusal));
-        for (const call of message.tool_calls ?? []) {
+        const calls = message.tool_calls ?? [];
+        for (const [idx, call] of calls.entries()) {
           let args: unknown;
           try {
             args = JSON.parse(call.function.arguments);
@@ -44,7 +59,14 @@ function convertMessages(input: ChatRequest) {
             throw new UpstreamError(400);
           }
           if (!isRecord(args)) throw new UpstreamError(400);
-          current.content.push({ type: "tool_use", id: call.id, name: call.function.name, input: args });
+          const isLast = idx === calls.length - 1;
+          current.content.push({
+            type: "tool_use",
+            id: call.id,
+            name: call.function.name,
+            input: args,
+            ...(isLast && msgCache ? { cache_control: msgCache } : {}),
+          });
         }
       }
     }
@@ -60,10 +82,17 @@ function convertTools({ tools, tool_choice: choice, parallel_tool_calls: paralle
     ? { type: "tool", name: choice.function.name, disable_parallel_tool_use }
     : { type: choice === "required" ? "any" : "auto", disable_parallel_tool_use };
   return {
-    tools: tools.map(({ function: fn }) => {
+    tools: tools.map(({ function: fn, cache_control }) => {
       const input_schema = fn.parameters ?? { type: "object", properties: {} };
       if (input_schema.type !== "object") throw new UpstreamError(400);
-      return { name: fn.name, description: fn.description, input_schema, strict: fn.strict ?? undefined };
+      const cc = cache_control ?? fn.cache_control;
+      return {
+        name: fn.name,
+        description: fn.description,
+        input_schema,
+        strict: fn.strict ?? undefined,
+        ...(cc ? { cache_control: cc } : {}),
+      };
     }),
     tool_choice,
   };
@@ -99,11 +128,15 @@ type AnthropicUsage = z.infer<typeof usageSchema>;
 function tokenUsage(usage: AnthropicUsage) {
   const prompt_tokens = usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
   const completion_tokens = usage.output_tokens;
+  const hasCacheDetails = usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null;
   return {
     prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens,
-    ...(usage.cache_read_input_tokens == null ? {} : {
-      prompt_tokens_details: { cached_tokens: usage.cache_read_input_tokens },
-    }),
+    ...(hasCacheDetails ? {
+      prompt_tokens_details: {
+        ...(usage.cache_read_input_tokens != null ? { cached_tokens: usage.cache_read_input_tokens } : {}),
+        ...(usage.cache_creation_input_tokens != null ? { cache_creation_input_tokens: usage.cache_creation_input_tokens } : {}),
+      },
+    } : {}),
   };
 }
 

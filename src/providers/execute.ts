@@ -37,6 +37,17 @@ export async function executeProvider(
     if (!response.ok) {
       // Provider-specific self-recovery (e.g. FreePi session lease): release, then retry once.
       const errorBody = await response.clone().text().catch(() => null);
+      console.error(JSON.stringify({
+        message: "upstream_execute_failed",
+        method: "POST",
+        url: upstream.url,
+        modelId: call.upstreamModel,
+        status: response.status,
+        body: (errorBody ?? "")
+          .replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]")
+          .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]")
+          .slice(0, 300),
+      }));
       const retry = adapter.recover
         ? await adapter.recover(call, apiKey, response.status, errorBody).catch(() => false)
         : false;

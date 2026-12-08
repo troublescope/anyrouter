@@ -1,5 +1,5 @@
 import type { AdminConfig, Combo, ProviderAccount, UsageLogEntry, UsageSummary } from "./contracts";
-import { discoverPrefixedModels } from "../catalog";
+import { discoverPrefixedModelsWithMeta } from "../catalog";
 import type { EncryptedCredential } from "../credentials";
 import { FIRECRAWL_SETTING_KEY, hasFirecrawlKey } from "../firecrawl";
 import type { FirecrawlEnv } from "../firecrawl";
@@ -14,8 +14,8 @@ type AccountRow = Omit<ProviderAccount, "enabled" | "credentialSource"> & {
 
 export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt`;
 
-export async function listAdminConfig(env: Env): Promise<AdminConfig> {
-  const [accounts, combos, routes, keys, firecrawlConfigured, summaryRow, logRows, discovered] = await Promise.all([
+export async function listAdminConfig(env: Env, options: { refreshModels?: boolean } = {}): Promise<AdminConfig> {
+  const [accounts, combos, routes, keys, firecrawlConfigured, summaryRow, logRows, discovered, metricRows] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
       k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
@@ -30,10 +30,15 @@ export async function listAdminConfig(env: Env): Promise<AdminConfig> {
       COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0) AS totalTokens,
       COALESCE(SUM(COALESCE(cached_tokens, 0)), 0) AS cachedTokens,
       COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) AS promptTokens,
-      COALESCE(SUM(COALESCE(cost_usd_micros, 0)), 0) AS totalCostUsdMicros
+      COALESCE(SUM(COALESCE(cost_usd_micros, 0)), 0) AS totalCostUsdMicros,
+      COALESCE(SUM(CASE WHEN COALESCE(cached_tokens, 0) > 0 THEN ROUND(
+        cached_tokens
+        * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%claude%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%haiku%' THEN 0.90 ELSE 0.75 END)
+        * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%:free' THEN 0 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4.5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o1%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o3%' THEN 15 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4o%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%pro%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%5.4%' THEN 3 ELSE 0.15 END)
+      ) ELSE 0 END), 0) AS cacheSavingsUsdMicros
       FROM usage_logs`).first<{
       totalRequests: number; successRequests: number | null; avgLatencyMs: number;
-      totalTokens: number; cachedTokens: number; promptTokens: number; totalCostUsdMicros: number;
+      totalTokens: number; cachedTokens: number; promptTokens: number; totalCostUsdMicros: number; cacheSavingsUsdMicros: number;
     }>().catch(() => null),
     env.DB.prepare(`SELECT request_id AS requestId, requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
       http_status AS httpStatus, error_code AS errorCode, streamed, latency_ms AS latencyMs,
@@ -41,7 +46,14 @@ export async function listAdminConfig(env: Env): Promise<AdminConfig> {
       cost_usd_micros AS costUsdMicros, created_at AS createdAt
       FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>()
       .catch(() => ({ results: [] })),
-    discoverPrefixedModels(env).catch(() => []),
+    discoverPrefixedModelsWithMeta(env, { forceRefresh: options.refreshModels }).catch(() => ({ models: [], staleProviders: [], modelMetadata: {} })),
+    env.DB.prepare(`SELECT account_id AS accountId,
+      ROUND(AVG(latency_ms)) AS avgLatencyMs,
+      SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS successRate,
+      COUNT(*) AS sampleCount
+      FROM usage_logs WHERE account_id IS NOT NULL GROUP BY account_id`)
+      .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>()
+      .catch(() => ({ results: [] })),
   ]);
   const cooldowns = await Promise.all(accounts.results.map(async ({ id }) => {
     try {
@@ -66,7 +78,16 @@ export async function listAdminConfig(env: Env): Promise<AdminConfig> {
     cachedTokens: summaryRow?.cachedTokens ?? 0,
     promptTokens: summaryRow?.promptTokens ?? 0,
     totalCostUsdMicros: summaryRow?.totalCostUsdMicros ?? 0,
+    cacheSavingsUsdMicros: summaryRow?.cacheSavingsUsdMicros ?? 0,
   };
+  const providerMetrics: AdminConfig["providerMetrics"] = {};
+  for (const m of metricRows.results) {
+    providerMetrics[m.accountId] = {
+      avgLatencyMs: Math.round(m.avgLatencyMs ?? 0),
+      successRate: m.successRate ?? 1,
+      sampleCount: m.sampleCount ?? 0,
+    };
+  }
   return {
     accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted }, index) => ({
       id, label, provider, enabled: enabled === 1,
@@ -80,7 +101,10 @@ export async function listAdminConfig(env: Env): Promise<AdminConfig> {
     firecrawlConfigured,
     usageSummary,
     recentLogs: logRows.results.map((row) => ({ ...row, streamed: row.streamed === 1 })),
-    discoveredModels: discovered.map((item) => item.id),
+    discoveredModels: discovered.models.map((item) => item.id),
+    staleProviders: discovered.staleProviders,
+    modelMetadata: discovered.modelMetadata,
+    providerMetrics,
   };
 }
 

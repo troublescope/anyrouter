@@ -1,4 +1,5 @@
 import type { AdminConfig, CreatedRouterKey } from "../../src/admin/contracts";
+import { clearAdminCache } from "./cache";
 
 async function request<T>(path: string, { body, ...options }: { method?: string; body?: object; signal?: AbortSignal } = {}): Promise<T> {
   let response: Response;
@@ -13,6 +14,9 @@ async function request<T>(path: string, { body, ...options }: { method?: string;
     if (options.signal?.aborted) throw error;
     throw new Error("Could not reach the admin API. If your Access session expired, reload this page and sign in again.");
   }
+  if (response.status === 401) {
+    clearAdminCache();
+  }
   if (!response.ok) {
     const data: { error?: { message?: string; param?: string } } | null = await response.json().catch(() => null);
     const message = data?.error?.message ?? `Admin request failed (${response.status})`;
@@ -21,7 +25,8 @@ async function request<T>(path: string, { body, ...options }: { method?: string;
   return response.status === 204 ? undefined as T : response.json();
 }
 
-export const loadConfig = (signal?: AbortSignal) => request<AdminConfig>("/config", { signal });
+export const loadConfig = (signal?: AbortSignal, options?: { refresh?: boolean }) =>
+  request<AdminConfig>(`/config${options?.refresh ? "?refresh=1" : ""}`, { signal });
 export const saveAccount = (id: string | undefined, body: object) => request<{ id: string }>(
   id ? `/accounts/${encodeURIComponent(id)}` : "/accounts", { method: id ? "PATCH" : "POST", body },
 );
@@ -42,10 +47,17 @@ export type FreePiPollResult =
   | { status: "pending" }
   | { status: "slow_down"; interval?: number };
 
+export interface AntigravitySession {
+  url: string;
+  state: string;
+}
+
 export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
 export const startFreePiAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST", body: {} });
 export const pollFreePiAuth = (body: object, signal?: AbortSignal) => request<FreePiPollResult>("/freepi/poll", { method: "POST", body, signal });
-export const pollAntigravityAuth = (body: object, signal?: AbortSignal) => request<{ status: "complete"; accountId: string }>("/antigravity/poll", { method: "POST", body, signal });
+export const startAntigravitySession = () => request<AntigravitySession>("/antigravity/session", { method: "POST", body: {} });
+export const pollAntigravityAuth = (body: object, signal?: AbortSignal) =>
+  request<{ status: "complete"; accountId: string; email?: string }>("/antigravity/poll", { method: "POST", body, signal });
 export interface AccountTestResult {
   ok: boolean;
   status: number;
@@ -58,9 +70,13 @@ export const saveFirecrawlKey = (apiKey: string) => request<{ configured: boolea
 export const clearFirecrawlKey = () => request<void>("/settings/firecrawl", { method: "DELETE" });
 export const testAccount = (id: string) => request<AccountTestResult>(`/accounts/${encodeURIComponent(id)}/test`, { method: "POST", body: {} });
 export interface ProviderModelSelection { id: string; enabled: boolean; custom: boolean }
-export const fetchAccountModels = (id: string, signal?: AbortSignal) =>
-  request<{ models: ProviderModelSelection[]; configured: boolean; catalogOk: boolean }>(`/accounts/${encodeURIComponent(id)}/models`, { signal });
-export const saveAccountModels = (id: string, models: { id: string; enabled: boolean }[]) =>
-  request<{ ok: boolean; count: number; enabledCount: number }>(`/accounts/${encodeURIComponent(id)}/models`, { method: "PUT", body: { models } });
+export const fetchAccountModels = (id: string, signal?: AbortSignal, options?: { refresh?: boolean }) =>
+  request<{ models: ProviderModelSelection[]; configured: boolean; catalogOk: boolean }>(
+    `/accounts/${encodeURIComponent(id)}/models${options?.refresh ? "?refresh=1" : ""}`,
+    { signal },
+  );
+export type SaveAccountModelsPayload = { enable: string[]; disable: string[] } | { models: { id: string; enabled: boolean }[] };
+export const saveAccountModels = (id: string, payload: SaveAccountModelsPayload) =>
+  request<{ ok: boolean; count: number; enabledCount: number }>(`/accounts/${encodeURIComponent(id)}/models`, { method: "PUT", body: payload });
 export const resetAccountCooldown = (id: string) => request<{ ok: boolean }>(`/accounts/${encodeURIComponent(id)}/reset-cooldown`, { method: "POST", body: {} });
 export const remove = (resource: "accounts" | "combos" | "keys", id: string) => request<void>(`/${resource}/${encodeURIComponent(id)}`, { method: "DELETE" });

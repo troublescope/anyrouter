@@ -5,7 +5,23 @@ import type { ProviderName } from "./providers/types";
 import { readProviderKeys } from "./storage";
 import type { RouteTarget } from "./storage";
 
-const CATALOG_TTL_SECONDS = 300;
+const CATALOG_FRESH_TTL_MS = 60 * 60 * 1000; // 1 hour fresh cache
+const CATALOG_KV_TTL_SECONDS = 7 * 24 * 60 * 60; // Keep stale fallback in KV for 7 days
+
+export interface CatalogModelMeta {
+  id: string;
+  contextLength?: number;
+  promptPricePerM?: number;
+  completionPricePerM?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+}
+
+interface CachedCatalogEntry {
+  ids: string[];
+  meta?: Record<string, Omit<CatalogModelMeta, "id">>;
+  fetchedAt: number;
+}
 
 interface AccountCredentialRow {
   account_id: string;
@@ -22,18 +38,65 @@ export interface ListedModel {
   owned_by: string;
 }
 
-export function parseProviderModelIds(payload: unknown): string[] {
-  if (!payload || typeof payload !== "object") return [];
+function toPricePerM(raw: unknown): number | undefined {
+  const num = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : NaN;
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  // OpenRouter pricing is USD per token (e.g. "0.00000015"); convert to USD per 1M tokens.
+  return Math.round(num * 1_000_000 * 10000) / 10000;
+}
+
+export function parseProviderModelMeta(payload: unknown): {
+  ids: string[];
+  meta: Record<string, Omit<CatalogModelMeta, "id">>;
+} {
+  if (!payload || typeof payload !== "object") return { ids: [], meta: {} };
   const record = payload as { data?: unknown; models?: unknown };
   const items = Array.isArray(record.data) ? record.data : Array.isArray(record.models) ? record.models : [];
   const ids: string[] = [];
+  const meta: Record<string, Omit<CatalogModelMeta, "id">> = {};
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
-    const entry = item as { id?: unknown; unavailable?: unknown };
+    const entry = item as Record<string, unknown>;
     if (entry.unavailable === true) continue;
-    if (typeof entry.id === "string" && entry.id.trim()) ids.push(entry.id.trim());
+    if (typeof entry.id !== "string" || !entry.id.trim()) continue;
+    const id = entry.id.trim();
+    ids.push(id);
+
+    const ctx = typeof entry.context_length === "number" && entry.context_length > 0
+      ? entry.context_length
+      : typeof entry.context_window === "number" && entry.context_window > 0
+        ? entry.context_window
+        : undefined;
+    const pricing = entry.pricing && typeof entry.pricing === "object" ? (entry.pricing as Record<string, unknown>) : undefined;
+    const promptPricePerM = pricing ? toPricePerM(pricing.prompt) : undefined;
+    const completionPricePerM = pricing ? toPricePerM(pricing.completion) : undefined;
+    const supportedParams = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : undefined;
+    const supportsTools = supportedParams ? supportedParams.includes("tools") : undefined;
+    const arch = entry.architecture && typeof entry.architecture === "object" ? (entry.architecture as Record<string, unknown>) : undefined;
+    const inputMods = Array.isArray(arch?.input_modalities) ? arch.input_modalities : undefined;
+    const supportsVision = inputMods ? inputMods.includes("image") : undefined;
+
+    if (
+      ctx !== undefined ||
+      promptPricePerM !== undefined ||
+      completionPricePerM !== undefined ||
+      supportsTools !== undefined ||
+      supportsVision !== undefined
+    ) {
+      meta[id] = {
+        ...(ctx !== undefined ? { contextLength: ctx } : {}),
+        ...(promptPricePerM !== undefined ? { promptPricePerM } : {}),
+        ...(completionPricePerM !== undefined ? { completionPricePerM } : {}),
+        ...(supportsTools !== undefined ? { supportsTools } : {}),
+        ...(supportsVision !== undefined ? { supportsVision } : {}),
+      };
+    }
   }
-  return ids;
+  return { ids, meta };
+}
+
+export function parseProviderModelIds(payload: unknown): string[] {
+  return parseProviderModelMeta(payload).ids;
 }
 
 /**
@@ -48,40 +111,96 @@ async function filterSelectedModels(db: D1Database, accountId: string, ids: stri
   return ids.filter((id) => enabled.has(id));
 }
 
-async function fetchAccountModels(env: Env, row: AccountCredentialRow, apiKey: string): Promise<string[]> {
+export async function invalidateAccountModelCache(env: Env, provider: string, accountId: string): Promise<void> {
+  await Promise.all([
+    env.SEARCH_CACHE.delete(`catalog:v2:${provider}:${accountId}`).catch(() => {}),
+    env.SEARCH_CACHE.delete(`catalog:v1:${provider}:${accountId}`).catch(() => {}),
+  ]);
+}
+
+async function fetchAccountModels(
+  env: Env,
+  row: AccountCredentialRow,
+  apiKey: string,
+  forceRefresh = false,
+): Promise<{ ids: string[]; meta: Record<string, Omit<CatalogModelMeta, "id">>; stale: boolean }> {
   const adapter = adapters[row.provider];
-  if (!adapter?.models) return [];
-  const cacheKey = `catalog:v1:${row.provider}:${row.account_id}`;
-  const cached = await env.SEARCH_CACHE.get<string[]>(cacheKey, "json").catch(() => null);
-  if (Array.isArray(cached)) return filterSelectedModels(env.DB, row.account_id, cached);
+  if (!adapter?.models) return { ids: [], meta: {}, stale: false };
+  const cacheKey = `catalog:v2:${row.provider}:${row.account_id}`;
+  const cached = await env.SEARCH_CACHE.get<CachedCatalogEntry>(cacheKey, "json").catch(() => null);
+  if (!forceRefresh && cached && Array.isArray(cached.ids) && Date.now() - cached.fetchedAt < CATALOG_FRESH_TTL_MS) {
+    return {
+      ids: await filterSelectedModels(env.DB, row.account_id, cached.ids),
+      meta: cached.meta ?? {},
+      stale: false,
+    };
+  }
 
   const { url, headers } = await adapter.models(apiKey);
+  const method = "GET";
   try {
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(5_000), redirect: "follow" });
-    if (!res.ok) return [];
+    const res = await fetch(url, { method, headers, signal: AbortSignal.timeout(5_000), redirect: "follow" });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      console.error(JSON.stringify({
+        message: "provider_models_failed",
+        provider: row.provider,
+        accountId: row.account_id,
+        method,
+        url,
+        modelId: null,
+        status: res.status,
+        body: body.replace(/Bearer\s+[A-Za-z0-9._\-+/=]+/gi, "Bearer [REDACTED]").replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]").slice(0, 300),
+      }));
+      if (cached && Array.isArray(cached.ids)) {
+        return {
+          ids: await filterSelectedModels(env.DB, row.account_id, cached.ids),
+          meta: cached.meta ?? {},
+          stale: true,
+        };
+      }
+      return { ids: [], meta: {}, stale: false };
+    }
     const payload: unknown = await res.json();
     // /client-version also carries the current CLI version and cost arm FreePi requests must echo.
     if (row.provider === "freepi") noteFreePiClientVersion(payload, apiKey);
-    const ids = parseProviderModelIds(payload);
+    const { ids, meta } = parseProviderModelMeta(payload);
     if (ids.length) {
-      await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(ids), { expirationTtl: CATALOG_TTL_SECONDS }).catch(() => {});
+      const entry: CachedCatalogEntry = { ids, meta, fetchedAt: Date.now() };
+      await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(entry), { expirationTtl: CATALOG_KV_TTL_SECONDS }).catch(() => {});
     }
-    return filterSelectedModels(env.DB, row.account_id, ids);
+    return { ids: await filterSelectedModels(env.DB, row.account_id, ids), meta, stale: false };
   } catch {
-    return [];
+    if (cached && Array.isArray(cached.ids)) {
+      return {
+        ids: await filterSelectedModels(env.DB, row.account_id, cached.ids),
+        meta: cached.meta ?? {},
+        stale: true,
+      };
+    }
+    return { ids: [], meta: {}, stale: false };
   }
 }
 
-export async function discoverPrefixedModels(env: Env): Promise<ListedModel[]> {
+export async function discoverPrefixedModelsWithMeta(
+  env: Env,
+  options: { forceRefresh?: boolean } = {},
+): Promise<{
+  models: ListedModel[];
+  staleProviders: string[];
+  modelMetadata: Record<string, Omit<CatalogModelMeta, "id">>;
+}> {
   const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();
-  if (!results.length) return [];
+  if (!results.length) return { models: [], staleProviders: [], modelMetadata: {} };
 
   let legacy: ReadonlyMap<string, string> = new Map();
   try { legacy = readProviderKeys(env.PROVIDER_API_KEYS); } catch {}
 
+  const staleSet = new Set<string>();
+  const modelMetadata: Record<string, Omit<CatalogModelMeta, "id">> = {};
   const discovered = await Promise.all(results.map(async (row) => {
     let apiKey: string | undefined;
     try {
@@ -92,7 +211,12 @@ export async function discoverPrefixedModels(env: Env): Promise<ListedModel[]> {
       return [];
     }
     if (!apiKey) return [];
-    const ids = await fetchAccountModels(env, row, apiKey);
+    const { ids, meta, stale } = await fetchAccountModels(env, row, apiKey, Boolean(options.forceRefresh));
+    if (stale) staleSet.add(row.provider);
+    for (const id of ids) {
+      const m = meta[id];
+      if (m) modelMetadata[`${row.provider}/${id}`] = m;
+    }
     return ids.map((id) => ({ provider: row.provider, id: `${row.provider}/${id}` }));
   }));
 
@@ -106,6 +230,11 @@ export async function discoverPrefixedModels(env: Env): Promise<ListedModel[]> {
       models.push({ id: item.id, object: "model", created, owned_by: item.provider });
     }
   }
+  return { models, staleProviders: [...staleSet], modelMetadata };
+}
+
+export async function discoverPrefixedModels(env: Env): Promise<ListedModel[]> {
+  const { models } = await discoverPrefixedModelsWithMeta(env);
   return models;
 }
 
@@ -183,7 +312,7 @@ export async function findAutoTargets(env: Env, model: string): Promise<RouteTar
       return;
     }
     if (!apiKey) return;
-    const ids = await fetchAccountModels(env, row, apiKey);
+    const { ids } = await fetchAccountModels(env, row, apiKey);
     if (!ids.length) return;
 
     const matched = model === "auto"

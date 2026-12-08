@@ -40,7 +40,7 @@ export interface AntigravityTokens {
 /** The loopback redirect registered for this OAuth client; keep in sync with the admin login flow. */
 export const ANTIGRAVITY_REDIRECT_URI = "http://localhost:51121/callback";
 
-export function buildAntigravityAuthUrl(redirectUri: string, state: string): string {
+export function buildAntigravityAuthUrl(redirectUri: string, state: string, codeChallenge?: string): string {
   const params = new URLSearchParams({
     client_id: ANTIGRAVITY_CLIENT_ID,
     response_type: "code",
@@ -49,8 +49,17 @@ export function buildAntigravityAuthUrl(redirectUri: string, state: string): str
     state,
     access_type: "offline",
     prompt: "consent",
+    ...(codeChallenge ? { code_challenge: codeChallenge, code_challenge_method: "S256" } : {}),
   });
   return `${ANTIGRAVITY_AUTHORIZE_URL}?${params.toString()}`;
+}
+
+export async function createPkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const verifier = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return { verifier, challenge };
 }
 
 interface GoogleTokenResponse {
@@ -73,13 +82,18 @@ async function tokenRequest(body: URLSearchParams, timeoutMs = 15_000): Promise<
   return (await res.json().catch(() => ({}))) as GoogleTokenResponse;
 }
 
-export async function exchangeAntigravityCode(code: string, redirectUri: string): Promise<AntigravityTokens> {
+export async function exchangeAntigravityCode(
+  code: string,
+  redirectUri: string,
+  codeVerifier?: string,
+): Promise<AntigravityTokens> {
   const tokens = await tokenRequest(new URLSearchParams({
     grant_type: "authorization_code",
     client_id: ANTIGRAVITY_CLIENT_ID,
     client_secret: ANTIGRAVITY_CLIENT_SECRET,
     code,
     redirect_uri: redirectUri,
+    ...(codeVerifier ? { code_verifier: codeVerifier } : {}),
   }));
   if (!tokens.access_token) {
     throw new Error(tokens.error_description || tokens.error || "token exchange failed");

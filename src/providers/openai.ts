@@ -4,6 +4,7 @@ import type { ProviderAdapter } from "./types";
 export function createOpenAICompatibleAdapter(
   url: string,
   modelsUrl = url.replace(/\/chat\/completions$/, "/models"),
+  extraHeaders: Record<string, string> = {},
 ): ProviderAdapter {
   return {
     request({ input, upstreamModel }, apiKey) {
@@ -13,13 +14,13 @@ export function createOpenAICompatibleAdapter(
         : {};
       return {
         url,
-        headers: { Authorization: `Bearer ${apiKey}` },
+        headers: { ...extraHeaders, Authorization: `Bearer ${apiKey}` },
         body: { ...body, ...streamOptions, model: upstreamModel },
       };
     },
 
     models(apiKey) {
-      return { url: modelsUrl, headers: { Authorization: `Bearer ${apiKey}` } };
+      return { url: modelsUrl, headers: { ...extraHeaders, Authorization: `Bearer ${apiKey}` } };
     },
 
     completion(body, { input }) {
@@ -50,7 +51,7 @@ export function createOpenAICompatibleAdapter(
 
 export const openai = createOpenAICompatibleAdapter("https://api.openai.com/v1/chat/completions");
 export const openrouter = createOpenAICompatibleAdapter("https://openrouter.ai/api/v1/chat/completions");
-export const agentrouter = createOpenAICompatibleAdapter("https://agentrouter.org/v1/chat/completions");
+// agentrouter lives in ./agentrouter (CLI-shaped User-Agent + /v1/responses support).
 export const opencode = createOpenAICompatibleAdapter("https://opencode.ai/zen/v1/chat/completions");
 // freepi lives in ./freepi (dedicated adapter: CLI-shaped headers/session/turn).
 export const fortytwo = createOpenAICompatibleAdapter("https://api.fortytwo.network/v1/chat/completions");

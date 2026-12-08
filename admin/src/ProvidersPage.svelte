@@ -1,0 +1,179 @@
+<script lang="ts">
+  import { Plus, RefreshCw } from "lucide-svelte";
+  import type { AdminConfig, ProviderAccount } from "../../src/admin/contracts";
+  import { remove, resetAccountCooldown, testAccount, type AccountTestResult } from "./api";
+  import AccountModal from "./AccountModal.svelte";
+  import ProviderModelsModal from "./ProviderModelsModal.svelte";
+  import Modal from "./Modal.svelte";
+  import { getProviderHealth, providerLabels } from "./health";
+
+  interface Props {
+    config: AdminConfig;
+    testResults: Record<string, AccountTestResult>;
+    refreshingModels?: boolean;
+    onRefreshModels: () => Promise<void>;
+    onTestResult: (accountId: string, result: AccountTestResult) => void;
+    onReload: (notice?: string) => Promise<void>;
+  }
+
+  let { config, testResults, refreshingModels = false, onRefreshModels, onTestResult, onReload }: Props = $props();
+
+  type Panel =
+    | { type: "add" }
+    | { type: "edit"; account: ProviderAccount }
+    | { type: "models"; account: ProviderAccount }
+    | { type: "delete"; account: ProviderAccount };
+
+  let panel = $state<Panel | null>(null);
+  let testingId = $state<string | null>(null);
+  let busy = $state(false);
+  let deleteError = $state("");
+
+  const credentialLabel: Record<ProviderAccount["credentialSource"], string> = {
+    encrypted: "Encrypted key",
+    "worker-secret": "Worker secret",
+    missing: "No key",
+  };
+
+  async function runTest(accountId: string) {
+    if (testingId) return;
+    testingId = accountId;
+    try {
+      const result = await testAccount(accountId);
+      onTestResult(accountId, result);
+    } catch (err) {
+      onTestResult(accountId, {
+        ok: false,
+        status: 500,
+        latencyMs: 0,
+        modelCount: 0,
+        error: err instanceof Error ? err.message : "Test failed",
+      });
+    } finally {
+      testingId = null;
+    }
+  }
+
+  async function clearCooldown(accountId: string) {
+    await resetAccountCooldown(accountId);
+    await onReload("Account cooldown cleared.");
+  }
+
+  async function confirmDelete(account: ProviderAccount) {
+    if (busy) return;
+    busy = true;
+    deleteError = "";
+    try {
+      await remove("accounts", account.id);
+      panel = null;
+      await onReload(`Deleted ${account.label}.`);
+    } catch (err) {
+      deleteError = err instanceof Error ? err.message : "Failed to delete account.";
+    } finally {
+      busy = false;
+    }
+  }
+</script>
+
+<section class="workspace-section">
+  <div class="section-heading">
+    <div>
+      <h2>Provider accounts</h2>
+      <p>Connect upstream API keys or OAuth accounts and verify latency</p>
+    </div>
+    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+      <button type="button" class="button" disabled={refreshingModels} onclick={() => void onRefreshModels()}>
+        <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
+        <span>{refreshingModels ? "Refreshing…" : "Refresh models"}</span>
+      </button>
+      <button type="button" class="button primary" onclick={() => { panel = { type: "add" }; }}>
+        <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add provider
+      </button>
+    </div>
+  </div>
+
+  {#if config.accounts.length > 0}
+    <ul class="rows">
+      {#each config.accounts as account (account.id)}
+        {@const status = getProviderHealth(account, testResults[account.id], config.recentLogs)}
+        {@const probe = testResults[account.id]}
+        {@const isCooling = Boolean(account.cooldownUntilMs && account.cooldownUntilMs > Date.now())}
+        <li class="row">
+          <div class="row-content">
+            <h3>{account.label}</h3>
+            <p class="mono">
+              {providerLabels[account.provider] ?? account.provider}
+              <span class="meta-divider"></span>
+              {credentialLabel[account.credentialSource]}
+              {#if probe}
+                <span class="meta-divider"></span>
+                {probe.ok ? `OK · ${probe.latencyMs}ms · ${probe.modelCount} models` : (probe.error ?? `HTTP ${probe.status}`)}
+              {/if}
+            </p>
+          </div>
+          <span class={`badge ${status.health === "ok" ? "active" : status.health === "dead" ? "warn" : ""}`}>
+            {status.label}
+          </span>
+          <div class="row-actions">
+            <button type="button" class="button" disabled={testingId === account.id} onclick={() => void runTest(account.id)}>
+              {testingId === account.id ? "Testing…" : "Test"}
+            </button>
+            <button type="button" class="button" onclick={() => { panel = { type: "models", account }; }}>
+              Models
+            </button>
+            {#if isCooling}
+              <button type="button" class="button" onclick={() => void clearCooldown(account.id)}>
+                Reset
+              </button>
+            {/if}
+            <button type="button" class="button" onclick={() => { panel = { type: "edit", account }; }}>
+              Edit
+            </button>
+            <button type="button" class="button quiet-danger" onclick={() => { deleteError = ""; panel = { type: "delete", account }; }}>
+              Delete
+            </button>
+          </div>
+        </li>
+      {/each}
+    </ul>
+  {:else}
+    <p class="empty">Add a provider account before creating your first model combo.</p>
+  {/if}
+</section>
+
+{#if panel?.type === "add"}
+  <AccountModal
+    providers={config.providers}
+    onClose={() => { panel = null; }}
+    onSaved={(msg) => { panel = null; void onReload(msg); }}
+  />
+{:else if panel?.type === "edit"}
+  <AccountModal
+    account={panel.account}
+    providers={config.providers}
+    onClose={() => { panel = null; }}
+    onSaved={(msg) => { panel = null; void onReload(msg); }}
+  />
+{:else if panel?.type === "models"}
+  <ProviderModelsModal
+    account={panel.account}
+    onClose={() => { panel = null; }}
+    onSaved={(msg) => { panel = null; void onReload(msg); }}
+  />
+{:else if panel?.type === "delete"}
+  {@const target = panel.account}
+  <Modal
+    title="Delete provider account?"
+    description={`${target.label} and its stored credential will be deleted. Remove it from any combos first.`}
+    {busy}
+    error={deleteError}
+    onClose={() => { panel = null; }}
+  >
+    <div class="form-actions">
+      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>Cancel</button>
+      <button type="button" class="button danger" disabled={busy} onclick={() => void confirmDelete(target)}>
+        {busy ? "Deleting…" : "Delete"}
+      </button>
+    </div>
+  </Modal>
+{/if}

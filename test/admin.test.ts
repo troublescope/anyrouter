@@ -207,4 +207,37 @@ describe("admin dashboard", () => {
     });
     expect((await admin(`/api/accounts/${crypto.randomUUID()}/models`)).status).toBe(404);
   });
+
+  it("saves 500+ model selections via diff payload within 256 KiB limit while keeping 16 KiB on other endpoints", async () => {
+    const id = await addAccount("OpenRouter Bulk", "sk-or-test");
+    const bulkIds = Array.from({ length: 550 }, (_, i) => `provider/model-name-with-prefix-${String(i + 1).padStart(4, "0")}`);
+
+    vi.stubGlobal("fetch", async (url: string | URL | Request) => {
+      if (String(url) === "https://api.openai.com/v1/models") {
+        return Response.json({ data: bulkIds.map((m) => ({ id: m })) });
+      }
+      throw new Error(`Unexpected upstream URL ${String(url)}`);
+    });
+
+    // Payload > 16 KiB on /accounts/:id/models succeeds (up to 256 KiB) and chunks across D1 batches.
+    const disable = bulkIds.slice(0, 300);
+    const enable = bulkIds.slice(300);
+    const bulkBody = { enable, disable };
+    expect(JSON.stringify(bulkBody).length).toBeGreaterThan(16 * 1024);
+
+    const saved = await admin(`/api/accounts/${id}/models`, { method: "PUT", body: bulkBody });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, count: 550, enabledCount: 250 });
+
+    const after = await admin(`/api/accounts/${id}/models`);
+    const afterData = await after.json<{ configured: boolean; models: { id: string; enabled: boolean }[] }>();
+    expect(afterData.configured).toBe(true);
+    expect(afterData.models).toHaveLength(550);
+    expect(afterData.models.filter((m) => m.enabled)).toHaveLength(250);
+
+    // Other admin endpoints still enforce 16 KiB limit.
+    const oversizedLabel = "x".repeat(17 * 1024);
+    const rejected = await admin("/api/accounts", { method: "POST", body: { label: oversizedLabel, provider: "openai", apiKey: "sk-1" } });
+    expect(rejected.status).toBe(413);
+  });
 });

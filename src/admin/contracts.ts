@@ -37,6 +37,7 @@ export interface UsageSummary {
   cachedTokens: number;
   promptTokens: number;
   totalCostUsdMicros: number;
+  cacheSavingsUsdMicros: number;
 }
 
 export interface UsageLogEntry {
@@ -55,6 +56,20 @@ export interface UsageLogEntry {
   createdAt: number;
 }
 
+export interface ModelMetadata {
+  contextLength?: number;
+  promptPricePerM?: number;
+  completionPricePerM?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+}
+
+export interface ProviderMetric {
+  avgLatencyMs: number;
+  successRate: number;
+  sampleCount: number;
+}
+
 export interface AdminConfig {
   accounts: ProviderAccount[];
   providers: string[];
@@ -64,6 +79,9 @@ export interface AdminConfig {
   usageSummary: UsageSummary;
   recentLogs: UsageLogEntry[];
   discoveredModels: string[];
+  staleProviders?: string[];
+  modelMetadata?: Record<string, ModelMetadata>;
+  providerMetrics?: Record<string, ProviderMetric>;
 }
 
 export interface CreatedRouterKey {

@@ -30,14 +30,28 @@ export const freepiPollSchema = z.strictObject({
 });
 export const antigravityPollSchema = z.strictObject({
   code: z.string().min(1).max(4096),
+  state: z.string().min(1).max(256).optional(),
   accountId: z.string().min(1).max(100).optional(),
   label,
   enabled: z.boolean().default(true),
 });
-export const providerModelsSchema = z.strictObject({
-  models: z.array(z.strictObject({
-    id: z.string().trim().min(1).max(500),
-    enabled: z.boolean(),
-  })).max(2000),
-});
+const modelId = z.string().trim().min(1).max(500);
+export const providerModelsSchema = z.union([
+  z.strictObject({
+    enable: z.array(modelId).max(2000).default([]),
+    disable: z.array(modelId).max(2000).default([]),
+  }).refine(
+    ({ enable, disable }) => {
+      const disableSet = new Set(disable);
+      return !enable.some((id) => disableSet.has(id));
+    },
+    { message: "A model cannot be both enabled and disabled" },
+  ),
+  z.strictObject({
+    models: z.array(z.strictObject({
+      id: modelId,
+      enabled: z.boolean(),
+    })).max(2000),
+  }),
+]);
 export const firecrawlKeySchema = z.strictObject({ apiKey });

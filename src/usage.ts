@@ -2,7 +2,8 @@ export interface UpstreamUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
   cache_read_input_tokens?: number;
-  prompt_tokens_details?: { cached_tokens?: number };
+  cache_creation_input_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number; cache_creation_input_tokens?: number };
   buyer_cost_micro?: number;
   cost?: number;
 }
@@ -33,6 +34,8 @@ export function extractUsageMetrics(
   const completionTokens = typeof usage.completion_tokens === "number" && usage.completion_tokens >= 0 ? Math.round(usage.completion_tokens) : null;
   const rawCached = usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens;
   const cachedTokens = typeof rawCached === "number" && rawCached >= 0 ? Math.round(rawCached) : null;
+  const rawCreation = usage.prompt_tokens_details?.cache_creation_input_tokens ?? usage.cache_creation_input_tokens;
+  const cacheCreationTokens = typeof rawCreation === "number" && rawCreation >= 0 ? Math.round(rawCreation) : 0;
 
   let costUsdMicros: number | null = null;
   if (typeof usage.buyer_cost_micro === "number" && usage.buyer_cost_micro >= 0) {
@@ -40,20 +43,33 @@ export function extractUsageMetrics(
   } else if (typeof usage.cost === "number" && usage.cost >= 0) {
     costUsdMicros = Math.round(usage.cost * 1_000_000);
   } else if (promptTokens !== null || completionTokens !== null) {
-    costUsdMicros = estimateCostMicros(upstreamModel, promptTokens ?? 0, completionTokens ?? 0, cachedTokens ?? 0);
+    costUsdMicros = estimateCostMicros(upstreamModel, promptTokens ?? 0, completionTokens ?? 0, cachedTokens ?? 0, cacheCreationTokens);
   }
   return { promptTokens, completionTokens, cachedTokens, costUsdMicros };
 }
 
-function estimateCostMicros(model: string | null, prompt: number, completion: number, cached: number): number {
+function modelRates(model: string | null): [number, number, boolean] {
   const name = (model ?? "").toLowerCase();
-  if (name.endsWith(":free")) return 0;
-  // Rates in USD per 1M tokens (input / output); cached input billed at 25% of input rate.
+  if (name.endsWith(":free")) return [0, 0, false];
+  const isAnthropic = /claude|opus|sonnet|haiku/.test(name);
   const [inRate, outRate] = /opus|gpt-5|gpt-4\.5|o1|o3(?!-mini)/.test(name) ? [15, 75]
     : /sonnet|gpt-4o(?!-mini)|pro|5\.4/.test(name) ? [3, 15]
     : [0.15, 0.6];
-  const uncachedPrompt = Math.max(0, prompt - cached);
-  const usd = (uncachedPrompt * inRate + cached * inRate * 0.25 + completion * outRate) / 1_000_000;
+  return [inRate, outRate, isAnthropic];
+}
+
+function estimateCostMicros(model: string | null, prompt: number, completion: number, cached: number, cacheCreation = 0): number {
+  const [inRate, outRate, isAnthropic] = modelRates(model);
+  if (inRate === 0 && outRate === 0) return 0;
+  // Anthropic bills cache_read at 10% and cache_creation at 125%; OpenAI/others bill cached at 25%.
+  const cacheReadMultiplier = isAnthropic ? 0.1 : 0.25;
+  const uncachedPrompt = Math.max(0, prompt - cached - cacheCreation);
+  const usd = (
+    uncachedPrompt * inRate +
+    cached * inRate * cacheReadMultiplier +
+    cacheCreation * inRate * 1.25 +
+    completion * outRate
+  ) / 1_000_000;
   return Math.max(0, Math.round(usd * 1_000_000));
 }
 

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
-const textPart = z.strictObject({ type: z.literal("text"), text: z.string() });
+const cacheControl = z.looseObject({ type: z.string().min(1) });
+const textPart = z.strictObject({ type: z.literal("text"), text: z.string(), cache_control: cacheControl.optional() });
 const content = z.union([z.string(), z.array(textPart).min(1)]);
 const functionName = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const toolCallId = z.string().min(1).max(256);
@@ -11,11 +12,13 @@ const functionCall = z.strictObject({
 });
 const tool = z.strictObject({
   type: z.literal("function"),
+  cache_control: cacheControl.optional(),
   function: z.strictObject({
     name: functionName,
     description: z.string().optional(),
     parameters: z.record(z.string(), z.unknown()).optional(),
     strict: z.boolean().nullish(),
+    cache_control: cacheControl.optional(),
   }),
 });
 const toolChoice = z.union([
@@ -23,14 +26,15 @@ const toolChoice = z.union([
   z.strictObject({ type: z.literal("function"), function: z.strictObject({ name: functionName }) }),
 ]);
 const message = z.discriminatedUnion("role", [
-  z.object({ role: z.enum(["user", "system", "developer"]), content }),
+  z.object({ role: z.enum(["user", "system", "developer"]), content, cache_control: cacheControl.optional() }),
   z.object({
     role: z.literal("assistant"),
     content: content.nullish(),
     refusal: z.string().nullish(),
     tool_calls: z.array(functionCall).optional(),
+    cache_control: cacheControl.optional(),
   }),
-  z.object({ role: z.literal("tool"), content, tool_call_id: toolCallId }),
+  z.object({ role: z.literal("tool"), content, tool_call_id: toolCallId, cache_control: cacheControl.optional() }),
 ]);
 
 export const chatSchema = z.object({
