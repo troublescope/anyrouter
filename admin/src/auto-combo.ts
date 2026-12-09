@@ -73,18 +73,20 @@ export function generateAutoCombo(
     const slash = prefixedId.indexOf("/");
     if (slash <= 0) continue;
     const provider = prefixedId.slice(0, slash);
-    const upstreamModel = prefixedId.slice(slash + 1);
+    const modelName = prefixedId.slice(slash + 1);
     const accounts = byProvider.get(provider);
     if (!accounts?.length) continue;
 
-    const meta = config.modelMetadata?.[prefixedId];
-    if (options.requireTools && meta?.supportsTools === false) continue;
-    if (options.requireTools && meta?.supportsTools === undefined) continue;
-    if (options.requireVision && meta?.supportsVision === false) continue;
-    if (options.requireVision && meta?.supportsVision === undefined) continue;
-    if (options.minContext > 0 && (!meta?.contextLength || meta.contextLength < options.minContext)) continue;
-
     for (const account of accounts) {
+      const model = account.custom?.models.find(({ id, alias }) => (alias ?? id) === modelName);
+      if (account.custom && !model) continue;
+      const upstreamModel = model?.id ?? modelName;
+      const meta = model ? { contextLength: model.context_length, supportsTools: model.supports_tools,
+        supportsVision: model.supports_vision, promptPricePerM: undefined, completionPricePerM: undefined }
+        : config.modelMetadata?.[prefixedId];
+      if (options.requireTools && meta?.supportsTools !== true) continue;
+      if (options.requireVision && meta?.supportsVision !== true) continue;
+      if (options.minContext > 0 && (!meta?.contextLength || meta.contextLength < options.minContext)) continue;
       const logMetric = config.providerMetrics?.[account.id];
       const test = testResults[account.id];
       const latencyMs = logMetric?.sampleCount

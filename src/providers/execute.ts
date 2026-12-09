@@ -1,7 +1,7 @@
 import type { ChatOutput } from "../api/chat-output";
 import { routedProviderHeaders } from "../api/hop";
 import { readJson, readText } from "../api/json";
-import { redact } from "../redact";
+import { redact, redactUpstreamError } from "../redact";
 import { normalizeStream, passthroughStream, sseResponse } from "./sse";
 import { isRecord, providerErrorCode, UpstreamError } from "./types";
 import type { ProviderAdapter, ProviderCall, UpstreamUsage } from "./types";
@@ -21,6 +21,7 @@ interface ExecutionOptions {
   output?: ChatOutput;
   onTtfb?: (ms: number) => void;
   onUsage?: (usage: UpstreamUsage | undefined) => void;
+  onUpstreamResponse?: (status: number, errorBody?: string) => void;
   stream?: {
     keepAliveMs: number;
     onFinish: (usage: UpstreamUsage | undefined, failure?: UpstreamError) => void;
@@ -45,11 +46,12 @@ export async function executeProvider(
   const signals = [clientSignal, controller.signal];
   if (call.input.stream) signals.push(AbortSignal.timeout(STREAM_TIMEOUT_MS));
   const signal = AbortSignal.any(signals);
-  const timeout = setTimeout(() => controller.abort(), START_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), adapter.requestTimeoutMs ?? START_TIMEOUT_MS);
+  const secrets = [apiKey, ...(adapter.errorSecrets ?? [])];
   const send = (upstream: ReturnType<ProviderAdapter["request"]>) => {
     const headers = routedProviderHeaders(upstream, adapter.isRouter, call.routerHop);
-    headers.set("Content-Type", "application/json");
-    headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
+    if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    if (!headers.has("Accept")) headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
     return fetch(upstream.url, {
       method: "POST", headers, signal, redirect: "error", body: JSON.stringify(upstream.body),
     });
@@ -61,13 +63,15 @@ export async function executeProvider(
     for (let attempt = 0; !response.ok; attempt++) {
       const errorBody = await readText(response.body, MAX_ERROR_BYTES).catch(() => null);
       const code = errorCode(response.status, errorBody);
+      const sanitized = redactUpstreamError(errorBody ?? "", secrets);
+      options?.onUpstreamResponse?.(response.status, sanitized);
       console.error(JSON.stringify({
         message: "upstream_execute_failed",
         method: "POST",
-        url: upstream.url,
-        modelId: call.upstreamModel,
+        url: redact(upstream.url, secrets),
+        modelId: redact(call.upstreamModel, secrets),
         status: response.status,
-        body: redact(errorBody ?? "", [apiKey]).slice(0, 300),
+        body: sanitized,
       }));
       // A wrong AgentRouter endpoint is recoverable; client rejections are not replayed.
       // FreePi can release an obsolete session lease, but the 429 still counts and falls back.
@@ -81,6 +85,7 @@ export async function executeProvider(
       upstream = adapter.request(call, apiKey);
       response = await send(upstream);
     }
+    options?.onUpstreamResponse?.(response.status);
     const headerTtfb = Date.now() - upstreamStartedAt;
     const mediaType = response.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
     const nativeMessages = call.nativeMessages && adapter.nativeMessages;
@@ -107,12 +112,12 @@ export async function executeProvider(
       onFailure: (error: unknown) => upstreamError(error, signal),
       onFinish: options?.stream?.onFinish,
     };
-    const stream = nativeMessages ? await passthroughStream(response.body, streamOptions)
+    const stream = nativeMessages ? await passthroughStream(response.body, streamOptions, adapter.inspectNativeStream?.())
       : await normalizeStream(response.body, adapter.stream(call), streamOptions);
     options?.onTtfb?.(Date.now() - upstreamStartedAt);
     return sseResponse(stream);
   } catch (error) {
-    console.error(JSON.stringify({ message: "upstream_execute_error", detail: redact(error instanceof Error ? error.message : String(error), [apiKey]) }));
+    console.error(JSON.stringify({ message: "upstream_execute_error", detail: redact(error instanceof Error ? error.message : String(error), secrets) }));
     const failure = upstreamError(error, signal);
     controller.abort(); // also discards bodies of unsuccessful upstream responses
     throw failure;

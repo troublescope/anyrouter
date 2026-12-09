@@ -1,3 +1,4 @@
+import { CUSTOM_PROVIDER_TYPES } from "../admin/contracts";
 import { agentrouter } from "./agentrouter";
 import { anthropic } from "./anthropic";
 import { antigravity } from "./antigravity";
@@ -22,4 +23,4 @@ export const adapters: Record<string, ProviderAdapter> = {
   antigravity,
 };
 
-export const providerNames: string[] = Object.keys(adapters);
+export const providerNames: string[] = [...Object.keys(adapters), ...CUSTOM_PROVIDER_TYPES];

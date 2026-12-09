@@ -1,20 +1,26 @@
 import { Hono } from "hono";
+import { z, type ZodType } from "zod";
 import { ROUTING_OBJECT } from "../account-cooldown";
-import type { ZodType } from "zod";
 import { errorResponse } from "../api/errors";
 import { guardRouterHop, routedProviderHeaders, type RouterHop } from "../api/hop";
-import { BodyLimitError, readJson } from "../api/json";
-import { invalidateAccountModelCache, parseProviderModelIds } from "../catalog";
+import { BodyLimitError, readJson, readText } from "../api/json";
+import { invalidateAccountModelCache, parseProviderModelIds, parseProviderModelMeta } from "../catalog";
 import { decryptCredential, encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
 import { FIRECRAWL_CREDENTIAL_ID, readStoredFirecrawlKeys, type FirecrawlEnv } from "../firecrawl";
 import { adapters } from "../providers";
-import type { ProviderName } from "../providers/types";
+import { customProviderAdapter, decryptCustomHeaders, publicCustomProvider, readCustomProvider, validateCustomBaseUrl, type StoredCustomProvider } from "../providers/custom";
+import { executeProvider } from "../providers/execute";
+import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from "../providers/types";
 import { readProviderKeys } from "../storage";
-import { redact } from "../redact";
+import { redact, redactUpstreamError } from "../redact";
 import { invalidateRoutingHealth } from "../routing-health";
 import { protectAdmin } from "./access";
-import type { RouterKey } from "./contracts";
-import { createAccountSchema, createComboSchema, createKeySchema, firecrawlKeySchema, freepiPollSchema, antigravityPollSchema, providerModelsSchema, updateAccountSchema, updateComboSchema } from "./schema";
+import { DEFAULT_ANTHROPIC_VERSION, DEFAULT_CUSTOM_TIMEOUT_MS, isCustomProviderType, MAX_CUSTOM_MODELS, type CustomProviderSettings, type CustomProviderType, type RouterKey } from "./contracts";
+import {
+  antigravityPollSchema, createAccountSchema, createComboSchema, createCustomProviderSchema, createKeySchema,
+  customModelSchema, fetchCustomModelsSchema, firecrawlKeySchema, freepiPollSchema, providerModelsSchema,
+  updateAccountSchema, updateComboSchema, updateCustomProviderSchema,
+} from "./schema";
 import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, createPkcePair, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
 import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, writeCombo } from "./store";
 
@@ -28,10 +34,15 @@ class AdminError extends Error {
   }
 }
 
-async function parseBody<T>(request: Request, schema: ZodType<T>, limitBytes = maxBodyBytes): Promise<T> {
+async function parseBody<T>(request: Request, schema: ZodType<T>, limitBytes = maxBodyBytes, largeBodyAllowed?: (value: unknown) => boolean): Promise<T> {
   let value: unknown;
   try {
-    value = await readJson(request.body, limitBytes);
+    const text = await readText(request.body, limitBytes);
+    value = JSON.parse(text);
+    if (largeBodyAllowed && !largeBodyAllowed(value)) {
+      limitBytes = maxBodyBytes;
+      if (new TextEncoder().encode(text).byteLength > limitBytes) throw new BodyLimitError();
+    }
   } catch (error) {
     if (error instanceof BodyLimitError) {
       throw new AdminError(413, "body_too_large", `Maximum admin request body is ${Math.round(limitBytes / 1024)} KiB`);
@@ -52,6 +63,32 @@ async function secureCredential(env: Env, id: string, apiKey: string) {
   } catch {
     throw new AdminError(503, "encryption_not_configured", "The Worker needs a valid ADMIN_CREDENTIALS_KEY secret to store provider keys");
   }
+}
+
+function resolveCustomSettings(type: CustomProviderType, input: Partial<CustomProviderSettings>, origin: string, previous?: CustomProviderSettings | null): CustomProviderSettings {
+  let base_url: string;
+  try { base_url = validateCustomBaseUrl(input.base_url ?? previous?.base_url ?? "", origin); }
+  catch (error) {
+    throw new AdminError(400, "invalid_base_url", error instanceof UpstreamError ? error.message : "Invalid provider URL", "base_url");
+  }
+  const anthropic = type === "anthropic-compatible";
+  if (!anthropic && input.anthropic_version !== undefined) {
+    throw new AdminError(400, "invalid_request", "anthropic_version is only supported for Anthropic-compatible providers", "anthropic_version");
+  }
+  return {
+    base_url,
+    auth_style: input.auth_style ?? previous?.auth_style ?? (anthropic ? "x-api-key" : "bearer"),
+    ...(anthropic ? { anthropic_version: input.anthropic_version ?? previous?.anthropic_version ?? DEFAULT_ANTHROPIC_VERSION } : {}),
+    request_timeout_ms: input.request_timeout_ms ?? previous?.request_timeout_ms ?? DEFAULT_CUSTOM_TIMEOUT_MS,
+    models_source: input.models_source ?? previous?.models_source ?? "manual",
+    models: input.models ?? previous?.models ?? [],
+  };
+}
+
+async function storeCustomSettings(env: Env, id: string, settings: CustomProviderSettings, headers?: Record<string, string>, previous?: StoredCustomProvider | null) {
+  const extra_headers = headers === undefined ? previous?.extra_headers
+    : Object.keys(headers).length ? await secureCredential(env, `${id}:headers`, JSON.stringify(headers)) : undefined;
+  return JSON.stringify({ ...settings, extra_headers } satisfies StoredCustomProvider);
 }
 
 async function clearRoutingAccount(env: Env, id: string): Promise<void> {
@@ -82,33 +119,67 @@ admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env, {
   refreshModels: c.req.query("refresh") === "1", routerHop: c.var.routerHop,
 })));
 
+const accountCreateSchema = z.union([createAccountSchema, createCustomProviderSchema]);
 admin.post("/api/accounts", async (c) => {
-  const { label, provider, enabled, apiKey } = await parseBody(c.req.raw, createAccountSchema);
-  if (!(provider in adapters)) throw new AdminError(400, "unknown_provider", `No adapter registered for provider '${provider}'`);
+  const body = await parseBody(c.req.raw, accountCreateSchema, maxModelsBodyBytes, (value) =>
+    isRecord(value) && typeof value.type === "string" && isCustomProviderType(value.type));
   const id = crypto.randomUUID();
+  const { enabled = true, apiKey } = body;
+  let provider: ProviderName, label: string, config: string | null = null;
+  if ("type" in body) {
+    provider = body.type;
+    label = body.name;
+    const settings = resolveCustomSettings(body.type, body, c.var.routerHop.origin);
+    config = await storeCustomSettings(c.env, id, settings, body.extra_headers);
+  } else {
+    ({ provider, label } = body);
+    if (!Object.hasOwn(adapters, provider)) throw new AdminError(400, "unknown_provider", `No built-in adapter registered for '${provider}'`);
+  }
   const db = c.env.DB;
   const credential = await secureCredential(c.env, id, apiKey);
   await db.batch([
-    db.prepare("INSERT INTO provider_accounts (id, label, provider, secret_ref, enabled) VALUES (?, ?, ?, ?, ?)")
-      .bind(id, label, provider, id, Number(enabled)),
+    db.prepare("INSERT INTO provider_accounts (id, label, provider, secret_ref, enabled, custom_config) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(id, label, provider, id, Number(enabled), config),
     replaceCredential(db, id, credential),
   ]);
   return c.json({ id }, 201);
 });
 
+admin.get("/api/accounts/:id", async (c) => {
+  const { row } = await loadAccountRow(c);
+  if (!row) return notFound("Provider account not found");
+  const custom = readCustomProvider(row.custom_config);
+  return c.json({ id: row.id, name: row.label ?? row.id, type: row.provider, enabled: row.enabled === 1,
+    ...(custom ? publicCustomProvider(custom) : {}) });
+});
+
 admin.patch("/api/accounts/:id", async (c) => {
   const id = c.req.param("id");
-  const { label, enabled, apiKey } = await parseBody(c.req.raw, updateAccountSchema);
   const db = c.env.DB;
-  const existing = await db.prepare("SELECT provider FROM provider_accounts WHERE id = ?").bind(id).first<{ provider: string }>();
+  const existing = await db.prepare("SELECT provider, custom_config FROM provider_accounts WHERE id = ?").bind(id)
+    .first<{ provider: string; custom_config: string | null }>();
   if (!existing) return notFound("Provider account not found");
-  const statements = [db.prepare(`UPDATE provider_accounts SET label = COALESCE(?, label), enabled = COALESCE(?, enabled)
-    WHERE id = ?`).bind(label ?? null, enabled === undefined ? null : Number(enabled), id)];
+  const { provider } = existing;
+  const custom = isCustomProviderType(provider);
+  let changes: { label?: string; enabled?: boolean; apiKey?: string };
+  let config: string | null = null;
+  if (custom) {
+    const body = await parseBody(c.req.raw, updateCustomProviderSchema, maxModelsBodyBytes);
+    const previous = readCustomProvider(existing.custom_config);
+    const settings = resolveCustomSettings(provider, body, c.var.routerHop.origin, previous);
+    config = await storeCustomSettings(c.env, id, settings, body.extra_headers, previous);
+    changes = { ...body, label: body.name };
+  } else {
+    changes = await parseBody(c.req.raw, updateAccountSchema);
+  }
+  const { label, enabled, apiKey } = changes;
+  const statements = [db.prepare(`UPDATE provider_accounts SET label = COALESCE(?, label), enabled = COALESCE(?, enabled),
+    custom_config = COALESCE(?, custom_config) WHERE id = ?`).bind(label ?? null, enabled === undefined ? null : Number(enabled), config, id)];
   if (apiKey) statements.push(replaceCredential(db, id, await secureCredential(c.env, id, apiKey)));
   const [updated] = await db.batch(statements);
   if (updated?.meta.changes) {
     await invalidateAccountModelCache(c.env, existing.provider, id);
-    if (apiKey) await afterCredentialUpdate(c.env, id);
+    if (apiKey || custom) await afterCredentialUpdate(c.env, id);
     return c.json({ id });
   }
   return notFound("Provider account not found");
@@ -375,23 +446,76 @@ admin.post("/api/accounts/:id/reset-cooldown", async (c) => {
   return c.json({ ok: true });
 });
 
-async function loadAccountRow(c: { env: Env; req: { param: (name: string) => string } }) {
-  const id = c.req.param("id");
-  return { id, row: await c.env.DB.prepare(`SELECT a.id, a.provider, a.secret_ref, k.iv, k.ciphertext
-    FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
-    .bind(id).first<{ id: string; provider: ProviderName; secret_ref: string; iv: string | null; ciphertext: string | null }>() };
+async function loadAccountRow({ env, req }: { env: Env; req: { param: (name: string) => string } }) {
+  const id = req.param("id");
+  return { id, row: await findAccountRow(env, id) };
 }
 
-async function loadAccountKey(env: Env, id: string, row: { secret_ref: string; iv: string | null; ciphertext: string | null }): Promise<string | undefined> {
+function findAccountRow(env: Env, id: string) {
+  return env.DB.prepare(`SELECT a.id, a.label, a.provider, a.enabled, a.secret_ref, a.custom_config, k.iv, k.ciphertext
+    FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
+    .bind(id).first<{ id: string; label: string | null; provider: ProviderName; enabled: number; secret_ref: string;
+      custom_config: string | null; iv: string | null; ciphertext: string | null }>();
+}
+
+async function loadAccountKey(env: Env, id: string, row: { provider: ProviderName; secret_ref: string; iv: string | null; ciphertext: string | null }): Promise<string | undefined> {
   if (row.iv && row.ciphertext) {
     try { return await decryptCredential(env.ADMIN_CREDENTIALS_KEY, id, { iv: row.iv, ciphertext: row.ciphertext }); } catch { return undefined; }
   }
+  if (isCustomProviderType(row.provider)) return undefined;
   try { return readProviderKeys(env.PROVIDER_API_KEYS).get(row.secret_ref); } catch { return undefined; }
 }
+
+admin.post("/api/accounts/fetch-models", async (c) => {
+  const body = await parseBody(c.req.raw, fetchCustomModelsSchema);
+  const { accountId, type } = body;
+  const row = accountId ? await findAccountRow(c.env, accountId) : null;
+  if (accountId && row?.provider !== type) return notFound("Custom provider account not found");
+  const stored = row ? readCustomProvider(row.custom_config) : null;
+  const config = resolveCustomSettings(type, body, c.var.routerHop.origin, stored);
+  const apiKey = body.apiKey ?? (row ? await loadAccountKey(c.env, row.id, row) : undefined);
+  if (!apiKey) throw new AdminError(400, "missing_key", "Enter an API key to fetch models", "apiKey");
+  const extraHeaders = body.extra_headers ?? (row ? await decryptCustomHeaders(c.env, row.id, stored) : {});
+  const adapter = customProviderAdapter(type, config, extraHeaders, c.var.routerHop.origin);
+  const hop = c.var.routerHop;
+  const timeout = AbortSignal.timeout(config.request_timeout_ms);
+  const signal = AbortSignal.any([c.req.raw.signal, timeout]);
+  const secrets = [apiKey, ...(adapter.errorSecrets ?? [])];
+  let payload: unknown;
+  try {
+    const request = await adapter.models!(apiKey);
+    const headers = routedProviderHeaders(request, adapter.isRouter, hop);
+    if (!headers.has("Accept")) headers.set("Accept", "application/json");
+    const res = await fetch(request.url, { headers, signal, redirect: "error" });
+    if (!res.ok) {
+      const text = await readText(res.body, 64 * 1024).catch(() => "");
+      throw new AdminError(502, "model_fetch_failed", extractUpstreamErrorMessage(res.status, text, secrets));
+    }
+    payload = await readJson(res.body, 4 * 1024 * 1024);
+    checkPayloadError(payload);
+  } catch (error) {
+    if (error instanceof AdminError) throw error;
+    if (timeout.aborted) throw new AdminError(504, "model_fetch_failed", "The provider model request timed out");
+    throw new AdminError(502, "model_fetch_failed", "Could not load the provider model list");
+  }
+  const { ids, meta } = parseProviderModelMeta(payload);
+  const models = [...new Set(ids)].flatMap((id) => {
+    if (redact(id, secrets) !== id) return [];
+    const data = meta[id];
+    const parsed = customModelSchema.safeParse({ id, context_length: data?.contextLength,
+      supports_tools: data?.supportsTools, supports_vision: data?.supportsVision, supports_reasoning: data?.supportsReasoning });
+    return parsed.success ? [parsed.data] : [];
+  }).slice(0, MAX_CUSTOM_MODELS);
+  return c.json({ models });
+});
 
 admin.get("/api/accounts/:id/models", async (c) => {
   const { id, row } = await loadAccountRow(c);
   if (!row) return notFound("Provider account not found");
+  if (isCustomProviderType(row.provider)) {
+    const models = readCustomProvider(row.custom_config)?.models ?? [];
+    return c.json({ models: models.map((model) => ({ ...model, enabled: true, custom: true })), configured: true, catalogOk: true });
+  }
   if (c.req.query("refresh") === "1") {
     await invalidateAccountModelCache(c.env, row.provider, id);
   }
@@ -459,6 +583,9 @@ admin.put("/api/accounts/:id/models", async (c) => {
   const body = await parseBody(c.req.raw, providerModelsSchema, maxModelsBodyBytes);
   const { row } = await loadAccountRow(c);
   if (!row) return notFound("Provider account not found");
+  if (isCustomProviderType(row.provider)) {
+    throw new AdminError(400, "invalid_request", "Update custom models with PATCH on the account", "models");
+  }
 
   const db = c.env.DB;
   if ("models" in body) {
@@ -514,39 +641,42 @@ function sanitizeErrorText(text: string, knownSecrets?: readonly (string | undef
   return redact(text, knownSecrets).replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
-function extractUpstreamErrorMessage(status: number, bodyText: string, knownSecrets?: readonly (string | undefined)[]): string {
-  const sanitized = sanitizeErrorText(bodyText, knownSecrets);
-  if (!sanitized) return `HTTP ${status}`;
-  try {
-    const parsed = JSON.parse(bodyText) as { error?: { message?: unknown } | string; message?: unknown };
-    const msg = typeof parsed.error === "object" && parsed.error && typeof parsed.error.message === "string"
-      ? parsed.error.message
-      : typeof parsed.error === "string"
-        ? parsed.error
-        : typeof parsed.message === "string"
-          ? parsed.message
-          : null;
-    if (msg) return `HTTP ${status}: ${sanitizeErrorText(msg, knownSecrets)}`;
-  } catch {
-    // Plain text / HTML error body (e.g. Google 404 page)
-  }
-  return `HTTP ${status}: ${sanitized}`;
+function extractUpstreamErrorMessage(status: number, bodyText: string, knownSecrets: readonly string[]): string {
+  const detail = redactUpstreamError(bodyText, knownSecrets);
+  return `HTTP ${status}${detail ? `: ${detail}` : ""}`;
 }
 
 admin.post("/api/accounts/:id/test", async (c) => {
-  const id = c.req.param("id");
-  const row = await c.env.DB.prepare(`SELECT a.id, a.provider, a.secret_ref, k.iv, k.ciphertext
-    FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
-    .bind(id).first<{ id: string; provider: ProviderName; secret_ref: string; iv: string | null; ciphertext: string | null }>();
+  const { id, row } = await loadAccountRow(c);
   if (!row) return notFound("Provider account not found");
-
-  let apiKey: string | undefined;
-  if (row.iv && row.ciphertext) {
-    apiKey = await decryptCredential(c.env.ADMIN_CREDENTIALS_KEY, id, { iv: row.iv, ciphertext: row.ciphertext });
-  } else {
-    try { apiKey = readProviderKeys(c.env.PROVIDER_API_KEYS).get(row.secret_ref); } catch {}
-  }
+  const apiKey = await loadAccountKey(c.env, id, row);
   if (!apiKey) return errorResponse(400, "missing_key", "No API key is configured for this account");
+
+  if (isCustomProviderType(row.provider)) {
+    const config = readCustomProvider(row.custom_config);
+    const model = config?.models?.[0]?.id;
+    if (!model) throw new AdminError(400, "missing_model", "Add a model before testing this provider", "models");
+    const startedAt = Date.now();
+    const routerHop = c.var.routerHop;
+    let status = 200;
+    let upstreamError: string | undefined;
+    try {
+      const extraHeaders = await decryptCustomHeaders(c.env, id, config);
+      const adapter = customProviderAdapter(row.provider, config, extraHeaders, routerHop.origin);
+      const response = await executeProvider(adapter, {
+        input: { model, messages: [{ role: "user", content: "Hi" }], max_tokens: 1, stream: false },
+        upstreamModel: model, created: Math.floor(startedAt / 1000), accountId: id, routerHop,
+      }, apiKey, c.req.raw.signal, { onUpstreamResponse(code, detail) { status = code; upstreamError = detail; } });
+      await response.body?.cancel();
+      return c.json({ ok: true, status, latencyMs: Date.now() - startedAt, modelCount: config?.models.length ?? 0 });
+    } catch (error) {
+      const status = error instanceof UpstreamError ? error.status : 502;
+      const detail = upstreamError !== undefined ? `HTTP ${status}${upstreamError ? `: ${upstreamError}` : ""}`
+        : status === 504 ? "The provider request timed out"
+        : error instanceof UpstreamError ? sanitizeErrorText(error.message, [apiKey]) : "Could not complete a test request";
+      return c.json({ ok: false, status, latencyMs: Date.now() - startedAt, modelCount: config?.models.length ?? 0, error: detail });
+    }
+  }
 
   const adapter = adapters[row.provider];
   if (!adapter?.models) return c.json({ ok: true, status: 200, latencyMs: 0, modelCount: 0 });
@@ -572,7 +702,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
         url,
         modelId: null,
         status: res.status,
-        body: sanitizeErrorText(rawBody, [apiKey]),
+        body: redactUpstreamError(rawBody, [apiKey]),
       }));
       return c.json({ ok: false, status: res.status, latencyMs, modelCount: 0, error: errorMsg });
     }

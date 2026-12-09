@@ -4,7 +4,7 @@ import type { RouterHop } from "../api/hop";
 import type { NativeMessagesRequest } from "../api/messages-input";
 
 /** Built-in provider ids shipped with this codebase. The DB column is free-form (migration 0011);
- * a new provider is an adapter registered in providers/index.ts — no migration needed. */
+ * built-ins live in providers/index.ts; custom accounts carry per-account settings. */
 export type BuiltInProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "antigravity";
 export type ProviderName = string;
 
@@ -41,6 +41,7 @@ export interface StreamPacket {
 }
 
 export type EventMapper = (event: EventSourceMessage) => StreamPacket | undefined;
+export type NativeFrameInspector = (event: EventSourceMessage) => { usage?: UpstreamUsage; terminal?: boolean } | undefined;
 
 export interface ProviderModelsRequest {
   url: string;
@@ -55,6 +56,8 @@ export interface ProviderModelsEnv {
 
 export interface ProviderAdapter {
   isRouter?: boolean;
+  requestTimeoutMs?: number;
+  errorSecrets?: readonly string[];
   request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };
   models?(apiKey: string, env?: ProviderModelsEnv): ProviderModelsRequest | Promise<ProviderModelsRequest>; 
   /**
@@ -65,6 +68,8 @@ export interface ProviderAdapter {
   completion(body: unknown, call: ProviderCall): object;
   /** Direct Messages response, without translating to Chat Completions. Also opts in to native SSE. */
   nativeMessages?(body: unknown, call: ProviderCall): { body: object; usage: UpstreamUsage };
+  /** Inspect native frames for protocol errors and usage without rewriting their bytes. */
+  inspectNativeStream?(): NativeFrameInspector;
   stream(call: ProviderCall): EventMapper;
 }
 

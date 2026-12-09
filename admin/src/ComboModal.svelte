@@ -53,6 +53,7 @@
   function modelsForAccount(accountId: string): string[] {
     const acc = accounts.find((a) => a.id === accountId);
     if (!acc) return [];
+    if (acc.custom) return acc.custom.models.map(({ id }) => id);
     const prefix = `${acc.provider}/`;
     return config.discoveredModels
       .filter((m) => m.startsWith(prefix))

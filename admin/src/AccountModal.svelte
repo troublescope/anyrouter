@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { Copy } from "lucide-svelte";
-  import type { ProviderAccount } from "../../src/admin/contracts";
+  import { isCustomProviderType, type ProviderAccount } from "../../src/admin/contracts";
   import {
     pollAntigravityAuth,
     pollFreePiAuth,
@@ -11,6 +11,7 @@
     type AntigravitySession,
     type FreePiDeviceSession,
   } from "./api";
+  import CustomProviderForm from "./CustomProviderForm.svelte";
   import Modal from "./Modal.svelte";
   import ProviderPicker from "./ProviderPicker.svelte";
   import { providerLabels } from "./health";
@@ -24,10 +25,11 @@
 
   let { account, providers, onClose, onSaved }: Props = $props();
 
-  let provider = $state(account?.provider ?? (providers[0] || "openai"));
-  let label = $state(account?.label ?? "");
+  let provider = $state(untrack(() => account?.provider ?? (providers[0] || "openai")));
+  let label = $state(untrack(() => account?.label ?? ""));
   let apiKey = $state("");
-  let enabled = $state(account?.enabled ?? true);
+  let enabled = $state(untrack(() => account?.enabled ?? true));
+  const customType = $derived(isCustomProviderType(provider) ? provider : null);
   let busy = $state(false);
   let error = $state("");
 
@@ -269,20 +271,25 @@
   {error}
   {onClose}
 >
-  <form class="editor" onsubmit={handleSubmit}>
+  <div class="editor">
     <div class="field">
-      <span class="field-label">Provider</span>
+      <span class="field-label">Provider type</span>
       <ProviderPicker
         providers={providers.length ? providers : Object.keys(providerLabels)}
         value={provider}
-        disabled={Boolean(account) || Boolean(oauthConnected)}
+        disabled={busy || Boolean(account) || Boolean(oauthConnected)}
         onSelect={(id) => {
           provider = id;
           error = "";
         }}
       />
     </div>
-
+    {#if customType}
+      {#key customType}
+        <CustomProviderForm type={customType} {account} bind:busy bind:error {onClose} {onSaved} />
+      {/key}
+    {:else}
+  <form class="editor" onsubmit={handleSubmit}>
     <div class="field">
       <label for="acc-label">Account label</label>
       <input
@@ -433,4 +440,6 @@
       </button>
     </div>
   </form>
+    {/if}
+  </div>
 </Modal>

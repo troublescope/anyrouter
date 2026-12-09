@@ -1,5 +1,6 @@
 import { ROUTING_OBJECT } from "../account-cooldown";
 import type { AdminConfig, Combo, ProviderAccount, UsageLogEntry, UsageSummary } from "./contracts";
+import { publicCustomProvider, readCustomProvider } from "../providers/custom";
 import type { RouterHop } from "../api/hop";
 import { discoverPrefixedModelsWithMeta } from "../catalog";
 import type { EncryptedCredential } from "../credentials";
@@ -12,6 +13,7 @@ type AccountRow = Pick<ProviderAccount, "id" | "label" | "provider"> & {
   enabled: number;
   secret_ref: string;
   encrypted: number;
+  custom_config: string | null;
 };
 
 export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt`;
@@ -19,7 +21,7 @@ export const keyFields = `id, label, created_at AS createdAt, expires_at AS expi
 export async function listAdminConfig(env: Env, options: { refreshModels?: boolean; routerHop?: RouterHop } = {}): Promise<AdminConfig> {
   const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, discovered, metricRows] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
-      k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
+      a.custom_config, k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
     env.DB.prepare("SELECT id, enabled, strategy FROM models ORDER BY id").all<Pick<Combo, "id" | "strategy"> & { enabled: number }>(),
     env.DB.prepare(`SELECT model_id, account_id AS accountId, upstream_model AS upstreamModel, weight
@@ -42,7 +44,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       totalRequests: number; successRequests: number | null; avgLatencyMs: number;
       totalTokens: number; cachedTokens: number; promptTokens: number; totalCostUsdMicros: number; cacheSavingsUsdMicros: number;
     }>().catch(() => null),
-    env.DB.prepare(`SELECT request_id AS requestId, requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
+    env.DB.prepare(`SELECT request_id AS requestId, account_id AS accountId, requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
       http_status AS httpStatus, error_code AS errorCode, streamed, latency_ms AS latencyMs,
       prompt_tokens AS promptTokens, completion_tokens AS completionTokens, cached_tokens AS cachedTokens,
       cost_usd_micros AS costUsdMicros, created_at AS createdAt
@@ -92,13 +94,18 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     };
   }
   return {
-    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted }) => ({
-      id, label, provider, enabled: enabled === 1,
-      credentialSource: encrypted ? "encrypted" : legacy.has(secret_ref) ? "worker-secret" : "missing",
-      cooldownUntilMs: health.get(id)?.open_until ?? null,
-      cooldownStatus: health.get(id)?.status ?? null,
-      needsReauth: health.get(id)?.needsReauth === 1,
-    })),
+    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted, custom_config }) => {
+      const custom = readCustomProvider(custom_config);
+      const state = health.get(id);
+      return {
+        id, label, provider, enabled: enabled === 1,
+        credentialSource: encrypted ? "encrypted" : legacy.has(secret_ref) ? "worker-secret" : "missing",
+        cooldownUntilMs: state?.open_until ?? null,
+        cooldownStatus: state?.status ?? null,
+        needsReauth: state?.needsReauth === 1,
+        ...(custom ? { custom: publicCustomProvider(custom) } : {}),
+      };
+    }),
     providers: providerNames,
     combos: [...byModel.values()],
     keys: keys.results,

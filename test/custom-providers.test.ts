@@ -1,0 +1,315 @@
+import { env, exports } from "cloudflare:workers";
+import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { decryptCredential, generateRouterKey, hashRouterKey, type EncryptedCredential } from "../src/credentials";
+
+const origin = "https://router.test";
+const basic = `Basic ${btoa("admin:test-admin-password")}`;
+const apiKey = "synthetic-custom-key";
+const openaiBase = "https://openai-gateway.example/v1";
+const anthropicBase = "https://anthropic-gateway.example/llm";
+const messages = [{ role: "user", content: "Hi" }];
+const tools = [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }];
+const openaiConfig = {
+  type: "openai-compatible", name: "OpenAI gateway", base_url: openaiBase, apiKey,
+  models: [{ id: "vendor/real-model", alias: "short", context_length: 16000, supports_tools: true, supports_vision: false }],
+};
+const anthropicConfig = {
+  type: "anthropic-compatible", name: "Claude gateway", base_url: anthropicBase, apiKey,
+  models: [{ id: "private-claude", alias: "claude", supports_tools: true }],
+};
+const upstream = vi.fn<typeof fetch>();
+let token: string;
+
+beforeAll(() => applyD1Migrations(env.DB, (env as Env & { TEST_MIGRATIONS: D1Migration[] }).TEST_MIGRATIONS));
+beforeEach(async () => {
+  upstream.mockReset().mockRejectedValue(new Error("Unexpected outbound fetch"));
+  vi.stubGlobal("fetch", upstream);
+  token = generateRouterKey();
+  await env.DB.batch([
+    ...["models", "provider_accounts", "router_keys"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)),
+    env.DB.prepare("INSERT INTO router_keys (id, label, key_hash) VALUES (?, 'custom tests', ?)")
+      .bind(crypto.randomUUID(), await hashRouterKey(token)),
+  ]);
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function admin(path: string, method = "GET", body?: object, authorization = basic) {
+  return exports.default.fetch(`${origin}/admin/api${path}`, {
+    method, headers: { Origin: origin, Authorization: authorization, "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+  });
+}
+
+async function add(config: object) {
+  const response = await admin("/accounts", "POST", config);
+  expect(response.status).toBe(201);
+  return (await response.json<{ id: string }>()).id;
+}
+
+function gateway(path: string, body?: object, extra: Record<string, string> = {}) {
+  return exports.default.fetch(`${origin}/v1${path}`, {
+    method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...extra },
+    body: body && JSON.stringify(body),
+  });
+}
+
+function chat(model: string, params: object = {}) {
+  return gateway("/chat/completions", { model, messages, ...params });
+}
+
+function call(index: number) {
+  const [url, init] = upstream.mock.calls[index]!;
+  expect(init?.redirect).toBe("error");
+  return { url, headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : undefined };
+}
+
+function completion(message: object = { role: "assistant", content: "ok" }, finish_reason = "stop") {
+  return Response.json({ id: "chatcmpl_custom", object: "chat.completion", model: "real-model", created: 1,
+    choices: [{ index: 0, message, finish_reason }], usage: { prompt_tokens: 5, completion_tokens: 2 }, gateway_extension: "preserved" });
+}
+
+function claudeCompletion(content: object[] = [{ type: "text", text: "ok" }], stop_reason = "end_turn") {
+  return Response.json({ type: "message", model: "private-claude", id: "msg_custom", content, stop_reason,
+    usage: { input_tokens: 4, output_tokens: 2 } });
+}
+
+function frame(type: string, data: object = {}) {
+  return `event: ${type}\r\ndata: ${JSON.stringify({ type, ...data })}\r\n\r\n`;
+}
+const claudeStart = frame("message_start", { message: { id: "msg_custom", type: "message", model: "private-claude",
+  role: "assistant", content: [], stop_reason: null, usage: { input_tokens: 4, output_tokens: 0 } } });
+const claudeStream = claudeStart + frame("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) +
+  frame("content_block_delta", { index: 0, delta: { type: "text_delta", text: "ok 🦊" } }) + frame("content_block_stop", { index: 0 }) +
+  frame("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + frame("message_stop");
+const sse = (body: BodyInit) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+
+async function combo(first: string, second: string) {
+  const response = await admin("/combos", "POST", { id: "failover", enabled: true,
+    routes: [{ accountId: first, upstreamModel: "claude" }, { accountId: second, upstreamModel: "short" }] });
+  expect(response.status).toBe(201);
+  await response.text();
+}
+
+function openaiStream() {
+  const chunk = (delta: object, finish_reason: string | null, usage?: object) => `data: ${JSON.stringify({
+    id: "chatcmpl_custom", object: "chat.completion.chunk", created: 1, model: "vendor/real-model",
+    choices: usage ? [] : [{ index: 0, delta, finish_reason }], ...(usage ? { usage } : {}),
+  })}\n\n`;
+  return sse(chunk({ role: "assistant", content: "ok" }, null) + chunk({}, "stop") +
+    chunk({}, null, { prompt_tokens: 5, completion_tokens: 2 }) + "data: [DONE]\n\n");
+}
+
+describe("custom providers", () => {
+  it("protects account CRUD and stores keys and extra header values encrypted", async () => {
+    expect((await admin("/accounts", "POST", openaiConfig, "")).status).toBe(401);
+    const id = await add({ ...openaiConfig, extra_headers: { "X-Gateway-Token": "mock-gateway-token" } });
+    const path = `/accounts/${id}`;
+    for (const method of ["GET", "PATCH", "DELETE"]) {
+      expect((await admin(path, method, method === "PATCH" ? { enabled: false } : undefined, "")).status).toBe(401);
+    }
+    const account = await admin(path);
+    const text = await account.text();
+    expect(JSON.parse(text)).toMatchObject({ id, name: openaiConfig.name, type: openaiConfig.type, enabled: true,
+      base_url: openaiBase, auth_style: "bearer", request_timeout_ms: 25000, models_source: "manual", has_extra_headers: true });
+    expect(text).not.toContain(apiKey);
+    expect(text).not.toContain("mock-gateway-token");
+    const stored = await env.DB.prepare("SELECT custom_config FROM provider_accounts WHERE id = ?").bind(id).first<string>("custom_config");
+    expect(stored).not.toContain("mock-gateway-token");
+    const credential = env.DB.prepare("SELECT iv, ciphertext FROM provider_credentials WHERE account_id = ?").bind(id);
+    const encrypted = (await credential.first<EncryptedCredential>())!;
+    expect(encrypted.ciphertext).not.toContain(apiKey);
+    expect(await decryptCredential(env.ADMIN_CREDENTIALS_KEY, id, encrypted)).toBe(apiKey);
+    expect((await admin(path, "PATCH", { name: "New name", apiKey: "replacement-key", enabled: false, extra_headers: {} })).status).toBe(200);
+    const config = await (await admin("/config")).json<{ accounts: unknown[]; providers: string[]; discoveredModels: string[] }>();
+    expect(config.providers).toContain("anthropic-compatible");
+    expect(config.accounts).toMatchObject([{ id, label: "New name", enabled: false, credentialSource: "encrypted", custom: { has_extra_headers: false } }]);
+    expect(config.discoveredModels).toEqual([]);
+    expect(JSON.stringify(config)).not.toContain("replacement-key");
+    expect((await credential.first<EncryptedCredential>())?.iv).not.toBe(encrypted.iv);
+    expect((await admin(path, "DELETE")).status).toBe(204);
+    expect(await credential.first()).toBeNull();
+    expect((await admin(path)).status).toBe(404);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("resolves OpenAI model aliases, lists capabilities, and passes through OpenAI JSON and tools", async () => {
+    await add(openaiConfig);
+    const model = "openai-compatible/short";
+    expect(await (await gateway("/models")).json()).toMatchObject({ data: expect.arrayContaining([
+      { id: model, object: "model", created: expect.any(Number), owned_by: "openai-compatible",
+        context_length: 16000, capabilities: { tools: true, vision: false } },
+    ]) });
+    expect(upstream).not.toHaveBeenCalled(); // The saved catalog does not call the provider.
+    upstream.mockImplementationOnce(async () => completion()).mockImplementationOnce(async () => completion({
+      role: "assistant", content: null, tool_calls: [{ id: "call_custom", type: "function", function: { name: "lookup", arguments: "{}" } }],
+    }, "tool_calls"));
+    expect(await (await chat(model)).json()).toMatchObject({ model, gateway_extension: "preserved", choices: [{ message: { content: "ok" } }] });
+    const result = await chat("short", { tools });
+    expect(await result.json()).toMatchObject({ model: "short", choices: [{ finish_reason: "tool_calls", message: { tool_calls: [{ id: "call_custom" }] } }] });
+    expect(call(0).url).toBe(`${openaiBase}/chat/completions`);
+    expect(call(0).headers.get("Authorization")).toBe(`Bearer ${apiKey}`);
+    expect(call(0).headers.get("x-api-key")).toBeNull();
+    expect(call(1).body).toMatchObject({ model: "vendor/real-model", tools, messages });
+  });
+
+  it("streams OpenAI-format SSE and accounts for streaming usage", async () => {
+    await add(openaiConfig);
+    upstream.mockImplementation(async () => openaiStream());
+    const model = "openai-compatible/short";
+    const result = await gateway("/chat/completions", { model, messages, stream: true, stream_options: { include_usage: true } }, { "x-anyrouter-hop": "1" });
+    expect(result.status).toBe(200);
+    const text = await result.text();
+    expect(text).toContain(`"model":"${model}"`);
+    expect(text).toContain('"completion_tokens":2');
+    expect(text).toContain("data: [DONE]");
+    expect(call(0).headers.get("x-anyrouter-hop")).toBe("2");
+    const rid = result.headers.get("X-Request-Id");
+    await vi.waitFor(async () => expect(await env.DB.prepare("SELECT prompt_tokens, completion_tokens FROM usage_logs WHERE request_id = ?")
+      .bind(rid).first()).toMatchObject({ prompt_tokens: 5, completion_tokens: 2 }));
+  });
+
+  it("translates Anthropic non-stream tool_use and tool_result in both directions", async () => {
+    await add({ ...anthropicConfig, anthropic_version: "2024-01-01" });
+    upstream.mockImplementationOnce(async () => claudeCompletion([{ type: "tool_use", id: "toolu_custom", name: "lookup", input: { x: "y" } }], "tool_use"))
+      .mockImplementation(async () => claudeCompletion());
+    const first = await chat("anthropic-compatible/claude", { tools });
+    const { choices: [choice] } = await first.json<{ choices: { message: object; finish_reason: string }[] }>();
+    expect(choice).toMatchObject({ finish_reason: "tool_calls", message: { tool_calls: [{ id: "toolu_custom", function: { arguments: '{"x":"y"}' } }] } });
+    expect(call(0).url).toBe(`${anthropicBase}/v1/messages`);
+    expect(call(0).headers.get("x-api-key")).toBe(apiKey);
+    expect(call(0).headers.get("anthropic-version")).toBe("2024-01-01");
+    expect(call(0).headers.get("Authorization")).toBeNull();
+    expect(call(0).body).toMatchObject({ model: "private-claude", tools: [{ name: "lookup", input_schema: { type: "object" } }] });
+    const next = await chat("claude", { tools, messages: [...messages, choice!.message, { role: "tool", tool_call_id: "toolu_custom", content: "done" }] });
+    expect(await next.json()).toMatchObject({ choices: [{ message: { content: "ok" } }] });
+    expect(call(1).body.messages.slice(-2)).toMatchObject([
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_custom", input: { x: "y" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_custom", content: [{ type: "text", text: "done" }] }] },
+    ]);
+    expect(await (await gateway("/messages", { messages, model: "claude", max_tokens: 8 })).json())
+      .toMatchObject({ type: "message", model: "claude", content: [{ type: "text", text: "ok" }] });
+  });
+
+  it("preserves native Anthropic SSE bytes and usage, and translates SSE for OpenAI clients", async () => {
+    await add(anthropicConfig);
+    upstream.mockImplementation(async () => {
+      const wire = frame("ping") + claudeStream;
+      const bytes = new TextEncoder().encode(wire);
+      const emojiOffset = wire.indexOf("🦊") + 1;
+      return sse(new ReadableStream<Uint8Array>({ start(controller) {
+        // Split a CRLF and a UTF-8 code point across network reads.
+        controller.enqueue(bytes.slice(0, wire.indexOf("\r") + 1));
+        controller.enqueue(bytes.slice(wire.indexOf("\r") + 1, emojiOffset));
+        controller.enqueue(bytes.slice(emojiOffset));
+        controller.close();
+      } }));
+    });
+    const native = await gateway("/messages", { model: "claude", messages, max_tokens: 8, stream: true });
+    expect(await native.text()).toBe(frame("ping") + claudeStream);
+    expect(call(0).headers.get("anthropic-version")).toBe("2023-06-01");
+    const rid = native.headers.get("X-Request-Id");
+    await vi.waitFor(async () => expect(await env.DB.prepare("SELECT prompt_tokens, completion_tokens FROM usage_logs WHERE request_id = ?")
+      .bind(rid).first()).toMatchObject({ prompt_tokens: 4, completion_tokens: 2 }));
+    const translated = await chat("claude", { stream: true });
+    const text = await translated.text();
+    expect(text).toContain('"content":"ok 🦊"');
+    expect(text).toContain("data: [DONE]");
+    expect(text).not.toContain("event: message_start");
+  });
+
+  it("imports models using gateway headers, tests one output token, and redacts diagnostics and logs", async () => {
+    const vendorKey = "Q7!";
+    const gatewayToken = 'mock"edge"token';
+    const authEcho = "dXBzdHJlYW0tb25seQ==";
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    const extra_headers = { "User-Agent": "Custom/test", "x-edge-token": gatewayToken };
+    const id = await add({ ...openaiConfig, apiKey: vendorKey, auth_style: "x-api-key", extra_headers });
+    upstream.mockImplementationOnce(async () => Response.json({ data: [{ id: "new", context_length: 8192, supports_tools: false }, { id: vendorKey }] }))
+      .mockImplementationOnce(async () => completion())
+      .mockImplementation(async () => Response.json({ error: { message: `denied ${vendorKey} ${gatewayToken}\nAuthorization: Basic ${authEcho}` } }, { status: 401 }));
+    const importBody = { accountId: id, type: openaiConfig.type, base_url: openaiBase };
+    const imported = await admin("/accounts/fetch-models", "POST", importBody);
+    expect(await imported.json()).toEqual({ models: [{ id: "new", context_length: 8192, supports_tools: false }] });
+    expect(call(0).url).toBe(`${openaiBase}/models`);
+    const path = `/accounts/${id}/test`;
+    const success = await admin(path, "POST", {});
+    expect(await success.json()).toMatchObject({ ok: true, status: 200, latencyMs: expect.any(Number) });
+    expect(call(1).body).toMatchObject({ model: "vendor/real-model", max_tokens: 1, stream: false });
+    const failed = await admin(path, "POST", {});
+    const modelError = await admin("/accounts/fetch-models", "POST", importBody);
+    const served = await chat("short");
+    const output = await failed.text();
+    expect(JSON.parse(output)).toMatchObject({ ok: false, status: 401, latencyMs: expect.any(Number), error: expect.stringContaining("[REDACTED]") });
+    expect(modelError.status).toBe(502);
+    expect(served.status).toBe(502);
+    const diagnostic = `${output}\n${await modelError.text()}\n${await served.text()}\n${logs.mock.calls.flat().join("\n")}`;
+    for (const secret of [vendorKey, gatewayToken, JSON.stringify(gatewayToken).slice(1, -1), authEcho]) expect(diagnostic).not.toContain(secret);
+    for (let i = 0; i < upstream.mock.calls.length; i++) {
+      const { headers } = call(i);
+      expect(headers.get("x-api-key")).toBe(vendorKey);
+      expect(headers.get("Authorization")).toBeNull();
+      expect(headers.get("user-agent")).toBe("Custom/test");
+      expect(headers.get("x-edge-token")).toBe(gatewayToken);
+    }
+  });
+
+  it("validates URLs and reserved headers without fetching on create, edit, or model import", async () => {
+    for (const base_url of ["http://upstream.example", "https://localhost..", "https://host.LOCAL.", "https://127.0.0.2", "https://10.1.2.3",
+      "https://172.31.0.1", "https://192.168.1.1", "https://169.254.169.254", "https://[::1]", "https://[fc00::1]", "https://[fd12::1]",
+      "https://[::ffff:127.0.0.1]", "https://2130706433", "https://0x7f000001", "https://0177.0.0.1", "https://134744072",
+      "https://router.test.:443/v1", "https://user:pass@upstream.example", "https://upstream.example/v1?api_key=secret"]) {
+      const response = await admin("/accounts", "POST", { ...openaiConfig, base_url });
+      expect(response.status, base_url).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: "invalid_base_url", param: "base_url" } });
+    }
+    const id = await add(openaiConfig);
+    expect((await admin(`/accounts/${id}`, "PATCH", { base_url: "https://10.0.0.1" })).status).toBe(400);
+    expect((await admin("/accounts/fetch-models", "POST", { type: openaiConfig.type, base_url: "https://127.0.0.1", apiKey })).status).toBe(400);
+    expect((await admin(`/accounts/${id}`, "PATCH", { extra_headers: { aUtHoRiZaTiOn: "Basic mock" } })).status).toBe(400);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([["https://192.168.0.2/v1", 502], ["https://0x7f000001/v1", 502], [origin + "/v1", 508]] as const)(
+    "blocks a stored unsafe URL at request time: %s", async (url, status) => {
+      const id = await add(openaiConfig);
+      await env.DB.prepare("UPDATE provider_accounts SET custom_config = json_set(custom_config, '$.base_url', ?) WHERE id = ?").bind(url, id).run();
+      const result = await chat("openai-compatible/short");
+      expect(result.status).toBe(status);
+      const probe = await admin(`/accounts/${id}/test`, "POST", {});
+      expect(await probe.json()).toMatchObject({ ok: false, status });
+      expect(upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses the configured start timeout before falling back", async () => {
+    const first = await add({ ...anthropicConfig, request_timeout_ms: 10 });
+    const second = await add(openaiConfig);
+    await combo(first, second);
+    upstream.mockImplementationOnce(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+    })).mockImplementation(async () => completion());
+    const response = await chat("failover");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ model: "failover", choices: [{ message: { content: "ok" } }] });
+    expect(upstream.mock.calls.map(([url]) => url)).toEqual([`${anthropicBase}/v1/messages`, `${openaiBase}/chat/completions`]);
+  });
+
+  it.each([false, true])("does not expose upstream SSE errors (first frame committed: %s)", async (started) => {
+    const first = await add(anthropicConfig);
+    const second = await add(openaiConfig);
+    await combo(first, second);
+    upstream.mockImplementationOnce(async () => sse((started ? claudeStart : frame("ping")) +
+      frame("error", { error: { type: "overloaded_error", message: `do not expose ${apiKey}` } })))
+      .mockImplementation(async () => openaiStream());
+    const result = await gateway("/messages", { model: "failover", max_tokens: 8, messages, stream: true });
+    const text = await result.text();
+    expect(result.status).toBe(200);
+    expect(text).not.toContain(apiKey);
+    expect(text).toContain(started ? "upstream stream ended early" : "event: message_stop");
+    expect(upstream).toHaveBeenCalledTimes(started ? 1 : 2);
+  });
+});

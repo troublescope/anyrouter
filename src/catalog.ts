@@ -1,11 +1,12 @@
-import type { ModelMetadata } from "./admin/contracts";
+import { isCustomProviderType, type ModelMetadata } from "./admin/contracts";
 import { routedProviderHeaders, type RouterHop } from "./api/hop";
 import { decryptCredential } from "./credentials";
 import { adapters } from "./providers";
+import { customModelMetadata, findCustomModel, readCustomProvider } from "./providers/custom";
 import { noteFreePiClientVersion } from "./providers/freepi";
 import { isRecord, type ProviderName } from "./providers/types";
 import { readProviderKeys } from "./storage";
-import { redact } from "./redact";
+import { redactUpstreamError } from "./redact";
 import type { RouteTarget } from "./storage";
 
 const CATALOG_FRESH_TTL_MS = 60 * 60 * 1000; // 1 hour fresh cache
@@ -29,6 +30,13 @@ interface AccountCredentialRow {
   secret_ref: string;
   iv: string | null;
   ciphertext: string | null;
+  custom_config: string | null;
+}
+
+function accountTarget(row: AccountCredentialRow, upstreamModel: string, metadata?: ModelMetadata): RouteTarget {
+  const { account_id, provider, secret_ref, iv, ciphertext, custom_config } = row;
+  return { account_id, provider, secret_ref, custom_config, upstream_model: upstreamModel, priority: 0, weight: 1,
+    credential: iv && ciphertext ? { iv, ciphertext } : null, metadata };
 }
 
 export interface ListedModel {
@@ -169,7 +177,7 @@ async function fetchAccountModels(
         url,
         modelId: null,
         status: res.status,
-        body: redact(body, [apiKey]).slice(0, 300),
+        body: redactUpstreamError(body, [apiKey]),
       }));
       if (cached && Array.isArray(cached.ids)) {
         return {
@@ -211,7 +219,7 @@ export async function discoverPrefixedModelsWithMeta(
   modelMetadata: CatalogMetadata;
   accountMetadata: Map<string, CatalogMetadata>;
 }> {
-  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext
+  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();
@@ -224,6 +232,18 @@ export async function discoverPrefixedModelsWithMeta(
   const staleSet = new Set<string>();
   const modelMetadata: CatalogMetadata = {};
   const discovered = await Promise.all(results.map(async (row) => {
+    if (isCustomProviderType(row.provider)) {
+      const models = readCustomProvider(row.custom_config)?.models;
+      if (!row.iv || !row.ciphertext || !models?.length) return [];
+      const meta: CatalogMetadata = Object.create(null);
+      for (const model of models) meta[model.alias ?? model.id] = meta[model.id] = customModelMetadata(model);
+      accountMetadata.set(row.account_id, meta);
+      return models.map(({ id, alias }) => {
+        const prefixed = `${row.provider}/${alias ?? id}`;
+        modelMetadata[prefixed] ??= meta[id]!;
+        return { provider: row.provider, id: prefixed };
+      });
+    }
     let apiKey: string | undefined;
     try {
       apiKey = row.iv && row.ciphertext
@@ -259,14 +279,22 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
   const slash = model.indexOf("/");
   if (slash <= 0 || slash === model.length - 1) return null;
   const prefix = model.slice(0, slash);
-  if (!(prefix in adapters)) return null;
+  if (!Object.hasOwn(adapters, prefix) && !isCustomProviderType(prefix)) return null;
   const upstreamModel = model.slice(slash + 1);
 
-  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext
+  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.provider = ? AND a.enabled = 1 ORDER BY a.created_at, a.id`).bind(prefix).all<AccountCredentialRow>();
   if (!results.length) return null;
+  if (isCustomProviderType(prefix)) {
+    const targets = results.flatMap((row) => {
+      if (!row.iv || !row.ciphertext) return [];
+      const model = findCustomModel(readCustomProvider(row.custom_config), upstreamModel);
+      return model ? [accountTarget(row, model.id, customModelMetadata(model))] : [];
+    });
+    return targets.length ? targets : null;
+  }
 
   // Per-account model selection gates prefixed routing too: an account with
   // selection rows only serves its enabled models (combos are unaffected).
@@ -287,14 +315,7 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
   });
   if (!gated.length) return null;
 
-  return gated.map(({ account_id, provider, secret_ref, iv, ciphertext }) => ({
-    account_id,
-    provider,
-    secret_ref,
-    upstream_model: upstreamModel,
-    priority: 0, weight: 1,
-    credential: iv && ciphertext ? { iv, ciphertext } : null,
-  }));
+  return gated.map((row) => accountTarget(row, upstreamModel));
 }
 
 /** Configured routes use the existing catalog cache; chat never probes a provider just for metadata. */
@@ -303,7 +324,7 @@ export async function attachCachedMetadata(env: Env, targets: RouteTarget[]): Pr
   if (!cache) routingMetadata.set(env.SEARCH_CACHE, cache = new Map());
   const at = Date.now();
   const uncached = targets.flatMap((target) => {
-    if (target.metadata !== undefined) return [];
+    if (target.metadata !== undefined || isCustomProviderType(target.provider)) return [];
     const key = catalogKey(target.provider, target.account_id);
     const modelKey = JSON.stringify([key, target.upstream_model]);
     const entry = cache.get(modelKey);
@@ -344,7 +365,7 @@ function pickAutoModelForAccount(provider: ProviderName, ids: string[]): string 
  * or an unprefixed model name matched across all enabled accounts' catalogs.
  */
 export async function findAutoTargets(env: Env, model: string, routerHop?: RouterHop): Promise<RouteTarget[] | null> {
-  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext
+  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();
@@ -355,6 +376,15 @@ export async function findAutoTargets(env: Env, model: string, routerHop?: Route
 
   const targets: RouteTarget[] = [];
   await Promise.all(results.map(async (row) => {
+    if (isCustomProviderType(row.provider)) {
+      const config = readCustomProvider(row.custom_config);
+      if (!row.iv || !row.ciphertext || !config?.models?.length) return;
+      const matched = model === "auto" ? pickAutoModelForAccount(row.provider, config.models.map(({ id }) => id)) : model;
+      const entry = matched && (findCustomModel(config, matched)
+        ?? config.models.find(({ id, alias }) => (alias ?? id).endsWith(`/${matched}`)));
+      if (entry) targets.push(accountTarget(row, entry.id, customModelMetadata(entry)));
+      return;
+    }
     let apiKey: string | undefined;
     try {
       apiKey = row.iv && row.ciphertext
@@ -372,15 +402,7 @@ export async function findAutoTargets(env: Env, model: string, routerHop?: Route
       : ids.find((id) => id === model) ?? ids.find((id) => id.endsWith(`/${model}`));
     if (!matched) return;
 
-    targets.push({
-      account_id: row.account_id,
-      provider: row.provider,
-      secret_ref: row.secret_ref,
-      upstream_model: matched,
-      priority: 0, weight: 1,
-      metadata: Object.hasOwn(meta, matched) ? meta[matched] : {},
-      credential: row.iv && row.ciphertext ? { iv: row.iv, ciphertext: row.ciphertext } : null,
-    });
+    targets.push(accountTarget(row, matched, Object.hasOwn(meta, matched) ? meta[matched] : {}));
   }));
 
   return targets.length ? targets.slice(0, 8) : null;

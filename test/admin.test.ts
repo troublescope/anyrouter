@@ -103,7 +103,7 @@ describe("admin dashboard", () => {
     expect(response.headers.get("Content-Type")).toContain("text/html");
     expect(response.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
     const html = await response.text();
-    expect(html).toContain("Routing console | Anyrouter");
+    expect(html).toContain("Control room | Anyrouter");
     const assets = [...html.matchAll(/(?:src|href)="\/admin(\/assets\/[^\"]+)"/g)].map(([, asset]) => asset!);
     expect(assets.length).toBeGreaterThanOrEqual(2);
     for (const path of assets) {
@@ -184,7 +184,7 @@ describe("admin dashboard", () => {
     });
     expect(completion.status).toBe(200);
     expect(await completion.json()).toMatchObject({ model: id });
-    const upstream = fetchMock.mock.calls.find(([url]) => String(url).includes("api.openai.com"));
+    const upstream = fetchMock.mock.calls.find(([url]) => String(url) === "https://api.openai.com/v1/chat/completions");
     expect(new Headers(upstream?.[1]?.headers).get("Authorization")).toBe("Bearer fake-key-b");
     expect(JSON.parse(String(upstream?.[1]?.body))).toMatchObject({ model: "model-b" });
     expect((await admin(path, { method: "DELETE" })).status).toBe(204);

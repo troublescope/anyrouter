@@ -104,13 +104,14 @@
         <li class="row">
           <div class="row-content">
             <h3>{account.label}</h3>
-            <p class="mono">
+            <p class="mono" aria-live="polite">
               {providerLabels[account.provider] ?? account.provider}
               <span class="meta-divider"></span>
               {credentialLabel[account.credentialSource]}
               {#if probe}
                 <span class="meta-divider"></span>
-                {probe.ok ? `OK · ${probe.latencyMs}ms · ${probe.modelCount} models` : (probe.error ?? `HTTP ${probe.status}`)}
+                {`HTTP ${probe.status} · ${probe.latencyMs}ms`}
+                {probe.ok ? (account.custom ? " · Connected" : ` · ${probe.modelCount} models`) : (probe.error ? ` · ${probe.error}` : "")}
               {/if}
             </p>
           </div>
@@ -119,11 +120,13 @@
           </span>
           <div class="row-actions">
             <button type="button" class="button" disabled={testingId === account.id} onclick={() => void runTest(account.id)}>
-              {testingId === account.id ? "Testing…" : "Test"}
+              {testingId === account.id ? "Testing…" : "Test connection"}
             </button>
-            <button type="button" class="button" onclick={() => { panel = { type: "models", account }; }}>
-              Models
-            </button>
+            {#if !account.custom}
+              <button type="button" class="button" onclick={() => { panel = { type: "models", account }; }}>
+                Models
+              </button>
+            {/if}
             {#if isCooling}
               <button type="button" class="button" onclick={() => void clearCooldown(account.id)}>
                 Reset

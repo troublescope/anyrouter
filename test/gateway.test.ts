@@ -127,13 +127,13 @@ describe("gateway", () => {
     expect((await chat("disabled")).status).toBe(404);
     expect((await chat("no-such-model")).status).toBe(404);
     expect((await chat("empty")).status).toBe(503);
-    expect(upstream).not.toHaveBeenCalled();
+    expect(upstream.mock.calls.every(([url]) => String(url).endsWith("/v1/models"))).toBe(true);
   });
 
   it("rejects malformed, unsupported and oversized input without contacting a provider", async () => {
     const invalid = await exports.default.fetch("https://router.test/v1/chat/completions", { method: "POST", headers, body: "{" });
     expect(invalid.status).toBe(400);
-    const search = await chat("combo", { search: "auto" });
+    const search = await chat("combo", { search: "native" });
     expect(search.status).toBe(400);
     expect(await search.json()).toMatchObject({ error: { param: "search" } });
     const unsupported = await chat("combo", { n: 2 });

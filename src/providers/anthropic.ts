@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ChatRequest } from "../api/chat-schema";
 import { checkPayloadError, isRecord, UpstreamError } from "./types";
-import type { EventMapper, ProviderAdapter, ProviderCall } from "./types";
+import type { EventMapper, NativeFrameInspector, ProviderAdapter, ProviderCall } from "./types";
 
 type CacheControl = Record<string, unknown>;
 type TextBlock = { type: "text"; text: string; cache_control?: CacheControl };
@@ -257,6 +257,29 @@ function streamAnthropic({ input, created }: ProviderCall): EventMapper {
       }
     }
     // Pings, signatures, redacted thinking, and new optional events are not chat deltas.
+  };
+}
+
+export function inspectAnthropicStream(): NativeFrameInspector {
+  let usage: AnthropicUsage | undefined;
+  return ({ data, event }) => {
+    let payload: unknown;
+    try { payload = JSON.parse(data); } catch { throw new UpstreamError(); }
+    checkPayloadError(payload, event);
+    if (!isRecord(payload)) throw new UpstreamError();
+    switch (payload.type ?? event) {
+      case "ping": return;
+      case "message_start":
+        usage = usageSchema.safeParse(isRecord(payload.message) ? payload.message.usage : undefined).data;
+        break;
+      case "message_delta": {
+        const delta = usageSchema.partial().safeParse(payload.usage).data;
+        if (usage && delta) usage = { ...usage, ...delta };
+        break;
+      }
+      case "message_stop": return { terminal: true };
+    }
+    return { usage: usage && tokenUsage(usage) };
   };
 }
 

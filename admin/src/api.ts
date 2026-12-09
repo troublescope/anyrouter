@@ -1,4 +1,4 @@
-import type { AdminConfig, CreatedRouterKey } from "../../src/admin/contracts";
+import type { AdminConfig, CreatedRouterKey, CustomProviderModel } from "../../src/admin/contracts";
 import { clearAdminCache } from "./cache";
 
 async function request<T>(path: string, { body, ...options }: { method?: string; body?: object; signal?: AbortSignal } = {}): Promise<T> {
@@ -30,6 +30,8 @@ export const loadConfig = (signal?: AbortSignal, options?: { refresh?: boolean }
 export const saveAccount = (id: string | undefined, body: object) => request<{ id: string }>(
   id ? `/accounts/${encodeURIComponent(id)}` : "/accounts", { method: id ? "PATCH" : "POST", body },
 );
+export const fetchCustomModels = (body: object, signal: AbortSignal) =>
+  request<{ models: CustomProviderModel[] }>("/accounts/fetch-models", { method: "POST", body, signal });
 export const saveCombo = (id: string | undefined, body: object) => request<{ id: string }>(
   id ? `/combos/${encodeURIComponent(id)}` : "/combos", { method: id ? "PUT" : "POST", body },
 );

@@ -1,7 +1,8 @@
 import type { StreamOutput } from "../api/chat-output";
+import { createParser } from "eventsource-parser";
 import { EventSourceParserStream } from "eventsource-parser/stream";
 import { UpstreamError } from "./types";
-import type { EventMapper, UpstreamUsage } from "./types";
+import type { EventMapper, NativeFrameInspector, UpstreamUsage } from "./types";
 
 const encoder = new TextEncoder();
 const MAX_SSE_BUFFER = 1024 * 1024;
@@ -184,8 +185,66 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
     (failure) => options.onFinish?.(lastUsage, failure));
 }
 
-/** Preserve native SSE bytes. Inspect only the trailing delimiter so pings never split a frame or UTF-8 character. */
-export function passthroughStream(body: ReadableStream<Uint8Array>, options: StreamOptions) {
+/** Inspect complete frames from custom endpoints before committing or forwarding them. */
+function inspectedPassthrough(body: ReadableStream<Uint8Array>, options: StreamOptions, inspect: NativeFrameInspector) {
+  const reader = body.pipeThrough(new TextDecoderStream("utf-8", { fatal: true, ignoreBOM: true }), { signal: options.signal }).getReader();
+  const lineEnd = /\r\n|[\r\n]/g;
+  let buffer = "", prelude = "";
+  let lineStart = 0, offset = 0;
+  let ready = false, started = false, terminal = false, eof = false;
+  let usage: UpstreamUsage | undefined;
+  let lastActivity = Date.now();
+  const parser = createParser({ maxBufferSize: MAX_SSE_BUFFER, onEvent(event) {
+    const packet = inspect(event);
+    if (!packet) return;
+    ready = true;
+    terminal ||= packet.terminal === true;
+    if (packet.usage) usage = { ...usage, ...packet.usage };
+  } });
+  return relay(async () => {
+    for (;;) {
+      lineEnd.lastIndex = offset;
+      const end = lineEnd.exec(buffer);
+      // A CR at the end of a chunk might be the first half of CRLF.
+      if (end && (end[0] !== "\r" || lineEnd.lastIndex < buffer.length || eof)) {
+        const boundary = end.index === lineStart;
+        lineStart = offset = lineEnd.lastIndex;
+        if (offset > MAX_SSE_BUFFER) throw new UpstreamError();
+        if (!boundary) continue;
+        const frame = buffer.slice(0, offset);
+        buffer = buffer.slice(offset);
+        lineStart = offset = 0;
+        ready = false;
+        parser.feed(frame);
+        started ||= ready;
+        if (started) {
+          const data = prelude + frame;
+          prelude = "";
+          return { data };
+        }
+        prelude += frame;
+        if (prelude.length > MAX_SSE_BUFFER) throw new UpstreamError();
+        continue;
+      }
+      if (buffer.length > MAX_SSE_BUFFER) throw new UpstreamError();
+      if (eof) {
+        if (!terminal || buffer.length) throw new StreamIncompleteError(usage);
+        return { done: true };
+      }
+      offset = end?.index ?? buffer.length;
+      const { done, value } = await reader.read();
+      eof = done;
+      if (value) {
+        lastActivity = Date.now();
+        buffer += value;
+      }
+    }
+  }, () => releaseReader(reader), options, () => lastActivity, (failure) => options.onFinish?.(usage, failure));
+}
+
+/** Preserve native SSE bytes. Without an inspector, only watch delimiters for safe idle pings. */
+export function passthroughStream(body: ReadableStream<Uint8Array>, options: StreamOptions, inspect?: NativeFrameInspector) {
+  if (inspect) return inspectedPassthrough(body, options, inspect);
   const reader = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal: options.signal }).getReader();
   let lastActivity = Date.now();
   let tail = 0;

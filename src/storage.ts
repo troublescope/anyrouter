@@ -1,8 +1,9 @@
-import type { ComboStrategy, ModelMetadata } from "./admin/contracts";
+import { isCustomProviderType, type ComboStrategy, type ModelMetadata } from "./admin/contracts";
 import type { RouterHop } from "./api/hop";
 import { discoverPrefixedModelsWithMeta, type ListedModel } from "./catalog";
 import { hashRouterKey } from "./credentials";
 import type { EncryptedCredential } from "./credentials";
+import { customModelMetadata, findCustomModel, readCustomProvider } from "./providers/custom";
 import type { ProviderName } from "./providers/types";
 
 export interface RouteTarget {
@@ -13,6 +14,7 @@ export interface RouteTarget {
   priority: number;
   weight: number;
   metadata?: ModelMetadata;
+  custom_config: string | null;
   credential: EncryptedCredential | null;
 }
 
@@ -43,27 +45,30 @@ export async function findRouterKey(
 export async function listModels(env: Env, routerHop?: RouterHop) {
   type Capability = "tools" | "vision" | "reasoning";
   type ComboModel = ListedModel & { context_length?: number; capabilities?: Partial<Record<Capability, boolean>> };
-  const [{ results }, { models: discovered, accountMetadata }] = await Promise.all([
+  const [{ results }, { models: discovered, accountMetadata, modelMetadata }] = await Promise.all([
     env.DB.prepare(`SELECT m.id, m.created_at AS created, a.id AS account_id, r.upstream_model
       FROM models m JOIN model_routes r ON r.model_id = m.id JOIN provider_accounts a ON a.id = r.account_id
       WHERE m.enabled = 1 AND a.enabled = 1 ORDER BY m.id`)
       .all<{ id: string; created: number; account_id: string; upstream_model: string }>(),
     discoverPrefixedModelsWithMeta(env, { routerHop }),
   ]);
+  function includeMetadata(model: ComboModel, meta?: ModelMetadata) {
+    if (!meta) return model;
+    if (meta.contextLength !== undefined) model.context_length = Math.min(model.context_length ?? Infinity, meta.contextLength);
+    for (const [flag, value] of [["tools", meta.supportsTools], ["vision", meta.supportsVision], ["reasoning", meta.supportsReasoning]] as const) {
+      if (value !== undefined) {
+        const flags = model.capabilities ??= {};
+        flags[flag] = (flags[flag] ?? true) && value;
+      }
+    }
+    return model;
+  }
   const byId = new Map<string, ComboModel>();
   for (const { id, created, account_id, upstream_model } of results) {
     let combo = byId.get(id);
     if (!combo) byId.set(id, combo = { id, created, object: "model", owned_by: "anyrouter" });
     const catalog = accountMetadata.get(account_id);
-    const meta = catalog && Object.hasOwn(catalog, upstream_model) ? catalog[upstream_model] : undefined;
-    if (!meta) continue;
-    if (meta.contextLength !== undefined) combo.context_length = Math.min(combo.context_length ?? Infinity, meta.contextLength);
-    for (const [flag, value] of [["tools", meta.supportsTools], ["vision", meta.supportsVision], ["reasoning", meta.supportsReasoning]] as const) {
-      if (value !== undefined) {
-        const flags = combo.capabilities ??= {};
-        flags[flag] = (flags[flag] ?? true) && value;
-      }
-    }
+    if (catalog && Object.hasOwn(catalog, upstream_model)) includeMetadata(combo, catalog[upstream_model]);
   }
   const combos = [...byId.values()];
   const comboIds = new Set(byId.keys());
@@ -71,22 +76,33 @@ export async function listModels(env: Env, routerHop?: RouterHop) {
     ? [{ id: "auto", object: "model" as const, created: Math.floor(Date.now() / 1000), owned_by: "anyrouter" }]
     : [];
   if (autoEntry.length) comboIds.add("auto");
-  return [...combos, ...autoEntry, ...discovered.filter((model) => !comboIds.has(model.id))];
+  return [...combos, ...autoEntry, ...discovered.filter((model) => !comboIds.has(model.id)).map((model) =>
+    isCustomProviderType(model.owned_by) ? includeMetadata(model, modelMetadata[model.id]) : model)];
 }
 
 export async function findTargets(db: D1Database, model: string): Promise<{ strategy: ComboStrategy; targets: RouteTarget[] } | null> {
   const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, r.upstream_model,
-    r.priority, r.weight, m.strategy, k.iv, k.ciphertext
+    r.priority, r.weight, m.strategy, k.iv, k.ciphertext, a.custom_config
     FROM models m
     LEFT JOIN model_routes r ON r.model_id = m.id
     LEFT JOIN provider_accounts a ON a.id = r.account_id AND a.enabled = 1
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE m.id = ? AND m.enabled = 1 ORDER BY a.id IS NULL, r.priority, a.id, r.upstream_model LIMIT 8`).bind(model).all<RouteRow>();
   if (!results.length) return null;
-  const targets = results.flatMap(({ account_id, provider, secret_ref, upstream_model, priority, weight, iv, ciphertext }) =>
-    account_id && provider && secret_ref && upstream_model && priority !== null && weight !== null ? [{
-      account_id, provider, secret_ref, upstream_model, priority, weight, credential: iv && ciphertext ? { iv, ciphertext } : null,
-    }] : []);
+  const seen = new Set<string>();
+  const targets: RouteTarget[] = results.flatMap(({ account_id, provider, secret_ref, upstream_model, priority, weight, iv, ciphertext, custom_config }) => {
+    if (!account_id || !provider || !secret_ref || !upstream_model || priority === null || weight === null) return [];
+    const model = custom_config && findCustomModel(readCustomProvider(custom_config), upstream_model);
+    const resolvedModel = model ? model.id : upstream_model;
+    const key = JSON.stringify([account_id, resolvedModel]);
+    if (seen.has(key)) return []; // A combo could contain both a model ID and its custom alias.
+    seen.add(key);
+    return [{
+      account_id, provider, secret_ref, upstream_model: resolvedModel, priority, weight, custom_config,
+      metadata: model ? customModelMetadata(model) : undefined,
+      credential: iv && ciphertext ? { iv, ciphertext } : null,
+    }];
+  });
   return { strategy: results[0]!.strategy, targets };
 }
 

@@ -54,7 +54,7 @@ routeChat (src/router.ts)
 Provider execution (src/providers/execute.ts)
   - adapter.request(call, apiKey) → {url, headers, body}; Content-Type/Accept set by execute.
   - Signals: AbortSignal.any([clientSignal, controller, (stream ? 5 min timeout : —)]);
-    extra 25 s start timer cleared once the response + first stream packet are in hand.
+    the start timeout (25 s by default) covers a complete JSON response or the first SSE frame.
   - fetch POST, redirect:"error". Non-2xx → log sanitized body (300 chars) and classify.
     AgentRouter can retry once against /responses on an endpoint mismatch. FreePi can
     release a session lease, but its 429 still falls back and counts against the breaker.
@@ -66,9 +66,10 @@ Streaming (src/providers/sse.ts)
   - Translated streams parse SSE once, map through existing adapters, and emit Chat,
     Messages, or Responses events. They require a provider terminal event; failures
     after commitment emit a protocol-specific error instead of a success terminal.
-  - Anthropic-native Messages streams bypass the parser, preserving upstream frame
-    bytes, model name, usage, and signatures. Idle pings are only inserted at a
-    frame boundary. The gateway does not extract usage or inspect end events on this path.
+  - Native Messages streams preserve upstream frame bytes, model name, and signatures.
+    Built-in Anthropic relays bytes directly; Anthropic-compatible accounts first inspect
+    complete frames for usage, terminal events, and errors. An error before the first
+    non-ping frame can fall back without forwarding the error or the prelude.
   - The router waits for the first output before committing. After that it relays
     to the same client only; no other provider is attempted on a stream failure.
 
@@ -94,8 +95,8 @@ Translators (src/providers/{openai,anthropic,agentrouter,freepi,antigravity}.ts,
 Usage logging (src/usage.ts, src/router.ts)
   - Final rows are collected for 25 ms (up to 32 per batch) and inserted by one
     D1 statement via `ctx.waitUntil`. There is no request-path D1 telemetry write.
-  - Metrics come from the parsed completion or translated stream, not a second
-    parse. Native Messages SSE records status and latency without reading usage frames.
+  - Metrics come from the parsed completion or stream. Only built-in Anthropic's
+    native Messages SSE path records status and latency without reading usage frames.
   - Cost uses provider usage when available, otherwise the existing model-rate estimate.
   - MCP also passes waitUntil to routeChat for usage and routing health writes.
 
@@ -106,7 +107,9 @@ Admin (src/admin/{access,routes,store,schema,contracts}.ts)
   - CRUD: provider accounts (+encrypted credentials), combos (model_routes batches), router keys
     (plaintext `ar_…` shown once, SHA-256 stored), per-account model selection (provider_models),
     Firecrawl keys (encrypted JSON list in gateway_settings, masked display), cooldown reset,
-    FreePi device login, Antigravity OAuth (state+PKCE verifier in KV SEARCH_CACHE), account test.
+    FreePi device login, Antigravity OAuth (state+PKCE verifier in KV SEARCH_CACHE),
+    account test. Custom compatible providers use the same accounts and routes,
+    with encrypted extra headers and an editable, saved model catalog (see below).
   - GET /api/config aggregates accounts/combos/keys + full-table usage summary + recent logs +
     per-account metrics + catalog discovery (store.ts:17-110).
 
@@ -115,6 +118,8 @@ Catalog discovery (src/catalog.ts)
     parse ids/meta (context length, pricing, tools/vision/reasoning flags) → KV cache
     `catalog:v2:<provider>:<account>` (1 h fresh, 7 d stale fallback), then provider_models filter.
   - Used by /v1/models, prefixed/auto resolution, and admin config. Failures fall back to stale KV.
+  - Custom accounts use their saved D1 models instead of live discovery. Aliases
+    resolve to the real ID before capability checks, cooldown lookup, and execution.
 
 Firecrawl (src/firecrawl.ts)
   - Keys: encrypted store (gateway_settings) ∪ env FIRECRAWL_API_KEY (comma list); SHA-256-hashed
@@ -138,12 +143,35 @@ Firecrawl (src/firecrawl.ts)
 | `ANTIGRAVITY_CLIENT_SECRET` | secret (optional, NOT in wrangler.toml required list) | — | Read only from env bindings via `resolveAntigravityClientSecret(env)` (antigravity-oauth.ts), threaded from admin login (admin/routes.ts) and provider `models()` call sites (catalog.ts, admin/routes.ts); missing secret fails login clearly and logs on refresh. RATE_LIMIT_RPM var (wrangler.toml [vars], default 300) tunes the per-router-key limit in src/rate-limit.ts. |
 | (none) | — | `compatibility_flags=["fetch_redirect_error"]`, observability logs+traces on | Redirects on provider fetch become errors (execute.ts uses redirect:"error") |
 
-D1 schema (migrations 0001–0013): provider_accounts, models, model_routes,
+D1 schema (migrations 0001–0014): provider_accounts (including custom_config), models, model_routes,
 router_keys, usage_logs, provider_credentials, gateway_settings, provider_models.
 Indexes: model_routes_account(account_id), usage_logs_time(created_at DESC),
 usage_logs_key_time(router_key_id, created_at DESC), usage_logs_account(account_id);
 PKs double as lookup indexes for router_keys.key_hash (UNIQUE), provider_models
 (account_id, model_id), and the route join (model_routes PK starts with model_id).
+
+## Custom provider accounts
+
+In **Providers → Add provider**, choose **OpenAI-compatible** or **Anthropic-compatible**.
+Enter the public HTTPS URL before `/chat/completions` (typically ending in `/v1`)
+for OpenAI, or before `/v1/messages` (without `/v1`) for Anthropic. Discovery uses
+`/v1/models` beneath the base path, without appending `/v1` again if present.
+Only configure endpoints you trust: the router sends the account credential to that endpoint.
+The URL guard checks literal addresses and the current request origin; it does not pin DNS
+or identify other hostnames serving this Worker.
+
+| Admin API | Behavior |
+|---|---|
+| `POST /admin/api/accounts` | Create with `name`, `type`, `base_url`, and `apiKey`; optional `enabled`, `auth_style`, `anthropic_version`, `extra_headers`, `request_timeout_ms`, `models`, and `models_source`. |
+| `GET`, `PATCH`, `DELETE /admin/api/accounts/:id` | Read, update, or delete. The type is fixed. Omit `apiKey` and `extra_headers` to keep them; `{}` clears headers. Neither secret is returned. |
+| `POST /admin/api/accounts/fetch-models` | Preview model IDs and known capabilities. Send `type`, `base_url`, and the connection settings; `accountId` lets you reuse an existing account's credentials. This does not save changes. |
+| `POST /admin/api/accounts/:id/test` | Send `max_tokens: 1` to the first saved model and return status, latency, and a sanitized diagnostic. |
+
+`models` contains `{id, alias?, context_length?, supports_tools?, supports_vision?, supports_reasoning?}`.
+Leave unknown limits or capabilities unset. Save an imported list with `models_source: "fetch"`;
+it stays editable and automatic refreshes do not overwrite it. Clients can use a combo,
+`openai-compatible/<alias-or-id>`, or `anthropic-compatible/<alias-or-id>`.
+Add an account per additional API key to use separate credentials and cooldowns.
 
 ## Local harness (Stage 3, no wrangler)
 

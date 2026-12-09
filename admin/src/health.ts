@@ -4,6 +4,8 @@ import type { AccountTestResult } from "./api";
 export const providerLabels: Record<string, string> = {
   openai: "OpenAI",
   anthropic: "Anthropic",
+  "openai-compatible": "OpenAI-compatible",
+  "anthropic-compatible": "Anthropic-compatible",
   openrouter: "OpenRouter",
   agentrouter: "AgentRouter",
   opencode: "OpenCode Zen",
@@ -31,7 +33,7 @@ export function getProviderHealth(
   if (testResult && !testResult.ok) return { health: "dead", label: `Error ${testResult.status}` };
   if (testResult && testResult.latencyMs >= 1500) return { health: "warn", label: `Slow ${formatLatency(testResult.latencyMs)}` };
 
-  const latestForProvider = recentLogs?.find((l) => l.provider === account.provider);
+  const latestForProvider = recentLogs?.find((l) => l.accountId !== undefined ? l.accountId === account.id : l.provider === account.provider);
   if (latestForProvider && latestForProvider.httpStatus >= 500) {
     return { health: "dead", label: `HTTP ${latestForProvider.httpStatus}` };
   }

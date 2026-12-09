@@ -1,5 +1,5 @@
 import type { RoutingKey, TargetHealth } from "./account-cooldown";
-import type { ComboStrategy } from "./admin/contracts";
+import { isCustomProviderType, type ComboStrategy } from "./admin/contracts";
 import type { ChatOutput } from "./api/chat-output";
 import type { ChatRequest } from "./api/chat-schema";
 import { errorResponse as defaultErrorResponse } from "./api/errors";
@@ -10,6 +10,7 @@ import { decryptCredential, sha256Hex } from "./credentials";
 import { FIRECRAWL_TOOLS, runFirecrawlTool } from "./firecrawl";
 import type { FirecrawlEnv } from "./firecrawl";
 import { adapters } from "./providers";
+import { customProviderAdapter, decryptCustomHeaders, readCustomProvider } from "./providers/custom";
 import { executeProvider } from "./providers/execute";
 import { INCOMPLETE_FRAME, sseResponse, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE, StreamIncompleteError } from "./providers/sse";
 import { UpstreamError, type ProviderAdapter, type ProviderCall, type UpstreamUsage } from "./providers/types";
@@ -231,7 +232,7 @@ export async function routeChat(
     console.error(JSON.stringify({ message: "invalid_provider_keys_configuration", request_id: requestId }));
   }
   if (signal.aborted) return clientDisconnected();
-  const configured = capable.filter((target) => target.credential || keys.has(target.secret_ref));
+  const configured = capable.filter((target) => target.credential || (!isCustomProviderType(target.provider) && keys.has(target.secret_ref)));
   const health = routingHealth(env, meta.waitUntil);
   const snapshot = await health.snapshot(configured.map(targetKey), strategy === "round_robin" && configured.length > 1 ? input.model : undefined);
   const now = Date.now();
@@ -324,7 +325,15 @@ export async function routeChat(
     const onTtfb = (ms: number) => { ttfbMs ??= ms; };
     const success = () => health.report(key, { startedAt, probeId, outcome: { kind: "success", ttfbMs: ttfbMs ?? 1 } });
     try {
-      const adapter = adapters[target.provider]!;
+      const provider = target.provider;
+      let adapter: ProviderAdapter;
+      if (isCustomProviderType(provider)) {
+        const config = readCustomProvider(target.custom_config);
+        const headers = await decryptCustomHeaders(env, target.account_id, config);
+        adapter = customProviderAdapter(provider, config, headers, meta.routerHop?.origin);
+      } else {
+        adapter = adapters[provider]!;
+      }
       const call: ProviderCall = { input, upstreamModel: target.upstream_model, created, accountId: target.account_id,
         routerHop: meta.routerHop, nativeMessages: adapter.nativeMessages ? meta.nativeMessages : undefined,
         supportsReasoning: target.metadata?.supportsReasoning,

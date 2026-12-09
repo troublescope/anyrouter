@@ -47,8 +47,9 @@
   let tracedRouteMatch = $derived.by(() => {
     if (!activeLog) return { accountId: null as string | null, isFallback: false };
     if (tracedCombo) {
-      const exactIdx = tracedCombo.routes.findIndex(
-        (r) => accountMap.get(r.accountId)?.provider === activeLog.provider && r.upstreamModel === activeLog.upstreamModel,
+      const exactIdx = tracedCombo.routes.findIndex((r) => activeLog.accountId
+        ? r.accountId === activeLog.accountId
+        : accountMap.get(r.accountId)?.provider === activeLog.provider && r.upstreamModel === activeLog.upstreamModel,
       );
       const idx = exactIdx >= 0
         ? exactIdx
@@ -58,7 +59,7 @@
       }
       return { accountId: null, isFallback: false };
     }
-    const directAcc = config.accounts.find((a) => a.provider === activeLog.provider) ?? null;
+    const directAcc = activeLog.accountId ? accountMap.get(activeLog.accountId) : config.accounts.find((a) => a.provider === activeLog.provider);
     return { accountId: directAcc?.id ?? null, isFallback: false };
   });
   let tracedAccountId = $derived(tracedRouteMatch.accountId);

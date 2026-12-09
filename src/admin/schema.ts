@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { COMBO_STRATEGIES } from "./contracts";
+import { COMBO_STRATEGIES, CUSTOM_PROVIDER_TYPES, MAX_CUSTOM_MODELS } from "./contracts";
+import { validCustomHeaders } from "../providers/custom";
 
 const label = z.string().trim().min(1).max(100);
 const apiKey = z.string().trim().min(1).max(4096).regex(/^[\x21-\x7e]+$/);
@@ -11,6 +12,39 @@ export const alias = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
 export const createAccountSchema = z.strictObject({ label, provider, apiKey, enabled: z.boolean().default(true) });
 export const updateAccountSchema = z.strictObject({ label, apiKey, enabled: z.boolean() }).partial()
   .refine((value) => Object.keys(value).length > 0);
+
+export const customModelSchema = z.strictObject({
+  id: z.string().trim().min(1).max(200).regex(/^[^\s\x00-\x1f\x7f]+$/),
+  alias: alias.optional(),
+  context_length: z.int().positive().optional(),
+  supports_tools: z.boolean().optional(),
+  supports_vision: z.boolean().optional(),
+  supports_reasoning: z.boolean().optional(),
+});
+const customModels = z.array(customModelSchema).max(MAX_CUSTOM_MODELS).refine((models) => {
+  const names = models.flatMap(({ id, alias }) => alias && alias !== id ? [id, alias] : [id]);
+  return new Set(names).size === names.length;
+});
+const customConnectionSchema = z.strictObject({
+  type: z.enum(CUSTOM_PROVIDER_TYPES),
+  base_url: z.string().trim().min(1).max(2048),
+  apiKey,
+  auth_style: z.enum(["bearer", "x-api-key"]).optional(),
+  anthropic_version: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  extra_headers: z.record(z.string(), z.string()).refine(validCustomHeaders).optional(),
+  request_timeout_ms: z.int().min(1).max(300_000).optional(),
+});
+export const createCustomProviderSchema = customConnectionSchema.extend({
+  name: label,
+  enabled: z.boolean().optional(),
+  models: customModels.optional(),
+  models_source: z.enum(["manual", "fetch"]).optional(),
+});
+export const updateCustomProviderSchema = createCustomProviderSchema.omit({ type: true }).partial()
+  .refine((value) => Object.keys(value).length > 0);
+export const fetchCustomModelsSchema = customConnectionSchema.partial({ apiKey: true }).extend({
+  accountId: z.string().min(1).max(100).optional(),
+});
 
 const routes = z.array(z.strictObject({
   accountId: z.string().min(1).max(100),

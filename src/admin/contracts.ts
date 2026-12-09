@@ -3,6 +3,32 @@ import type { ProviderName } from "../providers/types";
 export const COMBO_STRATEGIES = ["priority", "round_robin", "weighted", "fastest", "cheapest"] as const;
 export type ComboStrategy = (typeof COMBO_STRATEGIES)[number];
 
+export const MAX_CUSTOM_MODELS = 1000;
+export const DEFAULT_CUSTOM_TIMEOUT_MS = 25_000;
+export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
+export const CUSTOM_PROVIDER_TYPES = ["openai-compatible", "anthropic-compatible"] as const;
+export type CustomProviderType = (typeof CUSTOM_PROVIDER_TYPES)[number];
+export const isCustomProviderType = (type: string): type is CustomProviderType =>
+  CUSTOM_PROVIDER_TYPES.some((value) => value === type);
+
+export interface CustomProviderModel {
+  id: string;
+  alias?: string;
+  context_length?: number;
+  supports_tools?: boolean;
+  supports_vision?: boolean;
+  supports_reasoning?: boolean;
+}
+
+export interface CustomProviderSettings {
+  base_url: string;
+  auth_style: "bearer" | "x-api-key";
+  anthropic_version?: string;
+  request_timeout_ms: number;
+  models_source: "manual" | "fetch";
+  models: CustomProviderModel[];
+}
+
 export interface ProviderAccount {
   id: string;
   label: string;
@@ -12,6 +38,7 @@ export interface ProviderAccount {
   cooldownUntilMs: number | null;
   cooldownStatus: number | null;
   needsReauth: boolean;
+  custom?: CustomProviderSettings & { has_extra_headers: boolean };
 }
 
 export interface ComboTarget {
@@ -48,6 +75,7 @@ export interface UsageSummary {
 
 export interface UsageLogEntry {
   requestId: string;
+  accountId?: string | null;
   requestedModel: string;
   provider: string | null;
   upstreamModel: string | null;
