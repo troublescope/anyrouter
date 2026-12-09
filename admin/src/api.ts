@@ -66,6 +66,7 @@ export interface AccountTestResult {
   latencyMs: number;
   modelCount: number;
   error?: string;
+  details?: { requestBodies: string[] };
 }
 
 export const saveFirecrawlKey = (apiKey: string, label?: string) =>

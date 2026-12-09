@@ -21,6 +21,7 @@ interface ExecutionOptions {
   output?: ChatOutput;
   onTtfb?: (ms: number) => void;
   onUsage?: (usage: UpstreamUsage | undefined) => void;
+  onSanitizedRequestBody?: (body: string) => void;
   onUpstreamResponse?: (status: number, errorBody?: string) => void;
   stream?: {
     keepAliveMs: number;
@@ -52,9 +53,9 @@ export async function executeProvider(
     const headers = routedProviderHeaders(upstream, adapter.isRouter, call.routerHop);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     if (!headers.has("Accept")) headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
-    return fetch(upstream.url, {
-      method: "POST", headers, signal, redirect: "error", body: JSON.stringify(upstream.body),
-    });
+    const body = JSON.stringify(upstream.body);
+    options?.onSanitizedRequestBody?.(redact(body, secrets));
+    return fetch(upstream.url, { method: "POST", headers, signal, redirect: "error", body });
   };
   try {
     let upstream = adapter.request(call, apiKey);

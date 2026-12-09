@@ -291,11 +291,13 @@ export const anthropic: ProviderAdapter = {
     };
   },
 
-  request({ input, upstreamModel, nativeMessages, supportsReasoning }, apiKey) {
+  request({ input, upstreamModel, nativeMessages, maxOutputTokens, supportsReasoning }, apiKey) {
+    const maxTokens = input.max_completion_tokens ?? input.max_tokens;
     if (nativeMessages) return {
       url: "https://api.anthropic.com/v1/messages",
       headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", ...(nativeMessages.beta ? { "anthropic-beta": nativeMessages.beta } : {}) },
-      body: { ...nativeMessages.body, model: upstreamModel, thinking: supportsReasoning === false ? undefined : nativeMessages.body.thinking },
+      body: { ...nativeMessages.body, model: upstreamModel, max_tokens: maxTokens ?? nativeMessages.body.max_tokens,
+        thinking: supportsReasoning === false ? undefined : nativeMessages.body.thinking },
     };
     if (input.temperature != null && input.temperature > 1) throw new UpstreamError(400);
     const conversation = convertMessages(input);
@@ -305,7 +307,7 @@ export const anthropic: ProviderAdapter = {
       headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
       body: {
         model: upstreamModel, ...conversation, ...convertTools(input), stream: input.stream ?? false,
-        max_tokens: input.max_completion_tokens ?? input.max_tokens ?? 1024,
+        max_tokens: maxTokens ?? Math.min(1024, maxOutputTokens ?? Infinity),
         temperature: input.temperature ?? undefined, top_p: input.top_p ?? undefined, stop_sequences: stop,
       },
     };

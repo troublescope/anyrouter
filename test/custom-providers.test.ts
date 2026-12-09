@@ -1,6 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { ROUTING_OBJECT } from "../src/account-cooldown";
 import { decryptCredential, generateRouterKey, hashRouterKey, type EncryptedCredential } from "../src/credentials";
 
 const origin = "https://router.test";
@@ -156,6 +157,90 @@ describe("custom providers", () => {
     expect(call(1).body).toMatchObject({ model: "vendor/real-model", tools, messages });
   });
 
+  it("omits both output token limits when the client supplies neither", async () => {
+    await add(openaiConfig);
+    upstream.mockImplementationOnce(async () => completion());
+    const response = await chat("openai-compatible/short");
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(call(0).body).toEqual({ model: "vendor/real-model", messages });
+  });
+
+  it.each(["max_tokens", "max_completion_tokens"] as const)("clamps %s to the available context", async (field) => {
+    await add({ ...openaiConfig, models: [{ id: "small", context_length: 300 }] });
+    const prompt = [{ role: "user", content: "a".repeat(80) }];
+    upstream.mockImplementationOnce(async () => completion());
+    const response = await chat("openai-compatible/small", { messages: prompt, [field]: 1000 });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(call(0).body).toEqual({ model: "small", messages: prompt, [field]: 24 }); // 300 - 20 - 256
+  });
+
+  it("skips a target with no room for even one output token", async () => {
+    await add({ ...openaiConfig, models: [{ id: "small", context_length: 257 }] });
+    const response = await chat("openai-compatible/small", { max_tokens: 16 });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: "no_capable_target" } });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("clamps Anthropic's required default and native Messages limits", async () => {
+    await add({ ...anthropicConfig, models: [{ id: "private-claude", alias: "claude", context_length: 300 }] });
+    upstream.mockImplementation(async () => claudeCompletion());
+    const translated = await chat("anthropic-compatible/claude");
+    const native = await gateway("/messages", { model: "claude", messages, max_tokens: 400 });
+    expect(translated.status).toBe(200);
+    expect(native.status).toBe(200);
+    await translated.text();
+    await native.text();
+    expect(call(0).body.max_tokens).toBe(43);
+    expect(call(1).body.max_tokens).toBe(43);
+  });
+
+  it.each([
+    { error: { code: "context_length_exceeded", message: "request rejected" } },
+    { error: { message: "max_tokens is too large for this model" } },
+    "Prompt is too long for this model",
+  ])("prefers a larger context after overflow and leaves the first target healthy (%j)", async (error) => {
+    const id = await add({ ...openaiConfig, models: [
+      { id: "small", context_length: 512 }, { id: "same-size", context_length: 512 }, { id: "large", context_length: 4096 },
+    ] });
+    const created = await admin("/combos", "POST", { id: "windows", enabled: true,
+      routes: ["small", "same-size", "large"].map((upstreamModel) => ({ accountId: id, upstreamModel })) });
+    expect(created.status).toBe(201);
+    await created.text();
+    upstream.mockImplementationOnce(async () => typeof error === "string" ? new Response(error, { status: 400 })
+      : Response.json(error, { status: 400 })).mockImplementation(async () => completion());
+
+    const response = await chat("windows", { max_tokens: 500 });
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(call(0).body).toMatchObject({ model: "small", max_tokens: 255 });
+    expect(call(1).body).toMatchObject({ model: "large", max_tokens: 500 });
+
+    const retry = await chat("openai-compatible/small", { max_tokens: 8 });
+    expect(retry.status).toBe(200);
+    await retry.text();
+    expect(call(2).body.model).toBe("small");
+    const health = await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).snapshot([[id, "small"]]);
+    expect(health.accounts).toEqual([]);
+    expect(health.targets[0]?.consecutive_failures ?? 0).toBe(0);
+    expect(health.targets[0]?.open_until ?? 0).toBe(0);
+  });
+
+  it("reports exhausted context overflow separately from invalid client parameters", async () => {
+    await add(openaiConfig);
+    upstream.mockImplementationOnce(async () => Response.json({ error: { message: "Maximum context length is 8000 tokens" } }, { status: 400 }))
+      .mockImplementationOnce(async () => Response.json({ error: { message: "Invalid temperature" } }, { status: 400 }));
+    const overflow = await chat("openai-compatible/short");
+    expect(overflow.status).toBe(502);
+    expect(await overflow.json()).toMatchObject({ error: { code: "upstream_unavailable" } });
+    const invalid = await chat("openai-compatible/short");
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: { code: "provider_rejected_request" } });
+  });
+
   it("streams OpenAI-format SSE and accounts for streaming usage", async () => {
     await add(openaiConfig);
     upstream.mockImplementation(async () => openaiStream());
@@ -221,7 +306,7 @@ describe("custom providers", () => {
     expect(text).not.toContain("event: message_start");
   });
 
-  it("imports models using gateway headers, tests one output token, and redacts diagnostics and logs", async () => {
+  it("imports models and exposes the tiny probe body and sanitized error without credentials", async () => {
     const vendorKey = "Q7!";
     const gatewayToken = 'mock"edge"token';
     const authEcho = "dXBzdHJlYW0tb25seQ==";
@@ -237,13 +322,17 @@ describe("custom providers", () => {
     expect(call(0).url).toBe(`${openaiBase}/models`);
     const path = `/accounts/${id}/test`;
     const success = await admin(path, "POST", {});
-    expect(await success.json()).toMatchObject({ ok: true, status: 200, latencyMs: expect.any(Number) });
-    expect(call(1).body).toMatchObject({ model: "vendor/real-model", max_tokens: 1, stream: false });
+    const probeBody = { model: "vendor/real-model", messages: [{ role: "user", content: "hi" }], max_tokens: 16, stream: false };
+    expect(await success.json()).toMatchObject({ ok: true, status: 200, latencyMs: expect.any(Number),
+      details: { requestBodies: [JSON.stringify(call(1).body)] } });
+    expect(call(1).body).toEqual(probeBody);
     const failed = await admin(path, "POST", {});
     const modelError = await admin("/accounts/fetch-models", "POST", importBody);
     const served = await chat("short");
     const output = await failed.text();
-    expect(JSON.parse(output)).toMatchObject({ ok: false, status: 401, latencyMs: expect.any(Number), error: expect.stringContaining("[REDACTED]") });
+    expect(JSON.parse(output)).toMatchObject({ ok: false, status: 401, latencyMs: expect.any(Number),
+      error: "HTTP 401: denied [REDACTED] [REDACTED] Authorization: [REDACTED]",
+      details: { requestBodies: [JSON.stringify(call(2).body)] } });
     expect(modelError.status).toBe(502);
     expect(served.status).toBe(502);
     const diagnostic = `${output}\n${await modelError.text()}\n${await served.text()}\n${logs.mock.calls.flat().join("\n")}`;
@@ -255,6 +344,33 @@ describe("custom providers", () => {
       expect(headers.get("user-agent")).toBe("Custom/test");
       expect(headers.get("x-edge-token")).toBe(gatewayToken);
     }
+  });
+
+  it("retries the connection probe with max_completion_tokens when the provider requires it", async () => {
+    const id = await add(openaiConfig);
+    upstream.mockImplementationOnce(async () => Response.json({ error: { code: "unsupported_parameter", param: "max_tokens",
+      message: "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead." } }, { status: 400 }))
+      .mockImplementationOnce(async () => completion());
+    const response = await admin(`/accounts/${id}/test`, "POST", {});
+    expect(upstream).toHaveBeenCalledTimes(2);
+    const prompt = { model: "vendor/real-model", messages: [{ role: "user", content: "hi" }], stream: false };
+    expect(call(0).body).toEqual({ ...prompt, max_tokens: 16 });
+    expect(call(1).body).toEqual({ ...prompt, max_completion_tokens: 16 });
+    expect(await response.json()).toMatchObject({ ok: true, status: 200, details: {
+      requestBodies: [JSON.stringify(call(0).body), JSON.stringify(call(1).body)],
+    } });
+  });
+
+  it("captures Anthropic's actual probe JSON and redacts credentials echoed in it", async () => {
+    const id = await add({ ...anthropicConfig, models: [{ id: `private-${apiKey}` }] });
+    upstream.mockImplementationOnce(async () => claudeCompletion());
+    const response = await admin(`/accounts/${id}/test`, "POST", {});
+    const body = call(0).body;
+    expect(body).toEqual({ model: `private-${apiKey}`, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      stream: false, max_tokens: 16 });
+    expect(await response.json()).toMatchObject({ ok: true, details: {
+      requestBodies: [JSON.stringify({ ...body, model: "private-[REDACTED]" })],
+    } });
   });
 
   it("validates URLs and reserved headers without fetching on create, edit, or model import", async () => {

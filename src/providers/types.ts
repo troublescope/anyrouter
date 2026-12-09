@@ -16,6 +16,8 @@ export interface ProviderCall {
   accountId?: string;
   routerHop?: RouterHop;
   nativeMessages?: NativeMessagesRequest;
+  /** Remaining context after reserving prompt tokens; caps required adapter defaults. */
+  maxOutputTokens?: number;
   supportsReasoning?: boolean;
 }
 
@@ -73,7 +75,11 @@ export interface ProviderAdapter {
   stream(call: ProviderCall): EventMapper;
 }
 
-type UpstreamErrorCode = "content_blocked" | "model_not_found";
+type UpstreamErrorCode = "content_blocked" | "model_not_found" | "context_length_exceeded" | "unsupported_max_tokens";
+
+const CONTEXT_OVERFLOW_CODES = new Set([
+  "context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded", "context_overflow", "prompt_too_long", "input_too_long",
+]);
 
 export class UpstreamError extends Error {
   constructor(readonly status = 502, readonly retryAfter: string | null = null, readonly code?: UpstreamErrorCode) {
@@ -98,9 +104,23 @@ function payloadErrorLabels(error: Record<string, unknown>): string[] {
 export function providerErrorCode(status: number, body: unknown): UpstreamErrorCode | undefined {
   const error = payloadError(body);
   const labels = payloadErrorLabels(error);
-  if (status === 400 && labels.includes("content_blocked")) return "content_blocked";
+  const message = typeof body === "string" ? body : [error.message, error.error, error.detail].find((text) => typeof text === "string") ?? "";
+  if (status === 400) {
+    if (labels.includes("content_blocked")) return "content_blocked";
+    if (labels.some((label) => CONTEXT_OVERFLOW_CODES.has(label))) return "context_length_exceeded";
+    if ((labels.includes("unsupported_parameter") && error.param === "max_tokens") ||
+        (labels.includes("missing_required_parameter") && error.param === "max_completion_tokens") ||
+        /\bmax_tokens\b/i.test(message) && /\b(?:unsupported|not supported|not allowed|unrecognized|unknown)\b/i.test(message) ||
+        /\b(?:use|try)\s+['"`]?max_completion_tokens\b/i.test(message) ||
+        /\bmax_completion_tokens\b['"`]?(?:\s+is)?\s+required\b/i.test(message)) return "unsupported_max_tokens";
+    // Require a length signal so unrelated parameter errors still stop routing.
+    if (/\b(?:max(?:imum)? context (?:length|window|size|limit)|too many tokens|request (?:is )?too long)\b/i.test(message) ||
+        /\b(?:context(?:_(?:length|window))?|prompt|input|messages?|max_(?:completion_)?tokens)\b/i.test(message) &&
+        /\b(?:too (?:long|large|many|high)|exceed\w*|overflow\w*|at most|less than (?:or equal to )?\d)\b/i.test(message)) {
+      return "context_length_exceeded";
+    }
+  }
   if (status === 404) {
-    const message = typeof body === "string" ? body : typeof error.message === "string" ? error.message : "";
     if (labels.includes("model_not_found") || /^model\s*:/i.test(message) ||
         /\bmodel\b.{0,256}\b(?:not found|does not exist|not available)\b/i.test(message)) return "model_not_found";
   }
@@ -121,6 +141,7 @@ export function checkPayloadError(body: unknown, event?: string): void {
   const missingModel = providerErrorCode(404, body);
   if (missingModel || labels.includes("not_found_error") || labels.includes("not_found")) throw new UpstreamError(404, null, missingModel);
   if (labels.includes("request_too_large")) throw new UpstreamError(413);
-  if (labels.includes("invalid_request_error")) throw new UpstreamError(400);
+  const badRequest = providerErrorCode(400, body);
+  if (badRequest === "context_length_exceeded" || labels.includes("invalid_request_error")) throw new UpstreamError(400, null, badRequest);
   throw new UpstreamError();
 }

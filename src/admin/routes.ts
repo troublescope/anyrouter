@@ -655,26 +655,39 @@ admin.post("/api/accounts/:id/test", async (c) => {
   if (isCustomProviderType(row.provider)) {
     const config = readCustomProvider(row.custom_config);
     const model = config?.models?.[0]?.id;
-    if (!model) throw new AdminError(400, "missing_model", "Add a model before testing this provider", "models");
+    if (!config || !model) throw new AdminError(400, "missing_model", "Add a model before testing this provider", "models");
     const startedAt = Date.now();
     const routerHop = c.var.routerHop;
+    const details = { requestBodies: [] as string[] };
     let status = 200;
     let upstreamError: string | undefined;
     try {
       const extraHeaders = await decryptCustomHeaders(c.env, id, config);
       const adapter = customProviderAdapter(row.provider, config, extraHeaders, routerHop.origin);
-      const response = await executeProvider(adapter, {
-        input: { model, messages: [{ role: "user", content: "Hi" }], max_tokens: 1, stream: false },
-        upstreamModel: model, created: Math.floor(startedAt / 1000), accountId: id, routerHop,
-      }, apiKey, c.req.raw.signal, { onUpstreamResponse(code, detail) { status = code; upstreamError = detail; } });
+      const probe = (field: "max_tokens" | "max_completion_tokens") => {
+        upstreamError = undefined;
+        return executeProvider(adapter, {
+          input: { model, messages: [{ role: "user", content: "hi" }], [field]: 16, stream: false },
+          upstreamModel: model, created: Math.floor(startedAt / 1000), accountId: id, routerHop,
+        }, apiKey, c.req.raw.signal, {
+          onSanitizedRequestBody(body) { details.requestBodies.push(body); },
+          onUpstreamResponse(code, detail) { status = code; upstreamError = detail; },
+        });
+      };
+      const response = await probe("max_tokens").catch((error: unknown) => {
+        if (row.provider === "openai-compatible" && error instanceof UpstreamError && error.code === "unsupported_max_tokens") {
+          return probe("max_completion_tokens");
+        }
+        throw error;
+      });
       await response.body?.cancel();
-      return c.json({ ok: true, status, latencyMs: Date.now() - startedAt, modelCount: config?.models.length ?? 0 });
+      return c.json({ ok: true, status, latencyMs: Date.now() - startedAt, modelCount: config.models.length, details });
     } catch (error) {
       const status = error instanceof UpstreamError ? error.status : 502;
       const detail = upstreamError !== undefined ? `HTTP ${status}${upstreamError ? `: ${upstreamError}` : ""}`
         : status === 504 ? "The provider request timed out"
         : error instanceof UpstreamError ? sanitizeErrorText(error.message, [apiKey]) : "Could not complete a test request";
-      return c.json({ ok: false, status, latencyMs: Date.now() - startedAt, modelCount: config?.models.length ?? 0, error: detail });
+      return c.json({ ok: false, status, latencyMs: Date.now() - startedAt, modelCount: config.models.length, error: detail, details });
     }
   }
 

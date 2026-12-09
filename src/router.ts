@@ -32,15 +32,17 @@ function classifyFailure({ status, code }: UpstreamError) {
   if (status === 401 || status === 403) return "reauth";
   if (status === 404 && code === "model_not_found") return "missing";
   if (status === 400 && code === "content_blocked") return "content";
+  if (status === 400 && code === "context_length_exceeded") return "context";
   if (status === 400 || status === 413 || status === 422) return "client";
   return "other";
 }
 
 const LATENCY_EXPLORATION_AFTER_MS = 60_000;
+const CONTEXT_SAFETY_MARGIN = 256;
 
 const targetKey = (target: RouteTarget): RoutingKey => [target.account_id, target.upstream_model];
 
-function capableTargets(targets: RouteTarget[], input: ChatRequest): RouteTarget[] {
+function promptRequirements(input: ChatRequest) {
   const requiresTools = Boolean(input.tools?.length) || input.search === "auto";
   let requiresVision = false;
   let chars = input.tools ? JSON.stringify(input.tools).length : 0;
@@ -55,10 +57,26 @@ function capableTargets(targets: RouteTarget[], input: ChatRequest): RouteTarget
       for (const call of message.tool_calls ?? []) chars += call.function.arguments.length;
     }
   }
-  const estimatedTokens = Math.ceil(chars / 4) + (input.max_completion_tokens ?? input.max_tokens ?? 0);
-  return targets.filter(({ metadata }) => (!requiresTools || metadata?.supportsTools !== false) &&
-    (!requiresVision || metadata?.supportsVision !== false) &&
-    (metadata?.contextLength === undefined || estimatedTokens <= metadata.contextLength));
+  return { requiresTools, requiresVision, promptTokens: Math.ceil(chars / 4) };
+}
+
+function fitsContext(target: RouteTarget, input: ChatRequest, promptTokens: number): boolean {
+  const contextLength = target.metadata?.contextLength;
+  if (contextLength === undefined) return true;
+  const hasOutputLimit = input.max_completion_tokens !== undefined || input.max_tokens !== undefined ||
+    target.provider === "anthropic" || target.provider === "anthropic-compatible";
+  return promptTokens + (hasOutputLimit ? CONTEXT_SAFETY_MARGIN + 1 : 0) <= contextLength;
+}
+
+function limitCall(call: ProviderCall, target: RouteTarget, promptTokens: number): ProviderCall {
+  const contextLength = target.metadata?.contextLength;
+  if (contextLength === undefined) return call;
+  const maxOutputTokens = contextLength - promptTokens - CONTEXT_SAFETY_MARGIN;
+  const { input } = call;
+  const field = input.max_completion_tokens !== undefined ? "max_completion_tokens" : "max_tokens";
+  const requested = input[field];
+  return { ...call, maxOutputTokens, input: requested !== undefined && requested > maxOutputTokens
+    ? { ...input, [field]: maxOutputTokens } : input };
 }
 
 function promptCacheKey(input: ChatRequest): string {
@@ -118,24 +136,14 @@ type CompletionPayload = {
 
 async function runSearchLoop(
   env: FirecrawlEnv,
-  adapter: ProviderAdapter,
-  call: ProviderCall,
-  apiKey: string,
+  input: ChatRequest,
+  firecrawlNames: ReadonlySet<string>,
   signal: AbortSignal,
-  onTtfb: (ms: number) => void,
-  onUsage: (usage: UpstreamUsage | undefined) => void,
+  send: (input: ChatRequest) => Promise<Response>,
 ): Promise<Response> {
-  const { input } = call;
-  const existingNames = new Set(input.tools?.map((tool) => tool.function.name));
-  const extraTools = FIRECRAWL_TOOLS.filter((tool) => !existingNames.has(tool.function.name));
-  const firecrawlNames = new Set(extraTools.map((tool) => tool.function.name));
-  let current: ChatRequest = {
-    ...input,
-    tools: [...(input.tools ?? []), ...extraTools],
-  };
-
+  let current = input;
   for (let round = 0; round < 3; round++) {
-    const response = await executeProvider(adapter, { ...call, input: current }, apiKey, signal, { onTtfb, onUsage });
+    const response = await send(current);
     const data = await response.json<CompletionPayload>();
     const assistant = data.choices?.[0]?.message;
     const calls = assistant?.tool_calls?.filter((call) => firecrawlNames.has(call.function.name)) ?? [];
@@ -156,7 +164,7 @@ async function runSearchLoop(
     };
   }
 
-  return executeProvider(adapter, { ...call, input: current }, apiKey, signal, { onTtfb, onUsage });
+  return send(current);
 }
 
 export interface RouteChatMeta {
@@ -219,7 +227,13 @@ export async function routeChat(
     return errorResponse(503, "no_provider", "No provider is enabled for this model");
   }
   await attachCachedMetadata(env, targets);
-  const capable = capableTargets(targets, input);
+  const searchTools = input.search === "auto" ? FIRECRAWL_TOOLS.filter((tool) =>
+    !input.tools?.some((existing) => existing.function.name === tool.function.name)) : [];
+  const providerInput = searchTools.length ? { ...input, tools: [...(input.tools ?? []), ...searchTools] } : input;
+  const { requiresTools, requiresVision, promptTokens } = promptRequirements(providerInput);
+  const capable = targets.filter((target) =>
+    (!requiresTools || target.metadata?.supportsTools !== false) &&
+    (!requiresVision || target.metadata?.supportsVision !== false) && fitsContext(target, providerInput, promptTokens));
   if (!capable.length) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 400, errorCode: "no_capable_target" });
     return errorResponse(400, "no_capable_target", "No target supports the requested input and context length");
@@ -268,7 +282,8 @@ export async function routeChat(
   let lastChance = false;
   const created = Math.floor(Date.now() / 1000);
 
-  for (const target of orderedTargets) {
+  for (let i = 0; i < orderedTargets.length; i++) {
+    const target = orderedTargets[i]!;
     if (signal.aborted) return clientDisconnected();
     if (failedAccounts.has(target.account_id)) continue;
     const logFields = { request_id: requestId, account_id: target.account_id, provider: target.provider };
@@ -334,12 +349,12 @@ export async function routeChat(
       } else {
         adapter = adapters[provider]!;
       }
-      const call: ProviderCall = { input, upstreamModel: target.upstream_model, created, accountId: target.account_id,
+      const call: ProviderCall = { input: providerInput, upstreamModel: target.upstream_model, created, accountId: target.account_id,
         routerHop: meta.routerHop, nativeMessages: adapter.nativeMessages ? meta.nativeMessages : undefined,
         supportsReasoning: target.metadata?.supportsReasoning,
       };
       if (input.stream) {
-        return await executeProvider(adapter, call, apiKey, signal, {
+        return await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, {
           output: meta.output,
           onTtfb,
           stream: {
@@ -361,8 +376,12 @@ export async function routeChat(
       let usage: UpstreamUsage | undefined;
       const onUsage = (value: UpstreamUsage | undefined) => { usage = value; };
       const response = input.search === "auto"
-        ? await runSearchLoop(env as FirecrawlEnv, adapter, call, apiKey, signal, onTtfb, onUsage)
-        : await executeProvider(adapter, call, apiKey, signal, { output: meta.output, onTtfb, onUsage });
+        ? await runSearchLoop(env as FirecrawlEnv, providerInput, new Set(searchTools.map((tool) => tool.function.name)), signal, (current) => {
+          const tokens = current === providerInput ? promptTokens : promptRequirements(current).promptTokens;
+          if (!fitsContext(target, current, tokens)) throw new UpstreamError(400, null, "context_length_exceeded");
+          return executeProvider(adapter, limitCall({ ...call, input: current }, target, tokens), apiKey, signal, { onTtfb, onUsage });
+        })
+        : await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { output: meta.output, onTtfb, onUsage });
       success();
       record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model) });
       return response;
@@ -373,8 +392,19 @@ export async function routeChat(
       }
       if (error instanceof StreamIncompleteError) incomplete = { target, usage: error.usage };
       const failure = error instanceof UpstreamError ? error : new UpstreamError();
-      failures.push(failure.status);
       const kind = recordFailure(failure, "initial");
+      // Keep provider 400s caused by context out of the content-blocked aggregate.
+      failures.push(kind === "context" ? 502 : failure.status);
+      if (kind === "context") {
+        const contextLength = target.metadata?.contextLength;
+        if (contextLength !== undefined) {
+          // Prefer larger windows without discarding lower-ranked or unmeasured targets.
+          const pending = orderedTargets.splice(i + 1);
+          const isLarger = (next: RouteTarget) => (next.metadata?.contextLength ?? 0) > contextLength;
+          orderedTargets.push(...pending.filter(isLarger), ...pending.filter((next) => !isLarger(next)));
+        }
+        continue;
+      }
       if (kind === "client") {
         record({ ...account, httpStatus: failure.status, errorCode: "provider_rejected_request" });
         return errorResponse(failure.status, "provider_rejected_request", failure.status === 413

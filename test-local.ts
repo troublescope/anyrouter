@@ -827,13 +827,17 @@ await scenario("capabilities and cheapest: filter tools/context before ranking, 
   mockProvider.reset();
   const tools = [{ type: "function", function: { name: "lookup" } }];
   assert(await accepted("combo", { tools }) === "anthropic", "known non-tool target must not be attempted");
-  assert(await accepted("combo", { max_tokens: 200 }) === "anthropic", "known context length must fit prompt plus requested completion");
+  assert(await accepted("combo", { max_tokens: 200 }) === "anthropic", "skip context windows with no room for output after the safety margin");
+  assert(await accepted("combo", { max_completion_tokens: 1000 }) === "anthropic" && mockProvider.calls.at(-1)?.body.max_tokens === 742,
+    "clamp the requested output to the remaining context: 1000 - 2 prompt tokens - 256 margin");
   assert(await accepted("openai/other", { tools, max_tokens: 1200 }) === "openai", "unknown metadata must not exclude a target");
   const before = mockProvider.calls.length;
-  const noFit = await chat("combo", { max_completion_tokens: 1000 });
+  const noFit = await chat("combo", { max_tokens: 1, messages: [{ role: "user", content: "a".repeat(4000) }] });
   assert(noFit.status === 400 && (await noFit.json()).error.code === "no_capable_target" && mockProvider.calls.length === before,
     "requests with no capable targets must fail before fetch");
   assert(await accepted() === "openai", "default strategy must honor stored priority");
+  const { body } = mockProvider.calls.at(-1)!;
+  assert(!("max_tokens" in body) && !("max_completion_tokens" in body), "OpenAI-compatible adapters must not add a token limit");
   await withStrategy("cheapest", async () => {
     assert(await accepted() === "anthropic", "known free model must beat a paid model regardless of priority");
   });

@@ -114,6 +114,12 @@
                 {probe.ok ? (account.custom ? " · Connected" : ` · ${probe.modelCount} models`) : (probe.error ? ` · ${probe.error}` : "")}
               {/if}
             </p>
+            {#if probe?.details?.requestBodies.length}
+              <details class="probe-details">
+                <summary>Request {probe.details.requestBodies.length === 1 ? "body" : "bodies"}</summary>
+                <pre><code>{probe.details.requestBodies.join("\n\n")}</code></pre>
+              </details>
+            {/if}
           </div>
           <span class={`badge ${status.health === "ok" ? "active" : status.health === "dead" ? "warn" : ""}`}>
             {status.label}
@@ -183,3 +189,9 @@
     </div>
   </Modal>
 {/if}
+
+<style>
+  .probe-details { margin-block-start: 4px; font-size: 12px; }
+  .probe-details summary { cursor: pointer; }
+  .probe-details pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>

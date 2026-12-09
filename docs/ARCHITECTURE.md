@@ -35,20 +35,24 @@ routeChat (src/router.ts)
        c. findAutoTargets(env, model)         src/catalog.ts:307-346 "auto" → top model per account; otherwise any
                                                                              catalog id (or suffix) across accounts (≤8 targets)
      No rows for an existing-but-disabled model → 404 model_not_found; model exists, zero enabled routes → 503 no_provider.
-  2. Filter using cached catalog metadata: known tool/vision support and context length must fit;
-     unknown metadata passes. No match → 400 no_capable_target.
+  2. Filter using cached catalog metadata: known tool/vision support and the estimated
+     prompt must fit. If an output limit is needed, reserve 256 tokens and skip targets
+     with no room left. Unknown metadata passes. No match → 400 no_capable_target.
   3. Read at most one batched health snapshot for the candidates, reuse it in the isolate
      for 5 seconds, and treat targets as healthy if the snapshot fails. Skip active holds.
      If only soft-open targets remain, try the one with the earliest deadline.
   4. Rank by the combo strategy: priority (rendezvous hash breaks equal priorities),
      DO-backed round robin, weighted random, latency EWMA, or catalog price (free first).
   5. Resolve each target's credential (encrypted D1 or legacy secret), claim an expired
-     breaker's single probe if needed, then execute. search=auto injects server-side
-     web_fetch/web_search tools, up to 3 rounds before a final provider call.
+     breaker's single probe if needed, then execute. Clamp output limits separately for
+     each known context window. Only Anthropic supplies a default when none was requested.
+     search=auto injects server-side web_fetch/web_search tools, up to 3 rounds before a
+     final provider call, and rechecks the budget as tool results accumulate.
   6. On failure, classify before fallback. 429 and transient failures update the model's
      breaker; 401/403 hold the account for 30 minutes; content-blocked and model-not-found
-     hold the target for 12 seconds and 10 minutes respectively. Client-caused
-     400/413/422 stop immediately; other 4xx allow one fallback without a cooldown.
+     hold the target for 12 seconds and 10 minutes respectively. Context overflow 400s
+     prefer a remaining target with a larger known context and do not trigger cooldowns.
+     Client-caused 400/413/422 stop immediately; other 4xx allow one fallback without a cooldown.
      Health writes run via waitUntil except synchronous state transitions such as probe claims.
 
 Provider execution (src/providers/execute.ts)
@@ -165,7 +169,7 @@ or identify other hostnames serving this Worker.
 | `POST /admin/api/accounts` | Create with `name`, `type`, `base_url`, and `apiKey`; optional `enabled`, `auth_style`, `anthropic_version`, `extra_headers`, `request_timeout_ms`, `models`, and `models_source`. |
 | `GET`, `PATCH`, `DELETE /admin/api/accounts/:id` | Read, update, or delete. The type is fixed. Omit `apiKey` and `extra_headers` to keep them; `{}` clears headers. Neither secret is returned. |
 | `POST /admin/api/accounts/fetch-models` | Preview model IDs and known capabilities. Send `type`, `base_url`, and the connection settings; `accountId` lets you reuse an existing account's credentials. This does not save changes. |
-| `POST /admin/api/accounts/:id/test` | Send `max_tokens: 1` to the first saved model and return status, latency, and a sanitized diagnostic. |
+| `POST /admin/api/accounts/:id/test` | Send `hi` to the first saved model with `max_tokens: 16`; retry once with `max_completion_tokens: 16` if the upstream requires it. Return status, latency, a sanitized upstream error on failure, and the sanitized JSON bodies in `details.requestBodies` (no headers). |
 
 `models` contains `{id, alias?, context_length?, supports_tools?, supports_vision?, supports_reasoning?}`.
 Leave unknown limits or capabilities unset. Save an imported list with `models_source: "fetch"`;
