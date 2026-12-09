@@ -14,7 +14,7 @@
     Wrench,
   } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
-  import { loadConfig, type AccountTestResult } from "./api";
+  import { loadConfig, ApiError, type AccountTestResult } from "./api";
   import { clearAdminCache, hydrateConfigFromCache, readAdminCache, writeAdminCache } from "./cache";
   import AgentSetupPage from "./AgentSetupPage.svelte";
   import CommandPalette, { type PageId } from "./CommandPalette.svelte";
@@ -35,6 +35,7 @@
 
   const initialCache = readAdminCache();
   let config = $state<AdminConfig | null>(initialCache ? hydrateConfigFromCache(initialCache) : null);
+  let loading = $state(config === null);
   let loadError = $state("");
   let notice = $state("");
   let activePage = $state<PageId>("dashboard");
@@ -64,6 +65,7 @@
 
   async function reload(silent = false, options?: { refresh?: boolean }) {
     if (!silent) refreshing = true;
+    if (config === null) loading = true;
     loadError = "";
     try {
       const next = await loadConfig(undefined, options);
@@ -78,6 +80,31 @@
       loadError = error instanceof Error ? error.message : m.common_load_failed();
     } finally {
       refreshing = false;
+      if (config === null && !loadError) loading = true;
+      else if (config !== null) loading = false;
+      else loading = false;
+    }
+  }
+
+  function delay(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function loadWithRetry() {
+    const backoffs = [1000, 2000, 4000];
+    for (let attempt = 0; ; attempt++) {
+      loading = config === null;
+      try {
+        await reload();
+        if (config !== null) { loading = false; return; }
+        if (!loadError) { loading = false; return; }
+        throw new Error(loadError);
+      } catch (error) {
+        if (attempt >= backoffs.length) { loading = false; return; }
+        let wait = backoffs[attempt] ?? 1000;
+        if (error instanceof ApiError && error.retryAfterMs > 0) wait = Math.max(wait, error.retryAfterMs);
+        await delay(wait);
+      }
     }
   }
 
@@ -85,6 +112,7 @@
     clearAdminCache();
     liveEnabled = false;
     config = null;
+    loading = false;
     loadError = m.common_cache_cleared();
   }
 
@@ -122,7 +150,7 @@
   });
 
   onMount(() => {
-    void reload();
+    void loadWithRetry();
     window.addEventListener("keydown", handleKeyDown);
   });
 
@@ -176,7 +204,7 @@
         <li>
           <button type="button" class={activePage === "dashboard" ? "active" : ""} onclick={() => { activePage = "dashboard"; }}>
             <span class="nav-left"><Activity size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_dashboard()}</span>
-            <span class="nav-count">{config?.recentLogs.length ?? 0}</span>
+            <span class="nav-count">{loading || !config ? "…" : config.recentLogs.length}</span>
           </button>
         </li>
         <li>
@@ -253,13 +281,16 @@
         description={m.dashboard_description()}
         {...headerProps}
       />
-      {#if loadError}
+      {#if loadError && !loading}
         <div class="error-panel">
           <p role="alert">{loadError}</p>
-          <button type="button" class="button" onclick={() => void reload()}>{m.common_retry()}</button>
+          <button type="button" class="button" onclick={() => void loadWithRetry()}>{m.common_retry()}</button>
         </div>
       {:else}
-        <div class="loading">{m.common_loading_config()}</div>
+        <div class="loading" aria-busy="true">
+          <div class="skeleton-row" aria-hidden="true"><span class="skeleton skeleton-card"></span><span class="skeleton skeleton-card"></span><span class="skeleton skeleton-card"></span><span class="skeleton skeleton-card"></span></div>
+          <p>{m.common_loading_config()}</p>
+        </div>
       {/if}
     {:else}
       {#if loadError}

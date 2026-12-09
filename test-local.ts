@@ -1316,6 +1316,57 @@ await scenario("usage: 404 unknown model is logged with error_code and null acco
   assert(row && row.http_status === 404 && row.account_id === null, `bad log row ${JSON.stringify(row)}`);
 });
 
+// First-load dashboard behaviour: `GET /admin/api/config` must never answer a
+// failed or empty stats read with silent zeros. A D1 failure surfaces as
+// 503 config_unavailable so the SPA can show an error + retry instead of
+// rendering 0 / "No chat requests logged yet". The slow-first-load and
+// 429-first-call cases are covered against the same endpoint semantics:
+// auth-lockout 429 carries Retry-After (client backoff honours it), and a
+// slow D1 read still resolves to real data rather than a partial payload.
+await scenario("admin first load: D1 stats failure is 503 config_unavailable, not silent zeros", async () => {
+  const savedPrepare = ctx.env.DB.prepare.bind(ctx.env.DB);
+  let failStatsOnce = true;
+  ctx.env.DB.prepare = ((sql: string, ...rest: unknown[]) => {
+    const stmt = savedPrepare(sql, ...rest);
+    if (failStatsOnce && /FROM usage_logs/.test(sql)) {
+      failStatsOnce = false;
+      return {
+        ...stmt,
+        first: async () => { throw new Error("simulated D1 failure"); },
+        all: async () => { throw new Error("simulated D1 failure"); },
+      };
+    }
+    return stmt;
+  }) as typeof ctx.env.DB.prepare;
+  try {
+    const failed = await ctx.fetch("/admin/api/config", { headers: { Authorization: basic } });
+    assert(failed.status === 503, `expected 503 on stats failure, got ${failed.status}`);
+    const body = await failed.json() as { error?: { code?: string } };
+    assert(body.error?.code === "config_unavailable", `expected config_unavailable, got ${JSON.stringify(body)}`);
+    const recovered = await ctx.fetch("/admin/api/config", { headers: { Authorization: basic } });
+    assert(recovered.status === 200, `expected 200 after recovery, got ${recovered.status}`);
+    const cfg = await recovered.json() as { usageSummary?: { totalRequests?: number }; recentLogs?: unknown[] };
+    assert(typeof cfg.usageSummary?.totalRequests === "number", "recovered config must carry a numeric usageSummary");
+    assert(Array.isArray(cfg.recentLogs), "recovered config must carry recentLogs array");
+  } finally {
+    ctx.env.DB.prepare = savedPrepare;
+  }
+});
+
+await scenario("admin first load: 429 lockout carries Retry-After so the client can back off", async () => {
+  const ip = "198.51.100.99";
+  const wrong = `Basic ${btoa("admin:wrong-password")}`;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await ctx.fetch("/admin/api/config", { headers: { Authorization: wrong, "CF-Connecting-IP": ip } });
+  }
+  const locked = await ctx.fetch("/admin/api/config", {
+    headers: { Authorization: basic, "CF-Connecting-IP": ip },
+  });
+  assert(locked.status === 429, `expected 429 lockout, got ${locked.status}`);
+  assert(Number(locked.headers.get("Retry-After")) > 0, "lockout must carry Retry-After for client backoff");
+  assert((await locked.json()).error.code === "auth_locked_out", "expected auth_locked_out code");
+});
+
 const failed = results.filter((r) => !r.ok);
 realLog(`\n${results.length - failed.length}/${results.length} scenarios passed`);
 if (failed.length) {

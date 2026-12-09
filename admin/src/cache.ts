@@ -77,25 +77,12 @@ export function clearAdminCache(): void {
   }
 }
 
-export function hydrateConfigFromCache(cached: CachedAdminData): AdminConfig {
-  return {
-    accounts: cached.accounts,
-    providers: cached.providers,
-    combos: cached.combos,
-    keys: [],
-    firecrawlConfigured: false,
-    usageSummary: {
-      totalRequests: 0,
-      successRequests: 0,
-      avgLatencyMs: 0,
-      totalTokens: 0,
-      cachedTokens: 0,
-      promptTokens: 0,
-      totalCostUsdMicros: 0,
-      cacheSavingsUsdMicros: 0,
-    },
-    recentLogs: [],
-    discoveredModels: cached.discoveredModels,
-    ...(cached.staleProviders ? { staleProviders: cached.staleProviders } : {}),
-  };
+export function hydrateConfigFromCache(cached: CachedAdminData): AdminConfig | null {
+  // Stats and recent logs are intentionally NOT hydrated from cache: the local
+  // cache only stores safe account/combo display fields (see writeAdminCache).
+  // Hydrating them as zeros made the dashboard render "0 requests" and an empty
+  // log before the first server fetch completed. Return null so the UI shows a
+  // skeleton until real server data arrives instead of zero-filled placeholders.
+  void cached;
+  return null;
 }

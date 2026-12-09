@@ -8,6 +8,7 @@ import { invalidateAccountModelCache, parseProviderModelIds, parseProviderModelM
 import { decryptCredential, encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
 import { FIRECRAWL_CREDENTIAL_ID, readStoredFirecrawlKeys, type FirecrawlEnv } from "../firecrawl";
 import { adapters } from "../providers";
+import { FREEPI_CLI_VERSION } from "../providers/freepi";
 import { customProviderAdapter, decryptCustomHeaders, publicCustomProvider, readCustomProvider, validateCustomBaseUrl, type StoredCustomProvider } from "../providers/custom";
 import { executeProvider } from "../providers/execute";
 import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from "../providers/types";
@@ -115,9 +116,15 @@ admin.get("/assets/:file", (c) => {
   if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2)$/.test(file)) return notFound("Asset not found");
   return c.env.ADMIN_ASSETS.fetch(`https://assets.local/assets/${file}`);
 });
-admin.get("/api/config", async (c) => c.json(await listAdminConfig(c.env, {
-  refreshModels: c.req.query("refresh") === "1", routerHop: c.var.routerHop,
-})));
+admin.get("/api/config", async (c) => {
+  try {
+    return c.json(await listAdminConfig(c.env, {
+      refreshModels: c.req.query("refresh") === "1", routerHop: c.var.routerHop,
+    }));
+  } catch {
+    return errorResponse(503, "config_unavailable", "Admin configuration could not be loaded; try again shortly");
+  }
+});
 
 const accountCreateSchema = z.union([createAccountSchema, createCustomProviderSchema]);
 admin.post("/api/accounts", async (c) => {
@@ -236,6 +243,52 @@ admin.delete("/api/keys/:id", async (c) => {
 });
 
 const FREEPI_AUTH_URL = "https://api.freepi.ai";
+const FREEPI_CONSENT_VERSION = "4";
+
+function freepiHttpsUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+admin.post("/api/freepi/connect", async () => {
+  let res: Response;
+  try {
+    res = await fetch(`${FREEPI_AUTH_URL}/auth/connect/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-freepi-signin-exp": "1" },
+      body: JSON.stringify({
+        consent_version: FREEPI_CONSENT_VERSION,
+        client: { os: "linux", cli_version: FREEPI_CLI_VERSION },
+      }),
+      signal: AbortSignal.timeout(15_000),
+      redirect: "error",
+    });
+  } catch (error) {
+    throw new AdminError(502, "freepi_upstream_error", `Could not reach FreePi: ${error instanceof Error ? error.message : "network error"}`);
+  }
+  if (!res.ok) throw new AdminError(502, "freepi_upstream_error", `FreePi connect failed (${res.status})`);
+  const connect = await res.json<{
+    session_id?: string; confirm_code?: string; connect_url?: string; interval?: number; expires_in?: number; poll_secret?: string;
+  }>();
+  const connectUrl = freepiHttpsUrl(connect.connect_url);
+  if (!connect.session_id || !connect.confirm_code?.trim() || !connectUrl) {
+    throw new AdminError(502, "freepi_upstream_error", "FreePi returned an incomplete connect session");
+  }
+  return Response.json({
+    sessionId: connect.session_id,
+    confirmCode: connect.confirm_code,
+    connectUrl,
+    interval: typeof connect.interval === "number" && Number.isFinite(connect.interval) ? Math.max(1, connect.interval) : 2,
+    expiresIn: typeof connect.expires_in === "number" && Number.isFinite(connect.expires_in) ? connect.expires_in : 1800,
+    ...(connect.poll_secret ? { pollSecret: connect.poll_secret } : {}),
+    flow: "connect" as const,
+  });
+});
 
 admin.post("/api/freepi/device", async () => {
   let res: Response;
@@ -262,7 +315,7 @@ admin.post("/api/freepi/device", async () => {
     consent = await fetch(`${FREEPI_AUTH_URL}/auth/consent`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session_id: device.session_id, consent_version: "4" }),
+      body: JSON.stringify({ session_id: device.session_id, consent_version: FREEPI_CONSENT_VERSION }),
       signal: AbortSignal.timeout(15_000),
       redirect: "follow",
     });
@@ -277,14 +330,16 @@ admin.post("/api/freepi/device", async () => {
     interval: typeof device.interval === "number" && Number.isFinite(device.interval) ? Math.max(1, device.interval) : 5,
     expiresIn: typeof device.expires_in === "number" && Number.isFinite(device.expires_in) ? device.expires_in : 600,
     ...(device.poll_secret ? { pollSecret: device.poll_secret } : {}),
+    flow: "device" as const,
   });
 });
 
 admin.post("/api/freepi/poll", async (c) => {
-  const { sessionId, pollSecret, accountId, label, enabled } = await parseBody(c.req.raw, freepiPollSchema);
+  const { sessionId, pollSecret, accountId, label, enabled, flow } = await parseBody(c.req.raw, freepiPollSchema);
+  const pollPath = flow === "connect" ? "/auth/connect/poll" : "/auth/token";
   let res: Response;
   try {
-    res = await fetch(`${FREEPI_AUTH_URL}/auth/token`, {
+    res = await fetch(`${FREEPI_AUTH_URL}${pollPath}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, ...(pollSecret ? { poll_secret: pollSecret } : {}) }),

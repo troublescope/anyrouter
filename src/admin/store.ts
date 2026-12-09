@@ -43,15 +43,14 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       FROM usage_logs`).first<{
       totalRequests: number; successRequests: number | null; avgLatencyMs: number;
       totalTokens: number; cachedTokens: number; promptTokens: number; totalCostUsdMicros: number; cacheSavingsUsdMicros: number;
-    }>().catch(() => null),
+    }>(),
     env.DB.prepare(`SELECT request_id AS requestId, account_id AS accountId, router_key_id AS routerKeyId,
       (SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id) AS keyName,
       requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
       http_status AS httpStatus, error_code AS errorCode, streamed, latency_ms AS latencyMs,
       prompt_tokens AS promptTokens, completion_tokens AS completionTokens, cached_tokens AS cachedTokens,
       cost_usd_micros AS costUsdMicros, created_at AS createdAt
-      FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>()
-      .catch(() => ({ results: [] })),
+      FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>(),
     env.DB.prepare(`SELECT router_key_id AS keyId,
         COALESCE((SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id), 'tanpa nama') AS keyName,
         requested_model AS requestedModel, provider,
@@ -61,16 +60,14 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       WHERE created_at >= unixepoch() - 60 AND router_key_id IS NOT NULL
       GROUP BY router_key_id, requested_model, provider
       ORDER BY requestCount DESC`)
-      .all<{ keyId: string; keyName: string; requestedModel: string; provider: string | null; requestCount: number; successCount: number }>()
-      .catch(() => ({ results: [] })),
+      .all<{ keyId: string; keyName: string; requestedModel: string; provider: string | null; requestCount: number; successCount: number }>(),
     discoverPrefixedModelsWithMeta(env, { forceRefresh: options.refreshModels, routerHop: options.routerHop }).catch(() => ({ models: [], staleProviders: [], modelMetadata: {} })),
     env.DB.prepare(`SELECT account_id AS accountId,
       ROUND(AVG(latency_ms)) AS avgLatencyMs,
       SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS successRate,
       COUNT(*) AS sampleCount
       FROM usage_logs WHERE account_id IS NOT NULL GROUP BY account_id`)
-      .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>()
-      .catch(() => ({ results: [] })),
+      .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>(),
   ]);
   const health = await (async () => {
     try {

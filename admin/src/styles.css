@@ -80,6 +80,7 @@
     --ok-pale-dark: rgba(76, 195, 138, 0.14);
     --warn-dark: #eab308;
     --warn-pale-dark: rgba(234, 179, 8, 0.14);
+    --warn-pale-ink-dark: #facc15;
     --danger-dark: #e5484d;
     --danger-hover-dark: #f05d62;
     --danger-text-dark: #f28b94;
@@ -90,6 +91,7 @@
     --ok-pale-light: rgba(22, 163, 74, 0.12);
     --warn-light: #ca8a04;
     --warn-pale-light: rgba(202, 138, 4, 0.12);
+    --warn-pale-ink-light: #854f0b;
     --danger-light: #dc2626;
     --danger-hover-light: #b91c1c;
     --danger-text-light: #b91c1c;
@@ -119,6 +121,8 @@
     --ok-pale: var(--ok-pale-dark);
     --warn: var(--warn-dark);
     --warn-pale: var(--warn-pale-dark);
+    --warn-pale-ink: var(--warn-pale-ink-dark);
+    --danger-text-strong: var(--danger-text-dark);
     --danger: var(--danger-dark);
     --danger-hover: var(--danger-hover-dark);
     --danger-text: var(--danger-text-dark);
@@ -146,11 +150,13 @@
       --ok-pale: light-dark(var(--ok-pale-light), var(--ok-pale-dark));
       --warn: light-dark(var(--warn-light), var(--warn-dark));
       --warn-pale: light-dark(var(--warn-pale-light), var(--warn-pale-dark));
+      --warn-pale-ink: light-dark(var(--warn-pale-ink-light), var(--warn-pale-ink-dark));
       --danger: light-dark(var(--danger-light), var(--danger-dark));
       --danger-hover: light-dark(var(--danger-hover-light), var(--danger-hover-dark));
       --danger-text: light-dark(var(--danger-text-light), var(--danger-text-dark));
       --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
       --danger-bg-ink: light-dark(var(--danger-bg-ink-light), var(--danger-bg-ink-dark));
+      --danger-text-strong: light-dark(var(--danger-text-light), var(--danger-text-dark));
       /* #e6fffb would vanish on the light rail; use the logo tile ink instead. */
       --brand-any: light-dark(#0f2a27, #e6fffb);
       --brand-router: light-dark(#0a6e5b, #2dd4bf);
@@ -801,6 +807,9 @@
   .error-panel, .form-error { background: var(--danger-bg); color: var(--danger-bg-ink); }
   .error-panel .button { margin-block-start: 8px; }
   .loading { display: grid; gap: 8px; color: var(--muted); }
+  .skeleton-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 12px; }
+  .skeleton { display: block; background: var(--surface-raised); border: 1px solid var(--line); border-radius: 12px; }
+  .skeleton-card { min-block-size: 88px; }
 
   dialog { box-sizing: border-box; inline-size: min(640px, calc(100% - 20px)); max-block-size: calc(100dvh - 20px); overflow: auto; border: 1px solid var(--control-border); border-radius: 12px; padding: 16px; color: var(--ink); background: var(--surface); }
   @media (min-width: 640px) {

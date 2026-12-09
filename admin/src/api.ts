@@ -2,6 +2,17 @@ import type { AdminConfig, CreatedRouterKey, CustomProviderModel } from "../../s
 import { clearAdminCache } from "./cache";
 import * as m from "./paraglide/messages.js";
 
+export class ApiError extends Error {
+  status: number;
+  retryAfterMs: number;
+  constructor(message: string, status: number, retryAfterMs = 0) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
 async function request<T>(path: string, { body, ...options }: { method?: string; body?: object; signal?: AbortSignal } = {}): Promise<T> {
   let response: Response;
   try {
@@ -21,7 +32,9 @@ async function request<T>(path: string, { body, ...options }: { method?: string;
   if (!response.ok) {
     const data: { error?: { message?: string; param?: string } } | null = await response.json().catch(() => null);
     const message = data?.error?.message ?? m.common_request_failed({ status: response.status });
-    throw new Error(data?.error?.param ? m.common_request_failed_param({ message, param: data.error.param }) : message);
+    const retryAfter = Number.parseInt(response.headers.get("Retry-After") ?? "", 10);
+    const retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
+    throw new ApiError(data?.error?.param ? m.common_request_failed_param({ message, param: data.error.param }) : message, response.status, retryAfterMs);
   }
   return response.status === 204 ? undefined as T : response.json();
 }
@@ -43,7 +56,20 @@ export interface FreePiDeviceSession {
   interval: number;
   expiresIn: number;
   pollSecret?: string;
+  flow: "device";
 }
+
+export interface FreePiConnectSession {
+  sessionId: string;
+  confirmCode: string;
+  connectUrl: string;
+  interval: number;
+  expiresIn: number;
+  pollSecret?: string;
+  flow: "connect";
+}
+
+export type FreePiSession = FreePiDeviceSession | FreePiConnectSession;
 
 export type FreePiPollResult =
   | { status: "complete"; accountId: string }
@@ -56,7 +82,8 @@ export interface AntigravitySession {
 }
 
 export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
-export const startFreePiAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST", body: {} });
+export const startFreePiAuth = () => request<FreePiSession>("/freepi/connect", { method: "POST", body: {} });
+export const startFreePiDeviceAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST", body: {} });
 export const pollFreePiAuth = (body: object, signal?: AbortSignal) => request<FreePiPollResult>("/freepi/poll", { method: "POST", body, signal });
 export const startAntigravitySession = () => request<AntigravitySession>("/antigravity/session", { method: "POST", body: {} });
 export const pollAntigravityAuth = (body: object, signal?: AbortSignal) =>

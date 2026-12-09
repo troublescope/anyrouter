@@ -86,6 +86,34 @@ describe("admin dashboard", () => {
     expect((await admin("/api/config", { ip })).status).toBe(200);
   });
 
+  it("returns 503 config_unavailable instead of silent zeros when a stats query fails", async () => {
+    const db = env.DB as unknown as { prepare: (sql: string) => unknown };
+    const original = db.prepare.bind(env.DB);
+    let failed = false;
+    db.prepare = ((sql: string) => {
+      const stmt = original(sql) as { first: () => Promise<unknown>; all: () => Promise<unknown> };
+      if (!failed && /FROM\s+usage_logs/i.test(sql)) {
+        failed = true;
+        return {
+          ...stmt,
+          first: async () => { throw new Error("simulated D1 failure"); },
+          all: async () => { throw new Error("simulated D1 failure"); },
+        };
+      }
+      return stmt;
+    }) as typeof env.DB.prepare;
+    try {
+      const res = await admin("/api/config");
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ error: { code: "config_unavailable" } });
+    } finally {
+      db.prepare = original as typeof env.DB.prepare;
+    }
+    const recovered = await config();
+    expect(typeof recovered.usageSummary.totalRequests).toBe("number");
+    expect(Array.isArray(recovered.recentLogs)).toBe(true);
+  });
+
   it("fails Antigravity login clearly when ANTIGRAVITY_CLIENT_SECRET is not configured", async () => {
     const response = await admin("/api/antigravity/poll", {
       method: "POST",

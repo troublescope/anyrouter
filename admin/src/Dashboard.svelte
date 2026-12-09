@@ -93,8 +93,8 @@
 <section class="stats-grid" aria-label={m.dashboard_aria_telemetry()}>
   <div class="stat-card">
     <div class="stat-head">
-      <span class="stat-label">{m.dashboard_requests()}</span>
-      <span class="stat-scope">{m.dashboard_recent_count({ count: formatNumber(chronological.length) })}</span>
+      <span class="stat-label">{m.dashboard_requests()} · {m.dashboard_total()}</span>
+      <span class="stat-scope">{m.dashboard_in_log({ count: formatNumber(chronological.length) })}</span>
     </div>
     <div class="stat-main">
       <div class="stat-value">{formatNumber(config.usageSummary.totalRequests)}</div>
