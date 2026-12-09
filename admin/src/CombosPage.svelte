@@ -5,6 +5,7 @@
   import ComboModal from "./ComboModal.svelte";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     config: AdminConfig;
@@ -39,7 +40,7 @@
     busy = true;
     try {
       await saveCombo(combo.id, { enabled: combo.enabled, routes: nextRoutes });
-      await onReload(`Updated fallback priority for ${combo.id}.`);
+      await onReload(m.combos_updated_priority({ id: combo.id }));
     } finally {
       busy = false;
     }
@@ -52,9 +53,9 @@
     try {
       await remove("combos", combo.id);
       panel = null;
-      await onReload(`Deleted combo ${combo.id}.`);
+      await onReload(m.combos_deleted({ id: combo.id }));
     } catch (err) {
-      deleteError = err instanceof Error ? err.message : "Failed to delete combo.";
+      deleteError = err instanceof Error ? err.message : m.combos_delete_failed();
     } finally {
       busy = false;
     }
@@ -62,8 +63,8 @@
 </script>
 
 <PageHeader
-  title="Model combos"
-  description="Configure fallback aliases and drag route targets to reorder priority"
+  title={m.combos_title()}
+  description={m.combos_description()}
   {...header}
 >
   {#snippet actions()}
@@ -73,7 +74,7 @@
       disabled={config.accounts.length === 0}
       onclick={() => { panel = { type: "add" }; }}
     >
-      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Create combo
+      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.combos_create()}
     </button>
   {/snippet}
 </PageHeader>
@@ -122,7 +123,7 @@
                     {/if}
                     <span class="priority">{index + 1}</span>
                     <span>
-                      {accountLabels.get(target.accountId) ?? "Unknown account"}
+                      {accountLabels.get(target.accountId) ?? m.combos_unknown_account()}
                       <span class="meta-divider"></span>
                       <code>{target.upstreamModel}</code>
                     </span>
@@ -130,18 +131,18 @@
                 {/each}
               </ol>
             {:else}
-              <p>No upstream targets</p>
+              <p>{m.combos_no_targets()}</p>
             {/if}
           </div>
           <span class={`badge ${combo.enabled ? "active" : ""}`}>
-            {combo.enabled ? "Enabled" : "Disabled"}
+            {combo.enabled ? m.combos_enabled() : m.combos_disabled()}
           </span>
           <div class="row-actions">
             <button type="button" class="button" onclick={() => { panel = { type: "edit", combo }; }}>
-              Edit
+              {m.common_edit()}
             </button>
             <button type="button" class="button quiet-danger" onclick={() => { deleteError = ""; panel = { type: "delete", combo }; }}>
-              Delete
+              {m.common_delete()}
             </button>
           </div>
         </li>
@@ -149,7 +150,7 @@
     </ul>
   {:else}
     <p class="empty">
-      {config.accounts.length ? "Create a combo to give clients a stable model alias." : "Add a provider account to unlock model combos."}
+      {config.accounts.length ? m.combos_empty_with_accounts() : m.combos_empty_no_accounts()}
     </p>
   {/if}
 </section>
@@ -172,16 +173,16 @@
 {:else if panel?.type === "delete"}
   {@const target = panel.combo}
   <Modal
-    title="Delete model combo?"
-    description={`Clients will no longer be able to use ${target.id} as a model alias.`}
+    title={m.combos_delete_title()}
+    description={m.combos_delete_description({ id: target.id })}
     {busy}
     error={deleteError}
     onClose={() => { panel = null; }}
   >
     <div class="form-actions">
-      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>Cancel</button>
+      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
       <button type="button" class="button danger" disabled={busy} onclick={() => void confirmDelete(target)}>
-        {busy ? "Deleting…" : "Delete"}
+        {busy ? m.common_deleting() : m.common_delete()}
       </button>
     </div>
   </Modal>

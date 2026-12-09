@@ -2,6 +2,7 @@
   import { tick } from "svelte";
   import { Activity, Copy, Globe, KeyRound, Layers3, Search, Server } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
+  import * as m from "./paraglide/messages.js";
 
   export type PageId = "dashboard" | "accounts" | "models" | "combos" | "keys" | "webfetch" | "skills" | "setup";
 
@@ -38,37 +39,37 @@
 
   let allItems = $derived.by<CommandItem[]>(() => {
     const pages: CommandItem[] = [
-      { id: "page-dashboard", group: "Pages", title: "Dashboard", meta: "Overview", icon: "page", action: () => onNavigate("dashboard") },
-      { id: "page-accounts", group: "Pages", title: "Providers", meta: `${config?.accounts.length ?? 0} accounts`, icon: "page", action: () => onNavigate("accounts") },
-      { id: "page-models", group: "Pages", title: "Models", meta: `${config?.discoveredModels.length ?? 0} discovered`, icon: "page", action: () => onNavigate("models") },
-      { id: "page-combos", group: "Pages", title: "Model combos", meta: `${config?.combos.length ?? 0} aliases`, icon: "page", action: () => onNavigate("combos") },
-      { id: "page-keys", group: "Pages", title: "Router keys", meta: `${config?.keys.length ?? 0} keys`, icon: "page", action: () => onNavigate("keys") },
-      { id: "page-webfetch", group: "Pages", title: "WebFetch", meta: config?.firecrawlConfigured ? "Configured" : "Unconfigured", icon: "page", action: () => onNavigate("webfetch") },
-      { id: "page-skills", group: "Pages", title: "Skills", meta: "SKILL.md", icon: "page", action: () => onNavigate("skills") },
-      { id: "page-setup", group: "Pages", title: "Agent setup", meta: "Tools", icon: "page", action: () => onNavigate("setup") },
+      { id: "page-dashboard", group: m.command_palette_group_pages(), title: m.sidebar_dashboard(), meta: m.command_palette_page_dashboard_meta(), icon: "page", action: () => onNavigate("dashboard") },
+      { id: "page-accounts", group: m.command_palette_group_pages(), title: m.sidebar_providers(), meta: m.command_palette_page_accounts_meta({ count: config?.accounts.length ?? 0 }), icon: "page", action: () => onNavigate("accounts") },
+      { id: "page-models", group: m.command_palette_group_pages(), title: m.sidebar_models(), meta: m.command_palette_page_models_meta({ count: config?.discoveredModels.length ?? 0 }), icon: "page", action: () => onNavigate("models") },
+      { id: "page-combos", group: m.command_palette_group_pages(), title: m.combos_title(), meta: m.command_palette_page_combos_meta({ count: config?.combos.length ?? 0 }), icon: "page", action: () => onNavigate("combos") },
+      { id: "page-keys", group: m.command_palette_group_pages(), title: m.sidebar_router_keys(), meta: m.command_palette_page_keys_meta({ count: config?.keys.length ?? 0 }), icon: "page", action: () => onNavigate("keys") },
+      { id: "page-webfetch", group: m.command_palette_group_pages(), title: m.sidebar_webfetch(), meta: config?.firecrawlConfigured ? m.command_palette_webfetch_configured() : m.command_palette_webfetch_unconfigured(), icon: "page", action: () => onNavigate("webfetch") },
+      { id: "page-skills", group: m.command_palette_group_pages(), title: m.sidebar_skills(), meta: m.command_palette_page_skills_meta(), icon: "page", action: () => onNavigate("skills") },
+      { id: "page-setup", group: m.command_palette_group_pages(), title: m.sidebar_agent_setup(), meta: m.command_palette_page_setup_meta(), icon: "page", action: () => onNavigate("setup") },
     ];
 
     const combos: CommandItem[] = (config?.combos ?? []).map((c) => ({
       id: `combo-${c.id}`,
-      group: "Combos",
+      group: m.command_palette_group_combos(),
       title: c.id,
-      meta: `${c.routes.length} routes`,
+      meta: m.command_palette_combo_meta({ count: c.routes.length }),
       icon: "combo",
       action: () => onNavigate("combos"),
     }));
 
     const keys: CommandItem[] = (config?.keys ?? []).map((k) => ({
       id: `key-${k.id}`,
-      group: "Router keys",
+      group: m.command_palette_group_keys(),
       title: k.label,
-      meta: k.revokedAt ? "Revoked" : "Active",
+      meta: k.revokedAt ? m.command_palette_key_revoked() : m.command_palette_key_active(),
       icon: "key",
       action: () => onNavigate("keys"),
     }));
 
     const accounts: CommandItem[] = (config?.accounts ?? []).map((a) => ({
       id: `acc-${a.id}`,
-      group: "Providers",
+      group: m.command_palette_group_providers(),
       title: a.label,
       meta: a.provider,
       icon: "account",
@@ -77,9 +78,9 @@
 
     const models: CommandItem[] = (config?.discoveredModels ?? []).map((m) => ({
       id: `model-${m}`,
-      group: "Models (click to copy)",
+      group: m.command_palette_group_models(),
       title: m,
-      meta: "Copy ID",
+      meta: m.command_palette_model_meta(),
       icon: "model",
       action: () => onCopyModel(m),
     }));
@@ -130,21 +131,21 @@
     role="presentation"
     onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}
   >
-    <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label={m.command_palette_aria()}>
       <div class="cmd-input-row">
         <Search size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />
         <input
           bind:this={inputEl}
           bind:value={query}
           type="text"
-          placeholder="Search models, keys, combos, or jump to page"
+          placeholder={m.command_palette_placeholder()}
           onkeydown={onKeyDown}
         />
         <span class="keycap">Esc</span>
       </div>
       <div class="cmd-list" role="listbox">
         {#if filtered.length === 0}
-          <div class="cmd-empty">No matching models, keys, or pages.</div>
+          <div class="cmd-empty">{m.command_palette_empty()}</div>
         {:else}
           {#each filtered as item, idx (item.id)}
             {#if idx === 0 || filtered[idx - 1]?.group !== item.group}
@@ -167,7 +168,7 @@
                   <KeyRound size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />
                 {:else if item.icon === "account"}
                   <Server size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />
-                {:else if item.title === "WebFetch"}
+                {:else if item.id === "page-webfetch"}
                   <Globe size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />
                 {:else}
                   <Activity size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />

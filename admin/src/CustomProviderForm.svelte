@@ -5,6 +5,7 @@
     type CustomProviderModel, type CustomProviderSettings, type CustomProviderType, type ProviderAccount,
   } from "../../src/admin/contracts";
   import { fetchCustomModels, saveAccount } from "./api";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     type: CustomProviderType;
@@ -39,18 +40,20 @@
     return { row: ++nextRow, open: !model.id, ...model, alias: model.alias ?? "" };
   }
   let models = $state((saved?.models ?? []).map(toDraft));
-  const capabilities = [
-    ["supports_tools", "Tools"], ["supports_vision", "Vision"], ["supports_reasoning", "Reasoning"],
-  ] as const;
+  function capabilitiesList() {
+    return [
+      ["supports_tools", m.custom_provider_cap_tools()], ["supports_vision", m.custom_provider_cap_vision()], ["supports_reasoning", m.custom_provider_cap_reasoning()],
+    ] as const;
+  }
 
   onDestroy(() => fetchController?.abort());
 
   function connection() {
     let headers: unknown;
     if (extraHeaders.trim()) {
-      try { headers = JSON.parse(extraHeaders); } catch { throw new Error("Extra headers must be a JSON object with string values."); }
+      try { headers = JSON.parse(extraHeaders); } catch { throw new Error(m.custom_provider_headers_invalid()); }
       if (!headers || typeof headers !== "object" || Array.isArray(headers) || Object.values(headers).some((value) => typeof value !== "string")) {
-        throw new Error("Extra headers must be a JSON object with string values.");
+        throw new Error(m.custom_provider_headers_invalid());
       }
     }
     return {
@@ -74,10 +77,9 @@
       const added = result.models.filter(({ id }) => !names.has(id)).slice(0, MAX_CUSTOM_MODELS - models.length);
       models = [...models, ...added.map(toDraft)];
       source = "fetch";
-      notice = added.length ? `Added ${added.length} model${added.length === 1 ? "" : "s"}. You can edit them before saving.`
-        : "No new models were added. You can still edit the list manually.";
+      notice = added.length ? m.custom_provider_fetch_added({ count: added.length }) : m.custom_provider_fetch_none();
     } catch (err) {
-      if (!controller.signal.aborted) error = err instanceof Error ? err.message : "Could not fetch models.";
+      if (!controller.signal.aborted) error = err instanceof Error ? err.message : m.custom_provider_fetch_failed();
     } finally {
       fetchController = undefined;
       fetching = false;
@@ -101,109 +103,109 @@
       });
       apiKey = "";
       extraHeaders = "";
-      onSaved(initial ? "Provider account updated." : "Provider account added.");
+      onSaved(initial ? m.account_modal_saved_updated() : m.account_modal_saved_added());
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not save the provider.";
+      error = err instanceof Error ? err.message : m.custom_provider_save_failed();
     } finally {
       busy = false;
     }
   }
 </script>
 
-<form class="editor custom-provider" method="post" action="/admin/api/accounts" aria-label="Custom provider settings" onsubmit={submit}>
+<form class="editor custom-provider" method="post" action="/admin/api/accounts" aria-label={m.custom_provider_aria()} onsubmit={submit}>
   <div class="field">
-    <label for="{prefix}-name">Name (required)</label>
+    <label for="{prefix}-name">{m.custom_provider_name()}</label>
     <input id="{prefix}-name" name="name" bind:value={name} maxlength="100" required />
   </div>
   <div class="field">
-    <label for="{prefix}-url">HTTPS base URL (required)</label>
+    <label for="{prefix}-url">{m.custom_provider_url()}</label>
     <input id="{prefix}-url" name="base_url" type="url" bind:this={baseUrlInput} bind:value={baseUrl} required maxlength="2048"
       autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="{prefix}-url-hint" />
     <span id="{prefix}-url-hint" class="hint">
-      {isAnthropic ? "Use the URL before /v1/messages, e.g. https://gateway.example.com." : "Use the URL before /chat/completions, e.g. https://gateway.example.com/v1."}
+      {isAnthropic ? m.custom_provider_url_hint_anthropic() : m.custom_provider_url_hint_openai()}
     </span>
   </div>
   <div class="field">
-    <label for="{prefix}-key">{initial ? "Replace API key (optional)" : "API key (required)"}</label>
+    <label for="{prefix}-key">{initial ? m.custom_provider_replace_key() : m.custom_provider_api_key()}</label>
     <input id="{prefix}-key" name="apiKey" type="password" autocomplete="new-password" maxlength="4096"
       bind:this={keyInput} bind:value={apiKey} required={!initial} aria-describedby="{prefix}-key-hint" />
-    <span class="hint" id="{prefix}-key-hint">{initial ? "Leave blank to keep the encrypted key." : "The key is encrypted and never shown again."}</span>
+    <span class="hint" id="{prefix}-key-hint">{initial ? m.custom_provider_keep_key_hint() : m.custom_provider_new_key_hint()}</span>
   </div>
   <div class="field">
-    <label for="{prefix}-auth">Authentication</label>
+    <label for="{prefix}-auth">{m.custom_provider_auth()}</label>
     <select id="{prefix}-auth" name="auth_style" bind:value={authStyle}>
-      <option value="bearer">Bearer token</option>
-      <option value="x-api-key">x-api-key header</option>
+      <option value="bearer">{m.custom_provider_auth_bearer()}</option>
+      <option value="x-api-key">{m.custom_provider_auth_x_api_key()}</option>
     </select>
   </div>
   {#if isAnthropic}
     <div class="field">
-      <label for="{prefix}-version">Anthropic version (required)</label>
+      <label for="{prefix}-version">{m.custom_provider_anthropic_version()}</label>
       <input id="{prefix}-version" name="anthropic_version" bind:value={version} pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" required />
     </div>
   {/if}
   <div class="field">
-    <label for="{prefix}-timeout">Request timeout (ms)</label>
+    <label for="{prefix}-timeout">{m.custom_provider_timeout()}</label>
     <input id="{prefix}-timeout" name="request_timeout_ms" type="number" min="1" max="300000" bind:value={timeout} required />
   </div>
   <div class="field">
-    <label for="{prefix}-headers">Extra headers (optional JSON)</label>
+    <label for="{prefix}-headers">{m.custom_provider_headers_label()}</label>
     <textarea id="{prefix}-headers" name="extra_headers" class="mono" bind:value={extraHeaders} rows="3" spellcheck="false"
       aria-describedby="{prefix}-headers-hint" placeholder={'{"user-agent": "MyGateway/1.0"}'}></textarea>
     <span class="hint" id="{prefix}-headers-hint">
-      {saved?.has_extra_headers ? "Saved headers are hidden. Leave blank to keep them, enter {} to clear, or enter a new object to replace them." : "Header values are encrypted. Use the authentication field for the API key."}
+      {saved?.has_extra_headers ? m.custom_provider_headers_saved_hint() : m.custom_provider_headers_hint()}
     </span>
   </div>
   <div class="choice">
     <input id="{prefix}-enabled" name="enabled" type="checkbox" bind:checked={enabled} />
-    <label for="{prefix}-enabled">Enabled for routing</label>
+    <label for="{prefix}-enabled">{m.custom_provider_enabled()}</label>
   </div>
 
   <fieldset class="route-editor model-editor">
-    <legend>Models ({source === "fetch" ? "imported and editable" : "manual"})</legend>
+    <legend>{m.custom_provider_models_legend({ source: source === "fetch" ? m.custom_provider_models_imported() : m.custom_provider_models_manual() })}</legend>
     <div class="choice-row">
-      <button type="button" class="button" disabled={busy || fetching || models.length >= MAX_CUSTOM_MODELS} onclick={() => models.push(toDraft({ id: "" }))}>Add model</button>
-      <button type="button" class="button" disabled={busy || fetching} onclick={fetchModels}>{fetching ? "Fetching…" : "Fetch models"}</button>
+      <button type="button" class="button" disabled={busy || fetching || models.length >= MAX_CUSTOM_MODELS} onclick={() => models.push(toDraft({ id: "" }))}>{m.custom_provider_add_model()}</button>
+      <button type="button" class="button" disabled={busy || fetching} onclick={fetchModels}>{fetching ? m.custom_provider_fetching() : m.custom_provider_fetch_models()}</button>
     </div>
-    <p class="hint" role="status">{notice || "Fetch models adds entries from /v1/models without replacing your edits."}</p>
+    <p class="hint" role="status">{notice || m.custom_provider_fetch_hint()}</p>
     {#each models as model (model.row)}
       {@const field = `${prefix}-model-${model.row}`}
       <details class="draft" open={model.open}>
-        <summary>{model.id || "New model"}</summary>
+        <summary>{model.id || m.custom_provider_new_model()}</summary>
         <div class="draft-fields">
           <div class="field">
-            <label for="{field}-id">Upstream ID (required)</label>
+            <label for="{field}-id">{m.custom_provider_upstream_id()}</label>
             <input id="{field}-id" name="{field}-id" bind:value={model.id} maxlength="200" required autocapitalize="none" spellcheck="false" oninvalid={revealInvalidModel} />
           </div>
           <div class="field">
-            <label for="{field}-alias">Alias (optional)</label>
+            <label for="{field}-alias">{m.custom_provider_alias()}</label>
             <input id="{field}-alias" name="{field}-alias" bind:value={model.alias} maxlength="200" autocapitalize="none" spellcheck="false" />
           </div>
           <div class="field">
-            <label for="{field}-context">Context length (tokens)</label>
+            <label for="{field}-context">{m.custom_provider_context()}</label>
             <input id="{field}-context" name="{field}-context" type="number" min="1" bind:value={model.context_length} oninvalid={revealInvalidModel} />
           </div>
-          {#each capabilities as [flag, label] (flag)}
+          {#each capabilitiesList() as [flag, label] (flag)}
             <div class="field">
               <label for="{field}-{flag}">{label}</label>
               <select id="{field}-{flag}" name="{field}-{flag}" bind:value={model[flag]}>
-                <option value={undefined}>Unknown</option>
-                <option value={true}>Supported</option>
-                <option value={false}>Not supported</option>
+                <option value={undefined}>{m.custom_provider_unknown()}</option>
+                <option value={true}>{m.custom_provider_supported()}</option>
+                <option value={false}>{m.custom_provider_not_supported()}</option>
               </select>
             </div>
           {/each}
         </div>
         <button type="button" class="button quiet-danger remove-model" disabled={busy} onclick={() => { models = models.filter(({ row }) => row !== model.row); }}>
-          Remove model
+          {m.custom_provider_remove_model()}
         </button>
       </details>
     {/each}
   </fieldset>
 
   <div class="form-actions">
-    <button type="button" class="button quiet" disabled={busy} onclick={onClose}>Cancel</button>
-    <button type="submit" class="button primary" disabled={busy || fetching}>{busy ? "Saving…" : initial ? "Save changes" : "Add provider"}</button>
+    <button type="button" class="button quiet" disabled={busy} onclick={onClose}>{m.common_cancel()}</button>
+    <button type="submit" class="button primary" disabled={busy || fetching}>{busy ? m.common_saving() : initial ? m.custom_provider_save_changes() : m.providers_add_provider()}</button>
   </div>
 </form>
 

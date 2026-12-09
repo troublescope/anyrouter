@@ -5,6 +5,7 @@
   import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     config: AdminConfig;
@@ -60,7 +61,7 @@
     if (keyBusy) return;
     const trimmed = keyLabel.trim();
     if (!trimmed) {
-      keyError = "Key label is required.";
+      keyError = m.setup_key_label_required();
       return;
     }
     keyBusy = true;
@@ -70,9 +71,9 @@
       issuedKey = created;
       testKey = created.secret;
       copiedSecret = false;
-      await onReload("Router key created.");
+      await onReload(m.setup_key_created_notice());
     } catch (err) {
-      keyError = err instanceof Error ? err.message : "Failed to create router key.";
+      keyError = err instanceof Error ? err.message : m.setup_key_create_failed();
     } finally {
       keyBusy = false;
     }
@@ -82,7 +83,7 @@
     if (testBusy) return;
     const key = testKey.trim();
     if (!key) {
-      testResult = { ok: false, status: 400, latencyMs: 0, detail: "Paste a router key or create one first." };
+      testResult = { ok: false, status: 400, latencyMs: 0, detail: m.setup_test_no_key() };
       return;
     }
     testBusy = true;
@@ -116,14 +117,14 @@
         };
       } else {
         const reply = payload?.choices?.[0]?.message?.content?.trim() || "OK";
-        testResult = { ok: true, status: res.status, latencyMs, detail: `Reply: "${reply}"` };
+        testResult = { ok: true, status: res.status, latencyMs, detail: m.setup_test_reply({ reply }) };
       }
     } catch (err) {
       testResult = {
         ok: false,
         status: 0,
         latencyMs: Date.now() - started,
-        detail: err instanceof Error ? err.message : "Network error",
+        detail: err instanceof Error ? err.message : m.setup_test_network_error(),
       };
     } finally {
       testBusy = false;
@@ -293,20 +294,20 @@
   function copySnippet() {
     void navigator.clipboard?.writeText(current.snippet).then(() => {
       copiedSnippet = true;
-      onNotify(`${current.name} configuration copied.`);
+      onNotify(m.setup_copy_config_notice({ name: current.name }));
       setTimeout(() => { copiedSnippet = false; }, 2000);
     }).catch(() => {});
   }
 </script>
 
 <PageHeader
-  title="Agent setup"
-  description={`Configure coding tools to route through ${baseUrl}`}
+  title={m.setup_title()}
+  description={m.setup_description({ baseUrl })}
   {...header}
 >
   {#snippet actions()}
     <button type="button" class="button quiet" onclick={onNavigateSkills}>
-      <span>WebFetch skill</span>
+      <span>{m.setup_webfetch_skill()}</span>
       <ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" />
     </button>
     <button
@@ -319,7 +320,7 @@
         keyModalOpen = true;
       }}
     >
-      <KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> Create router key
+      <KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> {m.setup_create_key()}
     </button>
   {/snippet}
 </PageHeader>
@@ -328,10 +329,10 @@
 
   <div class="setup-controls">
     <div class="field" style="min-inline-size: min(100%, 240px); flex: 1;">
-      <label for="setup-model">Model or combo</label>
+      <label for="setup-model">{m.setup_model_label()}</label>
       <select id="setup-model" bind:value={selectedModel}>
         {#if availableModels.length === 0}
-          <option value="">No enabled models (using gpt-4o placeholder)</option>
+          <option value="">{m.setup_no_models()}</option>
         {:else}
           {#each availableModels as modelId (modelId)}
             <option value={modelId}>{modelId}</option>
@@ -341,18 +342,18 @@
     </div>
 
     <div class="field" style="min-inline-size: min(100%, 260px); flex: 1.2;">
-      <label for="setup-test-key">Router key for connection test (not saved)</label>
+      <label for="setup-test-key">{m.setup_test_key_label()}</label>
       <div class="copy-row">
         <input
           id="setup-test-key"
           type="password"
           bind:value={testKey}
-          placeholder="sk-ar-... (or click Create router key)"
+          placeholder={m.setup_test_key_placeholder()}
           autocomplete="off"
         />
         <button type="button" class="button" disabled={testBusy} onclick={() => void runConnectionTest()}>
           <Play size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{testBusy ? "Testing…" : "Test connection"}</span>
+          <span>{testBusy ? m.setup_testing() : m.setup_test_connection()}</span>
         </button>
       </div>
     </div>
@@ -360,11 +361,11 @@
 
   {#if testResult}
     <p class={testResult.ok ? "notice visible-notice" : "form-error"} role="status">
-      {testResult.ok ? "Connected" : "Failed"} · HTTP {testResult.status} · {testResult.latencyMs}ms · {testResult.detail}
+      {m.setup_result_line({ status: testResult.ok ? m.setup_result_connected() : m.setup_result_failed(), code: testResult.status, latency: testResult.latencyMs, detail: testResult.detail })}
     </p>
   {/if}
 
-  <div class="preset-pills" role="tablist" aria-label="Coding tools" style="margin-block-end: 16px;">
+  <div class="preset-pills" role="tablist" aria-label={m.setup_tools_aria()} style="margin-block-end: 16px;">
     {#each Object.values(guides) as tool (tool.id)}
       <button
         type="button"
@@ -373,7 +374,7 @@
         class={`preset-btn${activeTool === tool.id ? " active" : ""}`}
         onclick={() => { activeTool = tool.id; copiedSnippet = false; }}
       >
-        {tool.name}{tool.supported ? "" : " (Not supported yet)"}
+        {tool.name}{tool.supported ? "" : m.setup_not_supported_yet_suffix()}
       </button>
     {/each}
   </div>
@@ -384,7 +385,7 @@
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
           <h3>{current.name}</h3>
           <span class={`badge ${current.supported ? "active" : "warn"}`}>
-            {current.supported ? "Supported" : "Not supported yet"}
+            {current.supported ? m.setup_supported() : m.setup_not_supported()}
           </span>
         </div>
         {#if current.unsupportedReason}
@@ -395,18 +396,18 @@
       {#if current.supported}
         <button type="button" class="button" onclick={copySnippet}>
           <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{copiedSnippet ? "Copied" : "Copy"}</span>
+          <span>{copiedSnippet ? m.common_copied() : m.common_copy()}</span>
         </button>
       {/if}
     </div>
 
     <div class="setup-paths">
       <div>
-        <span class="muted">macOS / Linux:</span>
+        <span class="muted">{m.setup_os_unix()}</span>
         <code class="mono">{current.unixPath}</code>
       </div>
       <div>
-        <span class="muted">Windows:</span>
+        <span class="muted">{m.setup_os_windows()}</span>
         <code class="mono">{current.windowsPath}</code>
       </div>
     </div>
@@ -414,7 +415,7 @@
     <pre class="skill-code"><code>{current.snippet}</code></pre>
 
     <div>
-      <div class="skill-preview-label" style="margin-block-end: 6px;">Steps</div>
+      <div class="skill-preview-label" style="margin-block-end: 6px;">{m.setup_steps_label()}</div>
       <ol class="setup-steps">
         {#each current.steps as step, idx (idx)}
           <li>{step}</li>
@@ -426,10 +427,10 @@
 
 {#if keyModalOpen}
   <Modal
-    title={issuedKey ? "Save your router key" : "Create router key"}
+    title={issuedKey ? m.setup_issue_title() : m.setup_create_title()}
     description={issuedKey
-      ? "Copy this key now. You won't be able to see it again."
-      : "Issue a Bearer key for your coding tool."}
+      ? m.setup_issue_description()
+      : m.setup_create_description()}
     busy={keyBusy}
     persistent={Boolean(issuedKey)}
     error={keyError}
@@ -444,7 +445,7 @@
             readonly
             class="key-value"
             value={issuedKey.secret}
-            aria-label="Router API key"
+            aria-label={m.setup_issue_aria()}
             onfocus={(e) => e.currentTarget.select()}
           />
           <button
@@ -452,23 +453,23 @@
             class="button primary"
             onclick={() => { if (issuedKey) void copyIssuedSecret(issuedKey.secret); }}
           >
-            <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedSecret ? "Copied" : "Copy"}
+            <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedSecret ? m.common_copied() : m.common_copy()}
           </button>
         </div>
-        <p class="muted">Store this key in <code>ANYROUTER_API_KEY</code>. It has also been filled into the connection test field above for this session.</p>
+        <p class="muted">{m.setup_store_hint()}</p>
         <div class="form-actions">
-          <button type="button" class="button" onclick={() => { keyModalOpen = false; issuedKey = null; }}>Done</button>
+          <button type="button" class="button" onclick={() => { keyModalOpen = false; issuedKey = null; }}>{m.keys_done()}</button>
         </div>
       </div>
     {:else}
       <form class="editor" onsubmit={handleCreateKey}>
         <div class="field">
-          <label for="setup-key-label">Key label</label>
-          <input id="setup-key-label" type="text" bind:value={keyLabel} placeholder="e.g. OpenCode Laptop" required />
+          <label for="setup-key-label">{m.setup_key_label_field()}</label>
+          <input id="setup-key-label" type="text" bind:value={keyLabel} placeholder={m.setup_key_label_placeholder()} required />
         </div>
         <div class="form-actions">
-          <button type="button" class="button quiet" disabled={keyBusy} onclick={() => { keyModalOpen = false; }}>Cancel</button>
-          <button type="submit" class="button primary" disabled={keyBusy}>{keyBusy ? "Creating…" : "Create key"}</button>
+          <button type="button" class="button quiet" disabled={keyBusy} onclick={() => { keyModalOpen = false; }}>{m.common_cancel()}</button>
+          <button type="submit" class="button primary" disabled={keyBusy}>{keyBusy ? m.keys_creating() : m.keys_create()}</button>
         </div>
       </form>
     {/if}

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import * as m from "./paraglide/messages.js";
+
   interface Props {
     id: string;
     value: string;
@@ -7,7 +9,7 @@
     onChange: (value: string) => void;
   }
 
-  let { id, value, options, placeholder = "Select or search model", onChange }: Props = $props();
+  let { id, value, options, placeholder = m.model_combobox_placeholder(), onChange }: Props = $props();
 
   let open = $state(false);
   let activeIndex = $state(0);

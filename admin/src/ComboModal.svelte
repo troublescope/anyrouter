@@ -6,6 +6,7 @@
   import { generateAutoCombo, type AutoPreset } from "./auto-combo";
   import Modal from "./Modal.svelte";
   import ModelCombobox from "./ModelCombobox.svelte";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     combo?: Combo;
@@ -42,13 +43,13 @@
   let dragIndex = $state<number | null>(null);
   let dragOverIndex = $state<number | null>(null);
 
-  const presets: { id: AutoPreset; label: string }[] = [
-    { id: "free", label: "Gratis dulu" },
-    { id: "fastest", label: "Tercepat" },
-    { id: "cheapest", label: "Termurah" },
-    { id: "smart", label: "Terpintar" },
-    { id: "coding", label: "Coding" },
-  ];
+  const presets: { id: AutoPreset; label: string }[] = $derived([
+    { id: "free", label: m.combo_modal_preset_free() },
+    { id: "fastest", label: m.combo_modal_preset_fastest() },
+    { id: "cheapest", label: m.combo_modal_preset_cheapest() },
+    { id: "smart", label: m.combo_modal_preset_smart() },
+    { id: "coding", label: m.combo_modal_preset_coding() },
+  ]);
 
   function modelsForAccount(accountId: string): string[] {
     const acc = accounts.find((a) => a.id === accountId);
@@ -106,7 +107,7 @@
     if (busy) return;
     const alias = id.trim();
     if (!combo && !alias) {
-      error = "Model alias is required.";
+      error = m.combo_modal_alias_required();
       return;
     }
     const cleaned = routes.map((r) => ({
@@ -115,7 +116,7 @@
       weight: r.weight ?? 1,
     }));
     if (cleaned.some((r) => !r.accountId || !r.upstreamModel)) {
-      error = "Every fallback target needs a provider account and upstream model.";
+      error = m.combo_modal_target_required();
       return;
     }
 
@@ -126,9 +127,9 @@
         combo?.id,
         combo ? { enabled, strategy, routes: cleaned } : { id: alias, enabled, strategy, routes: cleaned },
       );
-      onSaved(combo ? `Updated combo ${combo.id}.` : `Created combo ${alias}.`);
+      onSaved(combo ? m.combo_modal_updated({ id: combo.id }) : m.combo_modal_created({ id: alias }));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to save combo.";
+      error = err instanceof Error ? err.message : m.combo_modal_save_failed();
     } finally {
       busy = false;
     }
@@ -136,8 +137,8 @@
 </script>
 
 <Modal
-  title={combo ? "Edit model combo" : "Create model combo"}
-  description="Choose how this combo ranks fallback targets."
+  title={combo ? m.combo_modal_edit_title() : m.combo_modal_create_title()}
+  description={m.combo_modal_description()}
   {busy}
   {error}
   {onClose}
@@ -146,11 +147,11 @@
     {#if !combo}
       <div class="auto-combo-box">
         <div class="auto-combo-head">
-          <strong>Auto combo</strong>
-          <span class="hint">Pilih preset untuk mengisi 3 target dari provider Healthy</span>
+          <strong>{m.combo_modal_auto_title()}</strong>
+          <span class="hint">{m.combo_modal_auto_hint()}</span>
         </div>
 
-        <div class="preset-pills" role="group" aria-label="Auto combo presets">
+        <div class="preset-pills" role="group" aria-label={m.combo_modal_auto_presets_aria()}>
           {#each presets as p (p.id)}
             <button
               type="button"
@@ -169,7 +170,7 @@
               bind:checked={requireTools}
               onchange={() => { if (selectedPreset) applyAutoCombo(selectedPreset); }}
             />
-            <span>Tool calling</span>
+            <span>{m.combo_modal_tool_calling()}</span>
           </label>
           <label class="choice" style="gap: 6px;">
             <input
@@ -177,15 +178,15 @@
               bind:checked={requireVision}
               onchange={() => { if (selectedPreset) applyAutoCombo(selectedPreset); }}
             />
-            <span>Vision</span>
+            <span>{m.combo_modal_vision()}</span>
           </label>
           <label style="display: inline-flex; align-items: center; gap: 6px;">
-            <span>Context min</span>
+            <span>{m.combo_modal_context_min()}</span>
             <select
               bind:value={minContext}
               onchange={() => { if (selectedPreset) applyAutoCombo(selectedPreset); }}
             >
-              <option value={0}>Any</option>
+              <option value={0}>{m.combo_modal_context_any()}</option>
               <option value={32000}>32k+</option>
               <option value={64000}>64k+</option>
               <option value={128000}>128k+</option>
@@ -201,36 +202,36 @@
     {/if}
 
     <div class="field">
-      <label for="combo-id">Model alias</label>
+      <label for="combo-id">{m.combo_modal_model_alias()}</label>
       <input
         id="combo-id"
         type="text"
         bind:value={id}
         readonly={Boolean(combo)}
-        placeholder="e.g. gpt-4o"
+        placeholder={m.combo_modal_model_alias_placeholder()}
         required
       />
-      <span class="hint">Clients send this name in the <code>model</code> field of <code>/v1/chat/completions</code></span>
+      <span class="hint">{m.combo_modal_model_alias_hint({ field: "model", path: "/v1/chat/completions" })}</span>
     </div>
 
     <div class="choice">
       <input id="combo-enabled" type="checkbox" bind:checked={enabled} />
-      <label for="combo-enabled">Enabled</label>
+      <label for="combo-enabled">{m.combo_modal_enabled()}</label>
     </div>
 
     <div class="field">
-      <label for="combo-strategy">Routing strategy</label>
+      <label for="combo-strategy">{m.combo_modal_strategy()}</label>
       <select id="combo-strategy" name="strategy" bind:value={strategy}>
-        <option value="priority">Priority</option>
-        <option value="round_robin">Round robin</option>
-        <option value="weighted">Weighted random</option>
-        <option value="fastest">Fastest</option>
-        <option value="cheapest">Cheapest</option>
+        <option value="priority">{m.combo_modal_strategy_priority()}</option>
+        <option value="round_robin">{m.combo_modal_strategy_round_robin()}</option>
+        <option value="weighted">{m.combo_modal_strategy_weighted()}</option>
+        <option value="fastest">{m.combo_modal_strategy_fastest()}</option>
+        <option value="cheapest">{m.combo_modal_strategy_cheapest()}</option>
       </select>
     </div>
 
     <fieldset class="route-editor">
-      <legend>Fallback order (drag to reorder)</legend>
+      <legend>{m.combo_modal_fallback_order()}</legend>
       <ol class="route-drafts">
         {#each routes as route, index (index)}
           <li
@@ -264,14 +265,14 @@
               <span style="display: inline-flex; align-items: center; gap: 8px;">
                 <GripVertical size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />
                 <span class="priority">{index + 1}</span>
-                <span class="muted" style="font-size: 12px;">Priority {index + 1}</span>
+                <span class="muted" style="font-size: 12px;">{m.combo_modal_priority_n({ index: index + 1 })}</span>
               </span>
               <div class="draft-actions">
                 <button
                   type="button"
                   class="button icon-button quiet"
                   disabled={index === 0}
-                  aria-label="Move up"
+                  aria-label={m.combo_modal_move_up()}
                   onclick={() => moveRoute(index, index - 1)}
                 >
                   <ArrowUp size={16} strokeWidth={1.5} aria-hidden="true" />
@@ -280,7 +281,7 @@
                   type="button"
                   class="button icon-button quiet"
                   disabled={index === routes.length - 1}
-                  aria-label="Move down"
+                  aria-label={m.combo_modal_move_down()}
                   onclick={() => moveRoute(index, index + 1)}
                 >
                   <ArrowDown size={16} strokeWidth={1.5} aria-hidden="true" />
@@ -289,7 +290,7 @@
                   type="button"
                   class="button icon-button quiet quiet-danger"
                   disabled={routes.length <= 1}
-                  aria-label="Remove target"
+                  aria-label={m.combo_modal_remove_target()}
                   onclick={() => removeRoute(index)}
                 >
                   <Trash2 size={16} strokeWidth={1.5} aria-hidden="true" />
@@ -299,7 +300,7 @@
 
             <div class="draft-fields">
               <div class="field">
-                <label for={`route-acc-${index}`}>Provider account</label>
+                <label for={`route-acc-${index}`}>{m.combo_modal_provider_account()}</label>
                 <select id={`route-acc-${index}`} bind:value={route.accountId}>
                   {#each accounts as acc (acc.id)}
                     <option value={acc.id}>{acc.label} ({acc.provider})</option>
@@ -307,7 +308,7 @@
                 </select>
               </div>
               <div class="field">
-                <label for={`route-model-${index}`}>Upstream model</label>
+                <label for={`route-model-${index}`}>{m.combo_modal_upstream_model()}</label>
                 <ModelCombobox
                   id={`route-model-${index}`}
                   value={route.upstreamModel}
@@ -322,7 +323,7 @@
 
             {#if strategy === "weighted"}
               <div class="field">
-                <label for={`route-weight-${index}`}>Weight for target {index + 1}</label>
+                <label for={`route-weight-${index}`}>{m.combo_modal_weight_for({ index: index + 1 })}</label>
                 <input id={`route-weight-${index}`} name={`weight-${index}`} type="number" min="1" max="1000" required bind:value={route.weight} />
               </div>
             {/if}
@@ -340,14 +341,14 @@
         disabled={routes.length >= 8 || accounts.length === 0}
         onclick={addRoute}
       >
-        <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add fallback target
+        <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.combo_modal_add_target()}
       </button>
     </fieldset>
 
     <div class="form-actions">
-      <button type="button" class="button quiet" disabled={busy} onclick={onClose}>Cancel</button>
+      <button type="button" class="button quiet" disabled={busy} onclick={onClose}>{m.common_cancel()}</button>
       <button type="submit" class="button primary" disabled={busy}>
-        {busy ? "Saving…" : combo ? "Save combo" : "Create combo"}
+        {busy ? m.common_saving() : combo ? m.combo_modal_save_combo() : m.combo_modal_create_combo()}
       </button>
     </div>
   </form>

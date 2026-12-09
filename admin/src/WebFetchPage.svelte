@@ -2,6 +2,7 @@
   import { Plus, Trash2 } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
   import { addFirecrawlKey, clearFirecrawlKey, deleteFirecrawlKey } from "./api";
+  import * as m from "./paraglide/messages.js";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
@@ -26,7 +27,7 @@
     if (busy) return;
     const trimmedKey = apiKey.trim();
     if (!trimmedKey) {
-      error = "Firecrawl API key is required.";
+      error = m.webfetch_api_key_required();
       return;
     }
     const trimmedLabel = label.trim() || `Firecrawl #${firecrawlKeys.length + 1}`;
@@ -35,9 +36,9 @@
     try {
       await addFirecrawlKey(trimmedLabel, trimmedKey);
       open = false;
-      await onReload(`Added Firecrawl key "${trimmedLabel}".`);
+      await onReload(m.webfetch_added_notice({ label: trimmedLabel }));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to save Firecrawl key.";
+      error = err instanceof Error ? err.message : m.webfetch_save_failed();
     } finally {
       busy = false;
     }
@@ -49,9 +50,9 @@
     error = "";
     try {
       await deleteFirecrawlKey(id);
-      await onReload(`Removed Firecrawl key "${keyLabel}".`);
+      await onReload(m.webfetch_removed_notice({ label: keyLabel }));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to remove Firecrawl key.";
+      error = err instanceof Error ? err.message : m.webfetch_remove_failed();
     } finally {
       busy = false;
     }
@@ -63,9 +64,9 @@
     error = "";
     try {
       await clearFirecrawlKey();
-      await onReload("Removed all stored Firecrawl API keys.");
+      await onReload(m.webfetch_cleared_notice());
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to remove Firecrawl keys.";
+      error = err instanceof Error ? err.message : m.webfetch_clear_failed();
     } finally {
       busy = false;
     }
@@ -73,14 +74,14 @@
 </script>
 
 <PageHeader
-  title="WebFetch & Search"
-  description="Firecrawl API configuration for /v1/webfetch and auto search with multi-key failover"
+  title={m.webfetch_title()}
+  description={m.webfetch_description()}
   {...header}
 >
   {#snippet actions()}
     {#if firecrawlKeys.some((k) => k.source === "encrypted")}
       <button type="button" class="button quiet-danger" disabled={busy} onclick={() => void handleClearAll()}>
-        Clear stored keys
+        {m.webfetch_clear_stored()}
       </button>
     {/if}
     <button
@@ -93,7 +94,7 @@
         open = true;
       }}
     >
-      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add Firecrawl key
+      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.webfetch_add_key()}
     </button>
   {/snippet}
 </PageHeader>
@@ -109,20 +110,20 @@
             <p class="mono">
               {item.masked}
               <span class="meta-divider"></span>
-              {item.source === "encrypted" ? "Encrypted in D1" : "Worker secret"}
+              {item.source === "encrypted" ? m.webfetch_source_encrypted() : m.webfetch_source_worker()}
             </p>
           </div>
-          <span class="badge active">Active</span>
+          <span class="badge active">{m.webfetch_active()}</span>
           <div class="row-actions">
             {#if item.source === "encrypted"}
               <button
                 type="button"
                 class="button quiet-danger"
                 disabled={busy}
-                aria-label={`Remove ${item.label}`}
+                aria-label={m.webfetch_remove_aria({ label: item.label })}
                 onclick={() => void handleRemoveOne(item.id, item.label)}
               >
-                <Trash2 size={16} strokeWidth={1.5} aria-hidden="true" /> Remove
+                <Trash2 size={16} strokeWidth={1.5} aria-hidden="true" /> {m.webfetch_remove()}
               </button>
             {/if}
           </div>
@@ -133,37 +134,37 @@
     <ul class="rows">
       <li class="row">
         <div class="row-content">
-          <h3>Firecrawl API</h3>
-          <p>Configured</p>
+          <h3>{m.webfetch_configured_name()}</h3>
+          <p>{m.webfetch_configured()}</p>
         </div>
-        <span class="badge active">Configured</span>
+        <span class="badge active">{m.webfetch_configured()}</span>
       </li>
     </ul>
   {:else}
-    <p class="empty">Add one or more Firecrawl API keys to enable <code>/v1/webfetch</code> and <code>search=auto</code>.</p>
+    <p class="empty">{m.webfetch_empty({ fetchPath: "/v1/webfetch", search: "search=auto" })}</p>
   {/if}
 </section>
 
 {#if open}
   <Modal
-    title="Add Firecrawl key"
-    description="Add a Firecrawl API key for /v1/webfetch and search=auto. Multiple keys automatically fail over on 429 or errors."
+    title={m.webfetch_add_title()}
+    description={m.webfetch_add_description()}
     {busy}
     {error}
     onClose={() => { open = false; }}
   >
     <form class="editor" onsubmit={handleAdd}>
       <div class="field">
-        <label for="fc-label">Key label</label>
-        <input id="fc-label" type="text" bind:value={label} placeholder={`e.g. Firecrawl #${firecrawlKeys.length + 1}`} />
+        <label for="fc-label">{m.webfetch_key_label()}</label>
+        <input id="fc-label" type="text" bind:value={label} placeholder={m.webfetch_key_placeholder({ number: firecrawlKeys.length + 1 })} />
       </div>
       <div class="field">
-        <label for="fc-key">Firecrawl API key</label>
+        <label for="fc-key">{m.webfetch_api_key_label()}</label>
         <input id="fc-key" type="password" bind:value={apiKey} placeholder="fc-..." autocomplete="off" required />
       </div>
       <div class="form-actions">
-        <button type="button" class="button quiet" disabled={busy} onclick={() => { open = false; }}>Cancel</button>
-        <button type="submit" class="button primary" disabled={busy}>{busy ? "Saving…" : "Add key"}</button>
+        <button type="button" class="button quiet" disabled={busy} onclick={() => { open = false; }}>{m.common_cancel()}</button>
+        <button type="submit" class="button primary" disabled={busy}>{busy ? m.common_saving() : m.webfetch_add_key_button()}</button>
       </div>
     </form>
   </Modal>

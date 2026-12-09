@@ -5,6 +5,7 @@
     ANYROUTER_WEBFETCH_SKILL_NAME,
     renderWebFetchSkill,
   } from "../../src/skills/webfetch";
+  import * as m from "./paraglide/messages.js";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
 
   interface Props {
@@ -31,7 +32,7 @@
   function copyText(text: string, key: "link" | "install" | "prompt", label: string) {
     void navigator.clipboard?.writeText(text).then(() => {
       copiedKey = key;
-      onNotify(`${label} copied to clipboard.`);
+      onNotify(m.skills_copied_notice({ label }));
       setTimeout(() => {
         if (copiedKey === key) copiedKey = "";
       }, 2000);
@@ -48,13 +49,13 @@
     link.click();
     link.remove();
     URL.revokeObjectURL(objectUrl);
-    onNotify("Downloaded SKILL.md.");
+    onNotify(m.skills_downloaded_notice());
   }
 </script>
 
 <PageHeader
-  title="Skills"
-  description="Share or install AnyRouter agent skills from this gateway"
+  title={m.skills_title()}
+  description={m.skills_description()}
   {...header}
 />
 
@@ -65,30 +66,30 @@
       <div>
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
           <h3><code class="mono">{ANYROUTER_WEBFETCH_SKILL_NAME}</code></h3>
-          <span class="badge active">Public SKILL.md</span>
+          <span class="badge active">{m.skills_public_badge()}</span>
         </div>
         <p class="skill-desc">{ANYROUTER_WEBFETCH_SKILL_DESCRIPTION}</p>
       </div>
 
       <div class="skill-actions">
-        <button type="button" class="button" onclick={() => copyText(skillUrl, "link", "Skill link")}>
+        <button type="button" class="button" onclick={() => copyText(skillUrl, "link", m.skills_label_link())}>
           <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{copiedKey === "link" ? "Copied" : "Copy link"}</span>
+          <span>{copiedKey === "link" ? m.common_copied() : m.skills_copy_link()}</span>
         </button>
-        <button type="button" class="button" onclick={() => copyText(agentPrompt, "prompt", "Agent prompt")}>
+        <button type="button" class="button" onclick={() => copyText(agentPrompt, "prompt", m.skills_label_prompt())}>
           <Terminal size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{copiedKey === "prompt" ? "Copied" : "Copy agent prompt"}</span>
+          <span>{copiedKey === "prompt" ? m.common_copied() : m.skills_copy_agent_prompt()}</span>
         </button>
         <button type="button" class="button primary" onclick={downloadSkill}>
           <Download size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>Download</span>
+          <span>{m.skills_download()}</span>
         </button>
       </div>
     </div>
 
     <div class="skill-install-box">
       <div class="skill-install-head">
-        <div class="preset-pills" role="tablist" aria-label="Install command shell">
+        <div class="preset-pills" role="tablist" aria-label={m.skills_shell_aria()}>
           <button
             type="button"
             role="tab"
@@ -112,10 +113,10 @@
         <button
           type="button"
           class="button"
-          onclick={() => copyText(installCommands[shellTab], "install", "Install command")}
+          onclick={() => copyText(installCommands[shellTab], "install", m.skills_label_install())}
         >
           <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{copiedKey === "install" ? "Copied" : "Copy install command"}</span>
+          <span>{copiedKey === "install" ? m.common_copied() : m.skills_copy_install()}</span>
         </button>
       </div>
 
@@ -123,7 +124,7 @@
     </div>
 
     <div class="skill-preview-wrap">
-      <div class="skill-preview-label">Preview (<code class="mono">{skillPath}</code>)</div>
+      <div class="skill-preview-label">{m.skills_preview_label()} (<code class="mono">{skillPath}</code>)</div>
       <pre class="skill-preview"><code>{skillContent}</code></pre>
     </div>
   </article>

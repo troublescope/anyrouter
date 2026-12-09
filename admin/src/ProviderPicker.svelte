@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Search } from "lucide-svelte";
   import { providerLabels } from "./health";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     providers: string[];
@@ -16,8 +17,12 @@
 
   const oauthProviders = new Set(["freepi", "antigravity"]);
 
-  function authKind(id: string): "OAuth" | "API key" {
-    return oauthProviders.has(id) ? "OAuth" : "API key";
+  function authKind(id: string): string {
+    return oauthProviders.has(id) ? m.provider_picker_auth_oauth() : m.provider_picker_auth_api_key();
+  }
+
+  function isOAuth(id: string): boolean {
+    return oauthProviders.has(id);
   }
 
   let items = $derived(
@@ -35,7 +40,7 @@
       (item) =>
         item.name.toLowerCase().includes(q) ||
         item.id.toLowerCase().includes(q) ||
-        item.auth.toLowerCase().includes(q),
+        item.auth.toLowerCase().includes(q) || item.id.toLowerCase().includes(q) || (isOAuth(item.id) ? "oauth" : "api key").includes(q),
     );
   });
 
@@ -77,13 +82,13 @@
 </script>
 
 {#if disabled}
-  <div class="provider-card selected static" aria-label="Selected provider">
+  <div class="provider-card selected static" aria-label={m.provider_picker_selected_aria()}>
     <span class="provider-logo" aria-hidden="true">
       {@render logo(value)}
     </span>
     <span class="provider-card-body">
       <span class="provider-card-name">{providerLabels[value] ?? value}</span>
-      <span class={`provider-auth-tag${authKind(value) === "OAuth" ? " oauth" : ""}`}>
+      <span class={`provider-auth-tag${isOAuth(value) ? " oauth" : ""}`}>
         {authKind(value)}
       </span>
     </span>
@@ -96,8 +101,8 @@
         type="search"
         class="provider-search-input"
         bind:value={query}
-        placeholder="Search providers (e.g. openai, oauth)"
-        aria-label="Search providers"
+        placeholder={m.provider_picker_search_placeholder()}
+        aria-label={m.provider_picker_search_aria()}
         onkeydown={(e) => {
           if (e.key === "ArrowDown" && filtered.length > 0) {
             e.preventDefault();
@@ -108,9 +113,9 @@
     </div>
 
     {#if filtered.length === 0}
-      <p class="provider-empty">No providers match "{query.trim()}"</p>
+      <p class="provider-empty">{m.provider_picker_empty({ query: query.trim() })}</p>
     {:else}
-      <div class="provider-grid" role="radiogroup" aria-label="Provider" bind:this={gridEl}>
+      <div class="provider-grid" role="radiogroup" aria-label={m.provider_picker_radio_group_aria()} bind:this={gridEl}>
         {#each filtered as item, index (item.id)}
           {@const selected = value === item.id}
           <button
@@ -128,7 +133,7 @@
             </span>
             <span class="provider-card-body">
               <span class="provider-card-name">{item.name}</span>
-              <span class={`provider-auth-tag${item.auth === "OAuth" ? " oauth" : ""}`}>
+              <span class={`provider-auth-tag${isOAuth(item.id) ? " oauth" : ""}`}>
                 {item.auth}
               </span>
             </span>

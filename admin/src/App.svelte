@@ -26,6 +26,9 @@
   import ProvidersPage from "./ProvidersPage.svelte";
   import SkillsPage from "./SkillsPage.svelte";
   import WebFetchPage from "./WebFetchPage.svelte";
+  import { currentLocale } from "./locale";
+  import * as m from "./paraglide/messages.js";
+  import { setLocale } from "./paraglide/runtime.js";
 
   const root = document.documentElement;
   let theme = $state<"light" | "dark">(root.dataset.theme === "dark" ? "dark" : "light");
@@ -40,6 +43,7 @@
   let livePulse = $state(false);
   let refreshing = $state(false);
   let testResults = $state<Record<string, AccountTestResult>>({});
+  let locale = $state(currentLocale());
 
   let lastRequestId: string | null = null;
   let pulseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -71,7 +75,7 @@
       config = next;
       writeAdminCache(next);
     } catch (error) {
-      loadError = error instanceof Error ? error.message : "Failed to load configuration.";
+      loadError = error instanceof Error ? error.message : m.common_load_failed();
     } finally {
       refreshing = false;
     }
@@ -81,7 +85,7 @@
     clearAdminCache();
     liveEnabled = false;
     config = null;
-    loadError = "Local cache cleared. Reload page to sign in again.";
+    loadError = m.common_cache_cleared();
   }
 
   function toggleTheme() {
@@ -103,7 +107,7 @@
 
   function copyModel(modelId: string) {
     void navigator.clipboard?.writeText(modelId).then(() => {
-      showNotice(`Copied ${modelId}`);
+      showNotice(m.common_copied_model({ modelId }));
     }).catch(() => {});
   }
 
@@ -139,7 +143,7 @@
 </script>
 
 <div class="shell">
-  <a class="skip-link" href="#content">Skip to content</a>
+  <a class="skip-link" href="#content">{m.common_skip_to_content()}</a>
 
   <aside class="rail">
     <div class="rail-top">
@@ -159,61 +163,61 @@
       <span class="brand-tag">v1</span>
     </div>
 
-    <button type="button" class="cmd-trigger" onclick={() => { cmdOpen = true; }} aria-label="Jump or search">
+    <button type="button" class="cmd-trigger" onclick={() => { cmdOpen = true; }} aria-label={m.common_jump_or_search()}>
       <span class="cmd-trigger-left">
         <Search size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span class="cmd-trigger-text">Jump or search</span>
+        <span class="cmd-trigger-text">{m.common_jump_or_search()}</span>
       </span>
       <span class="keycap">Ctrl K</span>
     </button>
 
-    <nav aria-label="Control room navigation">
+    <nav aria-label={m.common_nav_label()}>
       <ul>
         <li>
           <button type="button" class={activePage === "dashboard" ? "active" : ""} onclick={() => { activePage = "dashboard"; }}>
-            <span class="nav-left"><Activity size={16} strokeWidth={1.5} aria-hidden="true" /> Dashboard</span>
+            <span class="nav-left"><Activity size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_dashboard()}</span>
             <span class="nav-count">{config?.recentLogs.length ?? 0}</span>
           </button>
         </li>
         <li>
           <button type="button" class={activePage === "accounts" ? "active" : ""} onclick={() => { activePage = "accounts"; }}>
-            <span class="nav-left"><Server size={16} strokeWidth={1.5} aria-hidden="true" /> Providers</span>
+            <span class="nav-left"><Server size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_providers()}</span>
             <span class="nav-count">{config?.accounts.length ?? 0}</span>
           </button>
         </li>
         <li>
           <button type="button" class={activePage === "models" ? "active" : ""} onclick={() => { activePage = "models"; }}>
-            <span class="nav-left"><Search size={16} strokeWidth={1.5} aria-hidden="true" /> Models</span>
+            <span class="nav-left"><Search size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_models()}</span>
             <span class="nav-count">{config?.discoveredModels.length ?? 0}</span>
           </button>
         </li>
         <li>
           <button type="button" class={activePage === "combos" ? "active" : ""} onclick={() => { activePage = "combos"; }}>
-            <span class="nav-left"><Layers3 size={16} strokeWidth={1.5} aria-hidden="true" /> Combos</span>
+            <span class="nav-left"><Layers3 size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_combos()}</span>
             <span class="nav-count">{config?.combos.length ?? 0}</span>
           </button>
         </li>
         <li>
           <button type="button" class={activePage === "keys" ? "active" : ""} onclick={() => { activePage = "keys"; }}>
-            <span class="nav-left"><KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> Router keys</span>
+            <span class="nav-left"><KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_router_keys()}</span>
             <span class="nav-count">{config?.keys.length ?? 0}</span>
           </button>
         </li>
         <li>
           <button type="button" class={activePage === "webfetch" ? "active" : ""} onclick={() => { activePage = "webfetch"; }}>
-            <span class="nav-left"><Globe size={16} strokeWidth={1.5} aria-hidden="true" /> WebFetch</span>
-            <span class="nav-count">{config?.firecrawlConfigured ? "On" : "Off"}</span>
+            <span class="nav-left"><Globe size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_webfetch()}</span>
+            <span class="nav-count">{config?.firecrawlConfigured ? m.sidebar_webfetch_on() : m.sidebar_webfetch_off()}</span>
           </button>
         </li>
         <li>
           <button type="button" class={activePage === "skills" ? "active" : ""} onclick={() => { activePage = "skills"; }}>
-            <span class="nav-left"><BookOpen size={16} strokeWidth={1.5} aria-hidden="true" /> Skills</span>
+            <span class="nav-left"><BookOpen size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_skills()}</span>
             <span class="nav-count">1</span>
           </button>
         </li>
         <li>
           <button type="button" class={activePage === "setup" ? "active" : ""} onclick={() => { activePage = "setup"; }}>
-            <span class="nav-left"><Wrench size={16} strokeWidth={1.5} aria-hidden="true" /> Agent setup</span>
+            <span class="nav-left"><Wrench size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_agent_setup()}</span>
             <span class="nav-count">7</span>
           </button>
         </li>
@@ -221,16 +225,21 @@
     </nav>
 
     <div class="rail-footer-group">
-      <button type="button" class="button quiet rail-footer-btn" onclick={toggleTheme} title="Toggle color theme">
+      <div class="lang-switch" role="group" aria-label={locale === "id" ? "Bahasa" : "Language"}>
+        <button type="button" aria-pressed={locale === "en"} onclick={() => setLocale("en")}>EN</button>
+        <span class="lang-switch-sep" aria-hidden="true">|</span>
+        <button type="button" aria-pressed={locale === "id"} onclick={() => setLocale("id")}>ID</button>
+      </div>
+      <button type="button" class="button quiet rail-footer-btn" onclick={toggleTheme} title={m.common_theme_toggle_title()}>
         <Contrast class="rail-theme-icon" size={16} strokeWidth={1.5} aria-hidden="true" />
-        <span class="rail-btn-label">Switch to {theme === "dark" ? "light" : "dark"} mode</span>
+        <span class="rail-btn-label">{theme === "dark" ? m.common_theme_to_light() : m.common_theme_to_dark()}</span>
       </button>
-      <button type="button" class="button quiet rail-footer-btn" onclick={handleLogout} title="Clear cache / Logout" aria-label="Clear cache / Logout">
-        <LogOut size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> Clear cache / Logout</span>
+      <button type="button" class="button quiet rail-footer-btn" onclick={handleLogout} title={m.common_logout()} aria-label={m.common_logout()}>
+        <LogOut size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> {m.common_logout()}</span>
       </button>
       <div class="rail-meta">
         <span class="rail-auth-label">
-          <ShieldCheck size={16} strokeWidth={1.5} aria-hidden="true" /> Basic Auth
+          <ShieldCheck size={16} strokeWidth={1.5} aria-hidden="true" /> {m.common_basic_auth()}
         </span>
         <span class="mono">/v1</span>
       </div>
@@ -240,23 +249,23 @@
   <main class="content" id="content" tabindex="-1">
     {#if !config}
       <PageHeader
-        title="Control room"
-        description="Live routing topology, telemetry sparklines, and request stream"
+        title={m.dashboard_title()}
+        description={m.dashboard_description()}
         {...headerProps}
       />
       {#if loadError}
         <div class="error-panel">
           <p role="alert">{loadError}</p>
-          <button type="button" class="button" onclick={() => void reload()}>Retry</button>
+          <button type="button" class="button" onclick={() => void reload()}>{m.common_retry()}</button>
         </div>
       {:else}
-        <div class="loading">Loading control room configuration…</div>
+        <div class="loading">{m.common_loading_config()}</div>
       {/if}
     {:else}
       {#if loadError}
         <div class="error-panel" style="margin-block-end: 16px;">
           <p role="alert">{loadError}</p>
-          <button type="button" class="button" onclick={() => void reload()}>Retry</button>
+          <button type="button" class="button" onclick={() => void reload()}>{m.common_retry()}</button>
         </div>
       {/if}
       {#if activePage === "dashboard"}
@@ -267,7 +276,7 @@
           {testResults}
           header={headerProps}
           refreshingModels={refreshing}
-          onRefreshModels={async () => { await reload(false, { refresh: true }); showNotice("Provider model catalogs refreshed."); }}
+          onRefreshModels={async () => { await reload(false, { refresh: true }); showNotice(m.providers_models_refreshed()); }}
           onTestResult={(accountId, result) => { testResults = { ...testResults, [accountId]: result }; }}
           onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }}
         />
@@ -276,7 +285,7 @@
           {config}
           header={headerProps}
           refreshing={refreshing}
-          onRefresh={async () => { await reload(false, { refresh: true }); showNotice("Model catalog refreshed from upstream."); }}
+          onRefresh={async () => { await reload(false, { refresh: true }); showNotice(m.models_catalog_refreshed()); }}
           onCopyModel={copyModel}
         />
       {:else if activePage === "combos"}

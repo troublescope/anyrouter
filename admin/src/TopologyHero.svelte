@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
+  import { formatNumber } from "./locale";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     config: AdminConfig;
@@ -211,7 +213,7 @@
   });
 </script>
 
-<section class="topology-card" aria-label="Live routing topology">
+<section class="topology-card" aria-label={m.topology_aria()}>
   <div class="topology-panel">
     <svg
       bind:this={svgEl}
@@ -220,7 +222,7 @@
       viewBox={`0 0 660 ${viewHeight}`}
       width="100%"
       role="img"
-      aria-label="Routing topology"
+      aria-label={m.topology_aria_svg()}
       onpointerdown={onPointerDown}
       onpointermove={onPointerMove}
       onpointerup={onPointerUp}
@@ -235,8 +237,8 @@
         {@const [hdx, hdy] = at("hub")}
         {@const x1 = 158 + tdx}
         {@const y1 = y + tdy}
-        {@const ix = 288 + hdx}
-        {@const ox = 372 + hdx}
+        {@const ix = 296 + hdx}
+        {@const ox = 364 + hdx}
         {@const cy = centerY + hdy}
         {@const mid = (x1 + ix) / 2}
         {@const firstLeg = `M${x1} ${y1}C${mid} ${y1} ${mid} ${cy} ${ix} ${cy}`}
@@ -270,7 +272,7 @@
           <rect y={y - 11} width="158" height="22" rx="11" fill="var(--node)" />
           <circle cx="12" cy={y} r="3" fill={color} />
           <text x="22" y={y + 4}>{clipLabel(token.keyName, 14)}</text>
-          <text x="148" y={y + 4} text-anchor="end" fill={color}>{token.totalRequests}</text>
+          <text x="148" y={y + 4} text-anchor="end" fill={color}>{formatNumber(token.totalRequests)}</text>
         </g>
       {/each}
 
@@ -278,7 +280,7 @@
         {@const y = tokenY(visibleTokens.length)}
         <g opacity="0.7">
           <rect y={y - 11} width="158" height="22" rx="11" fill="var(--node)" />
-          <text x="22" y={y + 4} class="topology-muted">+{hiddenTokenCount} lainnya</text>
+          <text x="22" y={y + 4} class="topology-muted">{m.topology_more_others({ count: formatNumber(hiddenTokenCount) })}</text>
         </g>
       {/if}
 
@@ -292,20 +294,15 @@
           <rect x="500" y={y - 10} width="160" height="20" rx="10" fill={cool ? "var(--bad)" : "var(--node)"} />
           <circle cx="512" cy={y} r="3" fill={cool ? "var(--bad-dot)" : providerColor(provider.provider)} />
           <text x="522" y={y + 4} class={!selectedToken && linked || selectedToken && (selectedToken.providerCounts[provider.provider] ?? 0) > 0 ? "" : "topology-muted"}>{clipLabel(provider.provider, 16)}</text>
-          <text x="650" y={y + 4} text-anchor="end" class="topology-muted">{cool ? `cd ${cooldownSeconds(provider)}s` : req ? `${req} req` : "idle"}</text>
+          <text x="650" y={y + 4} text-anchor="end" class="topology-muted">{cool ? m.topology_cooldown({ seconds: cooldownSeconds(provider) }) : req ? m.topology_req({ count: formatNumber(req) }) : m.topology_idle()}</text>
         </g>
       {/each}
 
       <g data-k="hub" transform={`translate(${at("hub")[0]} ${at("hub")[1]})`} class="topology-node-g">
-        <circle cx="330" cy={centerY} r="34" fill="var(--bg)" stroke="var(--bad-dot)" stroke-width="4" />
-        <circle cx="330" cy={centerY} r="34" fill="none" stroke="var(--ok-ring)" stroke-width="4" pathLength="100" stroke-dasharray={`${overallRate} 100`} transform={`rotate(-90 330 ${centerY})`} />
-        <circle cx="330" cy={centerY} r="42" fill="none" stroke="var(--c1)" stroke-opacity="0.6" stroke-dasharray="14 18 4 18">
-          {#if !still}
-            <animateTransform attributeName="transform" type="rotate" from={`0 330 ${centerY}`} to={`360 330 ${centerY}`} dur="8s" repeatCount="indefinite" />
-          {/if}
-        </circle>
-        <text x="330" y={centerY} text-anchor="middle" class="topology-rate">{overallRate}%</text>
-        <text x="330" y={centerY + 14} text-anchor="middle" class="topology-muted">sukses</text>
+        <circle cx="330" cy={centerY} r="34" fill="var(--bg)" stroke="var(--bad-dot)" stroke-width="2" />
+        <circle cx="330" cy={centerY} r="34" fill="none" stroke="var(--ok-ring)" stroke-width="2" pathLength="100" stroke-dasharray={`${overallRate} 100`} transform={`rotate(-90 330 ${centerY})`} />
+        <text x="330" y={centerY} text-anchor="middle" class="topology-rate">{formatNumber(overallRate)}%</text>
+        <text x="330" y={centerY + 14} text-anchor="middle" class="topology-muted">{m.topology_success()}</text>
         <text x="330" y={viewHeight - 9} text-anchor="middle" class="topology-muted">{clipLabel(selectedCombo, 24)}</text>
       </g>
     </svg>

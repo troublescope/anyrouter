@@ -4,6 +4,7 @@
   import type { ProviderAccount } from "../../src/admin/contracts";
   import { fetchAccountModels, saveAccountModels, type ProviderModelSelection } from "./api";
   import Modal from "./Modal.svelte";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     account: ProviderAccount;
@@ -31,7 +32,7 @@
       models = res.models;
       initialEnabled = new Map(res.models.map((m) => [m.id, m.enabled]));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to load provider models.";
+      error = err instanceof Error ? err.message : m.provider_models_load_failed();
     } finally {
       loading = false;
       refreshing = false;
@@ -78,9 +79,9 @@
     error = "";
     try {
       await saveAccountModels(account.id, { enable, disable });
-      onSaved(`Model selection saved for ${account.label}.`);
+      onSaved(m.provider_models_saved({ label: account.label }));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to save model selection.";
+      error = err instanceof Error ? err.message : m.provider_models_save_failed();
     } finally {
       busy = false;
     }
@@ -88,14 +89,14 @@
 </script>
 
 <Modal
-  title="Active models"
-  description={`Choose which ${account.label} models are listed and routable.`}
+  title={m.provider_models_title()}
+  description={m.provider_models_description({ label: account.label })}
   {busy}
   {error}
   {onClose}
 >
   {#if loading}
-    <p class="muted">Loading provider catalog…</p>
+    <p class="muted">{m.provider_models_loading()}</p>
   {:else}
     <form class="editor" onsubmit={handleSave}>
       <div class="choice-row">
@@ -104,15 +105,15 @@
           class="model-search"
           style="flex: 1;"
           bind:value={filter}
-          placeholder="Filter models"
-          aria-label="Filter provider models"
+          placeholder={m.provider_models_filter_placeholder()}
+          aria-label={m.provider_models_filter_aria()}
         />
         <button type="button" class="button quiet" disabled={refreshing} onclick={() => void loadModels(true)}>
           <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{refreshing ? "Refreshing…" : "Refresh"}</span>
+          <span>{refreshing ? m.providers_refreshing() : m.common_refresh()}</span>
         </button>
-        <button type="button" class="button quiet" onclick={() => setAll(true)}>Enable visible</button>
-        <button type="button" class="button quiet" onclick={() => setAll(false)}>Disable visible</button>
+        <button type="button" class="button quiet" onclick={() => setAll(true)}>{m.provider_models_enable_visible()}</button>
+        <button type="button" class="button quiet" onclick={() => setAll(false)}>{m.provider_models_disable_visible()}</button>
       </div>
 
       <div class="copy-row">
@@ -120,15 +121,15 @@
           type="text"
           class="key-value model-search"
           bind:value={customModelId}
-          placeholder="Add custom model ID (e.g. gpt-4.1)"
+          placeholder={m.provider_models_custom_placeholder()}
           onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); addCustomModel(); } }}
         />
-        <button type="button" class="button" onclick={addCustomModel}>Add</button>
+        <button type="button" class="button" onclick={addCustomModel}>{m.provider_models_add()}</button>
       </div>
 
       <div class="model-pick-list">
         {#if filtered.length === 0}
-          <p class="muted" style="padding: 8px 0;">No models match your filter.</p>
+          <p class="muted" style="padding: 8px 0;">{m.provider_models_no_match()}</p>
         {:else}
           {#each filtered as model (model.id)}
             <div class="choice">
@@ -136,7 +137,7 @@
               <label for={`m-${model.id}`}>
                 <code>{model.id}</code>
                 {#if model.custom}
-                  <span class="badge" style="margin-inline-start: 8px;">Custom</span>
+                  <span class="badge" style="margin-inline-start: 8px;">{m.provider_models_custom_badge()}</span>
                 {/if}
               </label>
             </div>
@@ -145,9 +146,9 @@
       </div>
 
       <div class="form-actions">
-        <button type="button" class="button quiet" disabled={busy} onclick={onClose}>Cancel</button>
+        <button type="button" class="button quiet" disabled={busy} onclick={onClose}>{m.common_cancel()}</button>
         <button type="submit" class="button primary" disabled={busy}>
-          {busy ? "Saving…" : "Save selection"}
+          {busy ? m.common_saving() : m.provider_models_save_selection()}
         </button>
       </div>
     </form>

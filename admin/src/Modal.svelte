@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, type Snippet } from "svelte";
   import { X } from "lucide-svelte";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     title: string;
@@ -52,7 +53,7 @@
         type="button"
         class="button icon-button quiet"
         disabled={busy}
-        aria-label="Close dialog"
+        aria-label={m.common_close_dialog()}
         onclick={() => dialogEl?.close()}
       >
         <X size={16} strokeWidth={1.5} aria-hidden="true" />

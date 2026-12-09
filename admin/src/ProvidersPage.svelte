@@ -7,6 +7,8 @@
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import { getProviderHealth, providerLabels } from "./health";
+  import { formatLatency, formatNumber } from "./locale";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     config: AdminConfig;
@@ -31,11 +33,11 @@
   let busy = $state(false);
   let deleteError = $state("");
 
-  const credentialLabel: Record<ProviderAccount["credentialSource"], string> = {
-    encrypted: "Encrypted key",
-    "worker-secret": "Worker secret",
-    missing: "No key",
-  };
+  const credentialLabel: Record<ProviderAccount["credentialSource"], string> = $derived({
+    encrypted: m.providers_credential_encrypted(),
+    "worker-secret": m.providers_credential_worker_secret(),
+    missing: m.providers_credential_missing(),
+  });
 
   async function runTest(accountId: string) {
     if (testingId) return;
@@ -49,7 +51,7 @@
         status: 500,
         latencyMs: 0,
         modelCount: 0,
-        error: err instanceof Error ? err.message : "Test failed",
+        error: err instanceof Error ? err.message : m.providers_test_failed(),
       });
     } finally {
       testingId = null;
@@ -58,7 +60,7 @@
 
   async function clearCooldown(accountId: string) {
     await resetAccountCooldown(accountId);
-    await onReload("Account cooldown cleared.");
+    await onReload(m.providers_cooldown_cleared());
   }
 
   async function confirmDelete(account: ProviderAccount) {
@@ -68,9 +70,9 @@
     try {
       await remove("accounts", account.id);
       panel = null;
-      await onReload(`Deleted ${account.label}.`);
+      await onReload(m.providers_deleted_label({ label: account.label }));
     } catch (err) {
-      deleteError = err instanceof Error ? err.message : "Failed to delete account.";
+      deleteError = err instanceof Error ? err.message : m.providers_delete_failed();
     } finally {
       busy = false;
     }
@@ -78,17 +80,17 @@
 </script>
 
 <PageHeader
-  title="Provider accounts"
-  description="Connect upstream API keys or OAuth accounts and verify latency"
+  title={m.providers_title()}
+  description={m.providers_description()}
   {...header}
 >
   {#snippet actions()}
     <button type="button" class="button" disabled={refreshingModels} onclick={() => void onRefreshModels()}>
       <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-      <span>{refreshingModels ? "Refreshing…" : "Refresh models"}</span>
+      <span>{refreshingModels ? m.providers_refreshing() : m.providers_refresh_models()}</span>
     </button>
     <button type="button" class="button primary" onclick={() => { panel = { type: "add" }; }}>
-      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Add provider
+      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.providers_add_provider()}
     </button>
   {/snippet}
 </PageHeader>
@@ -110,13 +112,13 @@
               {credentialLabel[account.credentialSource]}
               {#if probe}
                 <span class="meta-divider"></span>
-                {`HTTP ${probe.status} · ${probe.latencyMs}ms`}
-                {probe.ok ? (account.custom ? " · Connected" : ` · ${probe.modelCount} models`) : (probe.error ? ` · ${probe.error}` : "")}
+                {m.providers_probe_http({ status: formatNumber(probe.status), latency: formatNumber(probe.latencyMs) })}
+                {probe.ok ? (account.custom ? m.providers_probe_connected() : m.providers_probe_models({ count: probe.modelCount })) : (probe.error ? m.providers_probe_error({ error: probe.error }) : "")}
               {/if}
             </p>
             {#if probe?.details?.requestBodies.length}
               <details class="probe-details">
-                <summary>Request {probe.details.requestBodies.length === 1 ? "body" : "bodies"}</summary>
+                <summary>{probe.details.requestBodies.length === 1 ? m.providers_request_body_one() : m.providers_request_bodies_other()}</summary>
                 <pre><code>{probe.details.requestBodies.join("\n\n")}</code></pre>
               </details>
             {/if}
@@ -126,30 +128,30 @@
           </span>
           <div class="row-actions">
             <button type="button" class="button" disabled={testingId === account.id} onclick={() => void runTest(account.id)}>
-              {testingId === account.id ? "Testing…" : "Test connection"}
+              {testingId === account.id ? m.providers_testing() : m.providers_test_connection()}
             </button>
             {#if !account.custom}
               <button type="button" class="button" onclick={() => { panel = { type: "models", account }; }}>
-                Models
+                {m.providers_models_button()}
               </button>
             {/if}
             {#if isCooling}
               <button type="button" class="button" onclick={() => void clearCooldown(account.id)}>
-                Reset
+                {m.providers_reset()}
               </button>
             {/if}
             <button type="button" class="button" onclick={() => { panel = { type: "edit", account }; }}>
-              Edit
+              {m.common_edit()}
             </button>
             <button type="button" class="button quiet-danger" onclick={() => { deleteError = ""; panel = { type: "delete", account }; }}>
-              Delete
+              {m.common_delete()}
             </button>
           </div>
         </li>
       {/each}
     </ul>
   {:else}
-    <p class="empty">Add a provider account before creating your first model combo.</p>
+    <p class="empty">{m.providers_empty()}</p>
   {/if}
 </section>
 
@@ -175,16 +177,16 @@
 {:else if panel?.type === "delete"}
   {@const target = panel.account}
   <Modal
-    title="Delete provider account?"
-    description={`${target.label} and its stored credential will be deleted. Remove it from any combos first.`}
+    title={m.providers_delete_title()}
+    description={m.providers_delete_description({ label: target.label })}
     {busy}
     error={deleteError}
     onClose={() => { panel = null; }}
   >
     <div class="form-actions">
-      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>Cancel</button>
+      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
       <button type="button" class="button danger" disabled={busy} onclick={() => void confirmDelete(target)}>
-        {busy ? "Deleting…" : "Delete"}
+        {busy ? m.common_deleting() : m.common_delete()}
       </button>
     </div>
   </Modal>

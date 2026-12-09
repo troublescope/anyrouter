@@ -15,6 +15,7 @@
   import Modal from "./Modal.svelte";
   import ProviderPicker from "./ProviderPicker.svelte";
   import { providerLabels } from "./health";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     account?: ProviderAccount;
@@ -58,7 +59,7 @@
           agSession = session;
         })
         .catch((err) => {
-          error = err instanceof Error ? err.message : "Could not initialize Antigravity OAuth link.";
+          error = err instanceof Error ? err.message : m.account_modal_antigravity_init_failed();
         })
         .finally(() => {
           agSessionBusy = false;
@@ -73,7 +74,7 @@
 
   function parseAntigravityCallback(raw: string, expectedState?: string): { code: string } | { error: string } {
     const trimmed = raw.trim();
-    if (!trimmed) return { error: "Paste the callback URL or authorization code first." };
+    if (!trimmed) return { error: m.account_modal_antigravity_paste_first() };
 
     const looksLikeUrlOrQuery =
       trimmed.includes("://") || trimmed.includes("?") || trimmed.includes("code=") || trimmed.includes("error=");
@@ -86,29 +87,29 @@
           : `http://localhost/callback?${trimmed.replace(/^\?/, "")}`;
         params = new URL(normalized).searchParams;
       } catch {
-        return { error: "Invalid callback URL format." };
+        return { error: m.account_modal_antigravity_invalid_url() };
       }
 
       const oauthErr = params.get("error");
       if (oauthErr) {
         const desc = params.get("error_description");
-        return { error: desc ? `Google OAuth error: ${oauthErr} (${desc})` : `Google OAuth error: ${oauthErr}` };
+        return { error: desc ? m.account_modal_antigravity_oauth_error_desc({ error: oauthErr, description: desc }) : m.account_modal_antigravity_oauth_error({ error: oauthErr }) };
       }
 
       const callbackState = params.get("state");
       if (expectedState && callbackState && callbackState !== expectedState) {
-        return { error: "OAuth state mismatch. Make sure the callback came from the current sign-in link." };
+        return { error: m.account_modal_antigravity_state_mismatch() };
       }
 
       const code = params.get("code")?.trim();
       if (!code) {
-        return { error: "Callback URL does not contain a 'code' parameter." };
+        return { error: m.account_modal_antigravity_no_code() };
       }
       return { code };
     }
 
     if (/\s/.test(trimmed) || !/^[\x21-\x7e]+$/.test(trimmed) || trimmed.length < 8) {
-      return { error: "Invalid authorization code. Paste the full callback URL or the code parameter." };
+      return { error: m.account_modal_antigravity_invalid_code() };
     }
     return { code: trimmed };
   }
@@ -118,7 +119,7 @@
     if (busy) return;
     const trimmedLabel = label.trim() || (provider === "antigravity" ? "Antigravity" : provider === "freepi" ? "FreePi" : "");
     if (!trimmedLabel) {
-      error = "Account label is required.";
+      error = m.account_modal_label_required();
       return;
     }
 
@@ -126,9 +127,7 @@
     const targetAccountId = account?.id ?? oauthConnected?.accountId;
 
     if (!targetAccountId && !trimmedKey) {
-      error = isOAuthProvider
-        ? "Complete OAuth Connect first (or expand Advanced to paste an API key manually)."
-        : "API key is required.";
+      error = isOAuthProvider ? m.account_modal_oauth_first() : m.account_modal_api_key_required();
       return;
     }
 
@@ -141,13 +140,13 @@
           enabled,
           ...(trimmedKey ? { apiKey: trimmedKey } : {}),
         });
-        onSaved(account ? "Provider account updated." : "Provider account added.");
+        onSaved(account ? m.account_modal_saved_updated() : m.account_modal_saved_added());
       } else {
         await saveAccount(undefined, { label: trimmedLabel, provider, enabled, apiKey: trimmedKey });
-        onSaved("Provider account added.");
+        onSaved(m.account_modal_saved_added());
       }
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to save provider account.";
+      error = err instanceof Error ? err.message : m.account_modal_save_failed();
     } finally {
       busy = false;
     }
@@ -162,7 +161,7 @@
       device = session;
       startFreePiPolling(session);
     } catch (err) {
-      error = err instanceof Error ? err.message : "Could not start FreePi login.";
+      error = err instanceof Error ? err.message : m.account_modal_freepi_start_failed();
     } finally {
       authBusy = false;
     }
@@ -180,7 +179,7 @@
       if (controller.signal.aborted) return;
       if (Date.now() >= deadline) {
         device = null;
-        error = "GitHub login timed out. Start again.";
+        error = m.account_modal_freepi_timeout();
         return;
       }
       try {
@@ -207,7 +206,7 @@
       } catch (err) {
         if (controller.signal.aborted) return;
         device = null;
-        error = err instanceof Error ? err.message : "FreePi login failed.";
+        error = err instanceof Error ? err.message : m.account_modal_freepi_login_failed();
       }
     }
 
@@ -248,7 +247,7 @@
       if (!label.trim() && res.email) label = res.email;
       agCodeInput = "";
     } catch (err) {
-      error = err instanceof Error ? err.message : "Antigravity token exchange failed.";
+      error = err instanceof Error ? err.message : m.account_modal_antigravity_exchange_failed();
     } finally {
       agBusy = false;
     }
@@ -265,15 +264,15 @@
 </script>
 
 <Modal
-  title={account ? "Edit provider account" : "Add provider account"}
-  description={account ? `Update ${account.label} without revealing its stored key.` : "Connect an upstream provider with an API key or OAuth flow."}
+  title={account ? m.account_modal_edit_title() : m.account_modal_add_title()}
+  description={account ? m.account_modal_edit_description({ label: account.label }) : m.account_modal_add_description()}
   {busy}
   {error}
   {onClose}
 >
   <div class="editor">
     <div class="field">
-      <span class="field-label">Provider type</span>
+      <span class="field-label">{m.account_modal_provider_type()}</span>
       <ProviderPicker
         providers={providers.length ? providers : Object.keys(providerLabels)}
         value={provider}
@@ -291,12 +290,12 @@
     {:else}
   <form class="editor" onsubmit={handleSubmit}>
     <div class="field">
-      <label for="acc-label">Account label</label>
+      <label for="acc-label">{m.account_modal_label()}</label>
       <input
         id="acc-label"
         type="text"
         bind:value={label}
-        placeholder={provider === "antigravity" ? "e.g. Antigravity (auto-filled from Google email)" : "e.g. OpenRouter Primary"}
+        placeholder={provider === "antigravity" ? m.account_modal_label_placeholder_antigravity() : m.account_modal_label_placeholder()}
         required={!isOAuthProvider}
       />
     </div>
@@ -305,21 +304,21 @@
       <div class="device-auth-box">
         <div class="device-auth-header">
           <div>
-            <strong style="font-size: 13px;">GitHub device login</strong>
-            <p class="hint">Connect FreePi without pasting a raw token</p>
+            <strong style="font-size: 13px;">{m.account_modal_freepi_title()}</strong>
+            <p class="hint">{m.account_modal_freepi_hint()}</p>
           </div>
           {#if oauthConnected}
-            <span class="badge active">Connected</span>
+            <span class="badge active">{m.account_modal_connected()}</span>
           {:else}
             <button type="button" class="button" disabled={authBusy || Boolean(device)} onclick={beginFreePiLogin}>
-              {authBusy ? "Starting…" : device ? "Waiting for GitHub…" : "Connect via GitHub"}
+              {authBusy ? m.account_modal_freepi_starting() : device ? m.account_modal_freepi_waiting() : m.account_modal_freepi_connect()}
             </button>
           {/if}
         </div>
         {#if device}
           <div class="device-auth-steps">
             <div class="device-code-row">
-              <span>Code:</span>
+              <span>{m.account_modal_code_label()}</span>
               <code>{device.userCode}</code>
               <button
                 type="button"
@@ -329,11 +328,11 @@
                 }}
               >
                 <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
-                {copiedCode ? "Copied" : "Copy"}
+                {copiedCode ? m.common_copied() : m.common_copy()}
               </button>
             </div>
             <div>
-              Open <a href={device.verificationUri} target="_blank" rel="noopener noreferrer">{device.verificationUri}</a> and enter the code above.
+              {m.account_modal_freepi_open_code({ uri: device.verificationUri })}
             </div>
           </div>
         {/if}
@@ -342,21 +341,21 @@
       <div class="device-auth-box">
         <div class="device-auth-header">
           <div>
-            <strong style="font-size: 13px;">Antigravity OAuth</strong>
-            <p class="hint">Sign in with Google, then paste the callback URL or code below</p>
+            <strong style="font-size: 13px;">{m.account_modal_antigravity_title()}</strong>
+            <p class="hint">{m.account_modal_antigravity_hint()}</p>
           </div>
           {#if oauthConnected}
             <span class="badge active">
-              Connected{oauthConnected.email ? ` · ${oauthConnected.email}` : ""}
+              {oauthConnected.email ? m.account_modal_connected_email({ email: oauthConnected.email }) : m.account_modal_connected()}
             </span>
           {:else}
             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
               <button type="button" class="button" disabled={!agSession || agSessionBusy} onclick={beginAntigravityLogin}>
-                Sign in with Google
+                {m.account_modal_antigravity_sign_in()}
               </button>
               <button type="button" class="button quiet" disabled={!agSession || agSessionBusy} onclick={copyAntigravityLink}>
                 <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
-                {agCopiedLink ? "Copied link" : "Copy sign-in link"}
+                {agCopiedLink ? m.account_modal_antigravity_copied_link() : m.account_modal_antigravity_copy_link()}
               </button>
             </div>
           {/if}
@@ -365,26 +364,26 @@
         {#if !oauthConnected}
           <div class="device-auth-steps">
             <div class="field">
-              <label for="ag-url">Sign-in URL (for another browser or profile)</label>
+              <label for="ag-url">{m.account_modal_antigravity_url_label()}</label>
               <input
                 id="ag-url"
                 type="text"
                 readonly
                 class="mono"
-                value={agSession?.url ?? (agSessionBusy ? "Generating OAuth link…" : "")}
-                aria-label="Google sign-in URL"
+                value={agSession?.url ?? (agSessionBusy ? m.account_modal_antigravity_generating() : "")}
+                aria-label={m.account_modal_antigravity_url_aria()}
               />
             </div>
 
             <div class="field">
-              <label for="ag-code">Callback URL or authorization code</label>
+              <label for="ag-code">{m.account_modal_antigravity_code_label()}</label>
               <div class="copy-row">
                 <input
                   id="ag-code"
                   type="text"
                   class="key-value"
                   bind:value={agCodeInput}
-                  placeholder="http://localhost:51121/callback?state=...&code=... or code"
+                  placeholder={m.account_modal_antigravity_code_placeholder()}
                 />
                 <button
                   type="button"
@@ -392,7 +391,7 @@
                   disabled={agBusy || !agCodeInput.trim()}
                   onclick={submitAntigravityCode}
                 >
-                  {agBusy ? "Connecting…" : "Connect"}
+                  {agBusy ? m.account_modal_antigravity_connecting() : m.account_modal_antigravity_connect()}
                 </button>
               </div>
             </div>
@@ -403,26 +402,26 @@
 
     {#if isOAuthProvider}
       <details class="advanced-details">
-        <summary>Advanced: paste API key manually</summary>
+        <summary>{m.account_modal_advanced_oauth()}</summary>
         <div class="field">
-          <label for="acc-key">{account ? "Replace API key / token (optional)" : "API key / token"}</label>
+          <label for="acc-key">{account ? m.account_modal_replace_key_oauth() : m.account_modal_api_key_oauth()}</label>
           <input
             id="acc-key"
             type="password"
             bind:value={apiKey}
-            placeholder={account ? "Leave blank to keep existing credential" : "Paste token manually"}
+            placeholder={account ? m.account_modal_keep_credential() : m.account_modal_paste_token()}
             autocomplete="off"
           />
         </div>
       </details>
     {:else}
       <div class="field">
-        <label for="acc-key">{account ? "Replace API key (optional)" : "API key"}</label>
+        <label for="acc-key">{account ? m.account_modal_replace_key() : m.account_modal_api_key()}</label>
         <input
           id="acc-key"
           type="password"
           bind:value={apiKey}
-          placeholder={account ? "Leave blank to keep existing key" : "sk-..."}
+          placeholder={account ? m.account_modal_keep_key() : "sk-..."}
           autocomplete="off"
         />
       </div>
@@ -430,13 +429,13 @@
 
     <div class="choice">
       <input id="acc-enabled" type="checkbox" bind:checked={enabled} />
-      <label for="acc-enabled">Enabled for routing</label>
+      <label for="acc-enabled">{m.account_modal_enabled_routing()}</label>
     </div>
 
     <div class="form-actions">
-      <button type="button" class="button quiet" disabled={busy} onclick={onClose}>Cancel</button>
+      <button type="button" class="button quiet" disabled={busy} onclick={onClose}>{m.common_cancel()}</button>
       <button type="submit" class="button primary" disabled={!canSubmit}>
-        {busy ? "Saving…" : account || oauthConnected ? "Save & close" : "Add provider"}
+        {busy ? m.common_saving() : account || oauthConnected ? m.account_modal_save_close() : m.providers_add_provider()}
       </button>
     </div>
   </form>

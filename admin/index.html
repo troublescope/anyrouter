@@ -19,6 +19,17 @@
         // Match the browser canvas before the dashboard stylesheet loads.
         document.querySelector('meta[name="color-scheme"]').content = theme;
       }
+      {
+        let locale = "en";
+        try {
+          const saved = localStorage.getItem("PARAGLIDE_LOCALE");
+          if (saved === "id" || saved === "en") locale = saved;
+          else if (navigator.language && navigator.language.toLowerCase().startsWith("id")) locale = "id";
+        } catch {
+          // Storage can be unavailable in this browser context.
+        }
+        document.documentElement.lang = locale;
+      }
     </script>
     <meta name="robots" content="noindex, nofollow" />
     <title>Control room | Anyrouter</title>

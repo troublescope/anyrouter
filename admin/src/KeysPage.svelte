@@ -5,6 +5,8 @@
   import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import { formatDate } from "./locale";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     config: AdminConfig;
@@ -31,17 +33,13 @@
     if (await copyText(secret, keyInputEl)) copiedSecret = true;
   }
 
-  function keyStatus(k: RouterKey) {
-    if (k.revokedAt !== null) return "Revoked";
-    return k.expiresAt !== null && k.expiresAt * 1000 <= Date.now() ? "Expired" : "Active";
+  function keyStatus(k: RouterKey): string {
+    if (k.revokedAt !== null) return m.keys_status_revoked();
+    return k.expiresAt !== null && k.expiresAt * 1000 <= Date.now() ? m.keys_status_expired() : m.keys_status_active();
   }
 
-  function formatDate(unixSec: number) {
-    return new Date(unixSec * 1000).toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    });
+  function isRevoked(k: RouterKey): boolean {
+    return k.revokedAt !== null;
   }
 
   async function handleCreate(event: SubmitEvent) {
@@ -49,13 +47,13 @@
     if (busy) return;
     const trimmed = label.trim();
     if (!trimmed) {
-      error = "Key label is required.";
+      error = m.keys_label_required();
       return;
     }
     const daysRaw = expiresInDays.trim();
     const days = daysRaw ? Number(daysRaw) : undefined;
     if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 3650)) {
-      error = "Expiration days must be between 1 and 3650.";
+      error = m.keys_exp_invalid();
       return;
     }
 
@@ -68,9 +66,9 @@
       });
       copiedSecret = false;
       panel = { type: "issued", created };
-      await onReload("Router key created.");
+      await onReload(m.keys_created_notice());
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to create router key.";
+      error = err instanceof Error ? err.message : m.keys_create_failed();
     } finally {
       busy = false;
     }
@@ -83,9 +81,9 @@
     try {
       await remove("keys", k.id);
       panel = null;
-      await onReload(`Revoked ${k.label}.`);
+      await onReload(m.keys_revoked_notice({ label: k.label }));
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to revoke router key.";
+      error = err instanceof Error ? err.message : m.keys_revoke_failed();
     } finally {
       busy = false;
     }
@@ -93,8 +91,8 @@
 </script>
 
 <PageHeader
-  title="Router keys"
-  description="Issue and revoke Bearer keys for /v1 clients"
+  title={m.keys_title()}
+  description={m.keys_description()}
   {...header}
 >
   {#snippet actions()}
@@ -108,7 +106,7 @@
         panel = { type: "create" };
       }}
     >
-      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> Create key
+      <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.keys_create()}
     </button>
   {/snippet}
 </PageHeader>
@@ -123,20 +121,20 @@
           <div class="row-content">
             <h3>{k.label}</h3>
             <p class="mono">
-              Created {formatDate(k.createdAt)}
+              {m.keys_created_on({ date: formatDate(k.createdAt) })}
               <span class="meta-divider"></span>
-              {k.expiresAt ? `Expires ${formatDate(k.expiresAt)}` : "No expiration"}
+              {k.expiresAt ? m.keys_expires_on({ date: formatDate(k.expiresAt) }) : m.keys_no_expiration()}
             </p>
           </div>
-          <span class={`badge ${status === "Active" ? "active" : "warn"}`}>{status}</span>
+          <span class={`badge ${!isRevoked(k) && status === m.keys_status_active() ? "active" : "warn"}`}>{status}</span>
           <div class="row-actions">
-            {#if status !== "Revoked"}
+            {#if !isRevoked(k)}
               <button
                 type="button"
                 class="button quiet-danger"
                 onclick={() => { error = ""; panel = { type: "revoke", key: k }; }}
               >
-                Revoke
+                {m.keys_revoke()}
               </button>
             {/if}
           </div>
@@ -144,38 +142,38 @@
       {/each}
     </ul>
   {:else}
-    <p class="empty">Create a router key, then supply it as the Bearer API key in your client.</p>
+    <p class="empty">{m.keys_empty()}</p>
   {/if}
 </section>
 
 {#if panel?.type === "create"}
   <Modal
-    title="Create router key"
-    description="This key can call every enabled model alias and discovered model through /v1."
+    title={m.keys_create_title()}
+    description={m.keys_create_description()}
     {busy}
     {error}
     onClose={() => { panel = null; }}
   >
     <form class="editor" onsubmit={handleCreate}>
       <div class="field">
-        <label for="key-label">Key label</label>
-        <input id="key-label" type="text" bind:value={label} placeholder="e.g. Cursor IDE" required />
+        <label for="key-label">{m.keys_label()}</label>
+        <input id="key-label" type="text" bind:value={label} placeholder={m.keys_label_placeholder()} required />
       </div>
       <div class="field">
-        <label for="key-exp">Expires in days (optional)</label>
-        <input id="key-exp" type="number" min="1" max="3650" bind:value={expiresInDays} placeholder="Leave blank for no expiration" />
+        <label for="key-exp">{m.keys_exp_label()}</label>
+        <input id="key-exp" type="number" min="1" max="3650" bind:value={expiresInDays} placeholder={m.keys_exp_placeholder()} />
       </div>
       <div class="form-actions">
-        <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>Cancel</button>
-        <button type="submit" class="button primary" disabled={busy}>{busy ? "Creating…" : "Create key"}</button>
+        <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
+        <button type="submit" class="button primary" disabled={busy}>{busy ? m.keys_creating() : m.keys_create()}</button>
       </div>
     </form>
   </Modal>
 {:else if panel?.type === "issued"}
   {@const issued = panel.created}
   <Modal
-    title="Save your router key"
-    description="Copy this key now. You won't be able to see it again."
+    title={m.keys_issue_title()}
+    description={m.keys_issue_description()}
     persistent={true}
     onClose={() => {}}
   >
@@ -187,7 +185,7 @@
           readonly
           class="key-value"
           value={issued.secret}
-          aria-label="Router API key"
+          aria-label={m.keys_issue_aria()}
           onfocus={(e) => e.currentTarget.select()}
         />
         <button
@@ -195,27 +193,27 @@
           class="button primary"
           onclick={() => void copyIssuedSecret(issued.secret)}
         >
-          <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedSecret ? "Copied" : "Copy"}
+          <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedSecret ? m.common_copied() : m.common_copy()}
         </button>
       </div>
       <div class="form-actions">
-        <button type="button" class="button" onclick={() => { panel = null; }}>Done</button>
+        <button type="button" class="button" onclick={() => { panel = null; }}>{m.keys_done()}</button>
       </div>
     </div>
   </Modal>
 {:else if panel?.type === "revoke"}
   {@const target = panel.key}
   <Modal
-    title="Revoke router key?"
-    description={`Clients using ${target.label} will immediately lose access to the gateway.`}
+    title={m.keys_revoke_title()}
+    description={m.keys_revoke_description({ label: target.label })}
     {busy}
     {error}
     onClose={() => { panel = null; }}
   >
     <div class="form-actions">
-      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>Cancel</button>
+      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
       <button type="button" class="button danger" disabled={busy} onclick={() => void confirmRevoke(target)}>
-        {busy ? "Revoking…" : "Revoke key"}
+        {busy ? m.keys_revoking() : m.keys_revoke_key()}
       </button>
     </div>
   </Modal>

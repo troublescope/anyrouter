@@ -1,5 +1,7 @@
 import type { AdminConfig, ComboTarget, ProviderAccount } from "../../src/admin/contracts";
 import type { AccountTestResult } from "./api";
+import { formatNumber } from "./locale";
+import * as m from "./paraglide/messages.js";
 import { CODING_RANKING, SMART_RANKING } from "./auto-combo-rankings";
 import { getProviderHealth } from "./health";
 
@@ -45,7 +47,7 @@ function findRankIndex(upstreamModel: string, list: string[]): number {
 
 function formatContext(ctx?: number): string | null {
   if (!ctx) return null;
-  return ctx >= 1000 ? `${Math.round(ctx / 1000)}k ctx` : `${ctx} ctx`;
+  return ctx >= 1000 ? m.auto_combo_context({ thousands: Math.round(ctx / 1000) }) : `${ctx} ctx`;
 }
 
 export function generateAutoCombo(
@@ -58,7 +60,7 @@ export function generateAutoCombo(
   );
 
   if (healthyAccounts.length === 0) {
-    return { routes: [], warning: "Tidak ada provider yang Healthy." };
+    return { routes: [], warning: m.auto_combo_no_healthy() };
   }
 
   const byProvider = new Map<string, ProviderAccount[]>();
@@ -126,7 +128,7 @@ export function generateAutoCombo(
   if (candidates.length === 0) {
     return {
       routes: [],
-      warning: "Tidak ada model aktif di provider Healthy yang memenuhi filter.",
+      warning: m.auto_combo_no_match(),
     };
   }
 
@@ -184,16 +186,16 @@ export function generateAutoCombo(
     if (options.preset === "smart" || options.preset === "coding") {
       parts.push(
         c.rankIndex !== undefined && c.rankIndex < Number.MAX_SAFE_INTEGER
-          ? `Rank #${c.rankIndex + 1}`
-          : "Unranked fallback",
+          ? m.auto_combo_rank_n({ rank: c.rankIndex + 1 })
+          : m.auto_combo_unranked(),
       );
     }
-    if (c.isFree) parts.push("Free");
-    else if (c.promptPricePerM !== undefined) parts.push(`$${c.promptPricePerM}/1M in`);
+    if (c.isFree) parts.push(m.auto_combo_free());
+    else if (c.promptPricePerM !== undefined) parts.push(m.auto_combo_price_in({ price: c.promptPricePerM }));
     const ctx = formatContext(c.contextLength);
     if (ctx) parts.push(ctx);
-    if (c.latencyMs !== undefined) parts.push(`${c.latencyMs}ms (${c.latencySource})`);
-    if (c.successRate !== undefined) parts.push(`${Math.round(c.successRate * 100)}% ok`);
+    if (c.latencyMs !== undefined) parts.push(m.auto_combo_latency({ ms: formatNumber(c.latencyMs), source: c.latencySource === "test" ? m.auto_combo_latency_test() : m.auto_combo_latency_logs() }));
+    if (c.successRate !== undefined) parts.push(m.auto_combo_ok_percent({ percent: Math.round(c.successRate * 100) }));
 
     return {
       accountId: c.account.id,

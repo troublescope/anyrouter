@@ -11,6 +11,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import { RefreshCw } from "lucide-svelte";
+  import * as m from "./paraglide/messages.js";
 
   interface Props extends HeaderProps {
     title: string;
@@ -48,11 +49,11 @@
     {/if}
     <button type="button" class="live-pill" onclick={onToggleLive}>
       <span class={`status-dot ${liveEnabled ? "ok" : ""}`}></span>
-      <span>{liveEnabled ? "Live 5s" : "Paused"}</span>
+      <span>{liveEnabled ? m.common_live_5s() : m.common_paused()}</span>
     </button>
     <button type="button" class="button" disabled={refreshing} onclick={onRefresh}>
       <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
-      <span>{refreshing ? "Syncing…" : "Refresh"}</span>
+      <span>{refreshing ? m.common_syncing() : m.common_refresh()}</span>
     </button>
   </div>
 </header>

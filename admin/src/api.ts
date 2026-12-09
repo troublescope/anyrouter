@@ -1,5 +1,6 @@
 import type { AdminConfig, CreatedRouterKey, CustomProviderModel } from "../../src/admin/contracts";
 import { clearAdminCache } from "./cache";
+import * as m from "./paraglide/messages.js";
 
 async function request<T>(path: string, { body, ...options }: { method?: string; body?: object; signal?: AbortSignal } = {}): Promise<T> {
   let response: Response;
@@ -12,15 +13,15 @@ async function request<T>(path: string, { body, ...options }: { method?: string;
     });
   } catch (error) {
     if (options.signal?.aborted) throw error;
-    throw new Error("Could not reach the admin API. If your Access session expired, reload this page and sign in again.");
+    throw new Error(m.common_api_unreachable());
   }
   if (response.status === 401) {
     clearAdminCache();
   }
   if (!response.ok) {
     const data: { error?: { message?: string; param?: string } } | null = await response.json().catch(() => null);
-    const message = data?.error?.message ?? `Admin request failed (${response.status})`;
-    throw new Error(data?.error?.param ? `${message} (${data.error.param})` : message);
+    const message = data?.error?.message ?? m.common_request_failed({ status: response.status });
+    throw new Error(data?.error?.param ? m.common_request_failed_param({ message, param: data.error.param }) : message);
   }
   return response.status === 204 ? undefined as T : response.json();
 }

@@ -2,6 +2,7 @@
   import { Copy } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import * as m from "./paraglide/messages.js";
 
   interface Props {
     config: AdminConfig;
@@ -30,15 +31,15 @@
 </script>
 
 <PageHeader
-  title="Discovered models"
-  description="Call any model directly with its provider prefix (KV cached 1h)"
+  title={m.models_title()}
+  description={m.models_description()}
   {...header}
   {refreshing}
   onRefresh={() => void onRefresh()}
 >
   {#snippet meta()}
     {#if config.staleProviders?.length}
-      <span class="status-chip warn">Stale ({config.staleProviders.join(", ")})</span>
+      <span class="status-chip warn">{m.models_stale({ providers: config.staleProviders.join(", ") })}</span>
     {/if}
   {/snippet}
   {#snippet actions()}
@@ -46,8 +47,8 @@
       type="search"
       class="model-search"
       bind:value={filter}
-      placeholder="Filter models"
-      aria-label="Filter discovered models"
+      placeholder={m.models_filter_placeholder()}
+      aria-label={m.models_filter_aria()}
     />
   {/snippet}
 </PageHeader>
@@ -61,7 +62,7 @@
           <div class="row-content"><code>{modelId}</code></div>
           <div class="row-actions">
             <button type="button" class="button" onclick={() => copy(modelId)}>
-              <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedId === modelId ? "Copied" : "Copy"}
+              <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedId === modelId ? m.common_copied() : m.common_copy()}
             </button>
           </div>
         </li>
@@ -69,13 +70,13 @@
     </ul>
     {#if filtered.length > limit}
       <div class="model-more" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
-        <span class="hint">Showing {limit} of {filtered.length} matching models</span>
-        <button type="button" class="button quiet" onclick={() => { limit += 50; }}>Show 50 more</button>
+        <span class="hint">{m.models_showing({ shown: limit, total: filtered.length })}</span>
+        <button type="button" class="button quiet" onclick={() => { limit += 50; }}>{m.models_show_more()}</button>
       </div>
     {/if}
   {:else}
     <p class="empty">
-      {config.discoveredModels.length ? "No models match your filter." : "Connect an enabled provider to auto-discover models."}
+      {config.discoveredModels.length ? m.models_empty_filter() : m.models_empty_none()}
     </p>
   {/if}
 </section>

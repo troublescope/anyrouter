@@ -371,6 +371,15 @@
   @media (min-width: 960px) {
     .rail-footer-btn { padding-inline: 12px; justify-content: flex-start; gap: 8px; }
   }
+  .lang-switch { display: inline-flex; align-items: center; gap: 2px; }
+  .lang-switch button {
+    border: 0; background: transparent; color: var(--muted); cursor: pointer;
+    font-size: 12px; font-weight: 600; padding: 4px 6px; border-radius: 6px;
+    font-variant-numeric: tabular-nums;
+  }
+  .lang-switch button:hover { color: var(--ink); }
+  .lang-switch button[aria-pressed="true"] { color: var(--ink); background: var(--surface-hover); }
+  .lang-switch-sep { color: var(--muted); font-size: 12px; }
   .rail-theme-icon > path {
     fill: currentColor;
     /* The inset half-disc starts at the ring's center; center the shape itself. */

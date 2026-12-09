@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { AdminConfig, UsageLogEntry } from "../../src/admin/contracts";
   import type { AccountTestResult } from "./api";
-  import { formatLatency } from "./health";
+  import { formatLatency, formatNumber, formatRate, formatTime, formatUsd } from "./locale";
+  import * as m from "./paraglide/messages.js";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import TopologyHero from "./TopologyHero.svelte";
 
@@ -15,18 +16,6 @@
   let { config, testResults, livePulse, header }: Props = $props();
   let selectedLog = $state<UsageLogEntry | null>(null);
 
-  function formatUsd(micros: number) {
-    const usd = micros / 1_000_000;
-    return usd > 0 && usd < 0.01 ? `$${usd.toFixed(5)}` : `$${usd.toFixed(2)}`;
-  }
-
-  function formatTime(unixSec: number) {
-    return new Date(unixSec * 1000).toLocaleTimeString(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  }
 
   function sparkPoints(values: number[], width = 240, height = 36): string {
     if (values.length < 2) return `0,${height - 4} ${width},${height - 4}`;
@@ -68,8 +57,8 @@
   );
   let errorRate = $derived(
     config.usageSummary.totalRequests
-      ? ((errorCount / config.usageSummary.totalRequests) * 100).toFixed(1)
-      : "0.0",
+      ? formatRate((errorCount / config.usageSummary.totalRequests) * 100, 1)
+      : formatRate(0, 1),
   );
   let cacheHitRate = $derived(
     config.usageSummary.promptTokens
@@ -93,23 +82,23 @@
 </script>
 
 <PageHeader
-  title="Control room"
-  description="Live routing topology, telemetry sparklines, and request stream"
+  title={m.dashboard_title()}
+  description={m.dashboard_description()}
   {...header}
 />
 
 <div class="dashboard-stack">
 <TopologyHero {config} />
 
-<section class="stats-grid" aria-label="Gateway telemetry">
+<section class="stats-grid" aria-label={m.dashboard_aria_telemetry()}>
   <div class="stat-card">
     <div class="stat-head">
-      <span class="stat-label">Requests</span>
-      <span class="stat-scope">{chronological.length} recent</span>
+      <span class="stat-label">{m.dashboard_requests()}</span>
+      <span class="stat-scope">{m.dashboard_recent_count({ count: formatNumber(chronological.length) })}</span>
     </div>
     <div class="stat-main">
-      <div class="stat-value">{config.usageSummary.totalRequests.toLocaleString()}</div>
-      <div class="stat-sub">{connectedCount}/{config.accounts.length} up</div>
+      <div class="stat-value">{formatNumber(config.usageSummary.totalRequests)}</div>
+      <div class="stat-sub">{m.dashboard_up_count({ up: formatNumber(connectedCount), total: formatNumber(config.accounts.length) })}</div>
     </div>
     <svg class="sparkline" viewBox="0 0 240 36" preserveAspectRatio="none" aria-hidden="true">
       <polyline
@@ -126,13 +115,13 @@
 
   <div class="stat-card">
     <div class="stat-head">
-      <span class="stat-label">Avg latency</span>
-      <span class="stat-scope">last {chronological.length}</span>
+      <span class="stat-label">{m.dashboard_avg_latency()}</span>
+      <span class="stat-scope">{m.dashboard_last_count({ count: formatNumber(chronological.length) })}</span>
     </div>
     <div class="stat-main">
       <div class="stat-value">{formatLatency(config.usageSummary.avgLatencyMs)}</div>
       <div class="stat-sub">
-        {chronological.length ? `last ${formatLatency(chronological[chronological.length - 1]!.latencyMs)}` : "No samples"}
+        {chronological.length ? m.dashboard_last_latency({ latency: formatLatency(chronological[chronological.length - 1]!.latencyMs) }) : m.dashboard_no_samples()}
       </div>
     </div>
     <svg class="sparkline" viewBox="0 0 240 36" preserveAspectRatio="none" aria-hidden="true">
@@ -150,12 +139,12 @@
 
   <div class="stat-card">
     <div class="stat-head">
-      <span class="stat-label">Errors</span>
+      <span class="stat-label">{m.dashboard_errors()}</span>
       <span class="stat-scope">HTTP ≥ 400</span>
     </div>
     <div class="stat-main">
       <div class="stat-value">{errorRate}%</div>
-      <div class="stat-sub">{errorCount} failed</div>
+      <div class="stat-sub">{m.dashboard_failed_count({ count: errorCount })}</div>
     </div>
     <svg class="sparkline" viewBox="0 0 240 36" preserveAspectRatio="none" aria-hidden="true">
       <polyline
@@ -172,12 +161,12 @@
 
   <div class="stat-card">
     <div class="stat-head">
-      <span class="stat-label">Est. spend</span>
-      <span class="stat-scope">{cacheHitRate}% cached</span>
+      <span class="stat-label">{m.dashboard_est_spend()}</span>
+      <span class="stat-scope">{m.dashboard_cached_percent({ percent: formatNumber(cacheHitRate) })}</span>
     </div>
     <div class="stat-main">
       <div class="stat-value">{formatUsd(config.usageSummary.totalCostUsdMicros)}</div>
-      <div class="stat-sub">saved {formatUsd(config.usageSummary.cacheSavingsUsdMicros)}</div>
+      <div class="stat-sub">{m.dashboard_saved_amount({ amount: formatUsd(config.usageSummary.cacheSavingsUsdMicros) })}</div>
     </div>
     <svg class="sparkline" viewBox="0 0 240 36" preserveAspectRatio="none" aria-hidden="true">
       <polyline
@@ -193,15 +182,15 @@
   </div>
 </section>
 
-<section class="panel-card" aria-label="Live request log">
+<section class="panel-card" aria-label={m.dashboard_aria_log()}>
   <div class="panel-header">
     <div>
-      <h2>Live request log</h2>
-      <p>Latest {config.recentLogs.length} requests · tap a row to trace</p>
+      <h2>{m.dashboard_log_title()}</h2>
+      <p>{m.dashboard_log_subtitle({ count: config.recentLogs.length })}</p>
     </div>
     {#if selectedLog}
       <button type="button" class="button quiet" onclick={() => { selectedLog = null; }}>
-        Clear trace
+        {m.dashboard_clear_trace()}
       </button>
     {/if}
   </div>
@@ -211,13 +200,13 @@
       <table class="log-table">
         <thead>
           <tr>
-            <th class="col-time">Time</th>
-            <th>Model</th>
-            <th>Provider / Upstream</th>
-            <th class="num-col">Latency</th>
-            <th class="num-col col-tokens">Tokens</th>
-            <th class="num-col col-cost">Cost</th>
-            <th class="num-col">Status</th>
+            <th class="col-time">{m.dashboard_col_time()}</th>
+            <th>{m.dashboard_col_model()}</th>
+            <th>{m.dashboard_col_provider()}</th>
+            <th class="num-col">{m.dashboard_col_latency()}</th>
+            <th class="num-col col-tokens">{m.dashboard_col_tokens()}</th>
+            <th class="num-col col-cost">{m.dashboard_col_cost()}</th>
+            <th class="num-col">{m.dashboard_col_status()}</th>
           </tr>
         </thead>
         <tbody>
@@ -246,7 +235,7 @@
               </td>
               <td class="num-col">{formatLatency(entry.latencyMs)}</td>
               <td class="num-col col-tokens">
-                {entry.promptTokens !== null || entry.completionTokens !== null ? totalTok.toLocaleString() : "—"}
+                {entry.promptTokens !== null || entry.completionTokens !== null ? formatNumber(totalTok) : "—"}
               </td>
               <td class="num-col col-cost">
                 {entry.costUsdMicros !== null ? formatUsd(entry.costUsdMicros) : "—"}
@@ -263,7 +252,7 @@
     </div>
   {:else}
     <div class="muted log-empty">
-      No chat requests logged yet. Send a request to <code>/v1/chat/completions</code> to see live telemetry.
+      {m.dashboard_empty_log({ path: "/v1/chat/completions" })}
     </div>
   {/if}
 </section>
