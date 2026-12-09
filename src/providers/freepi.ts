@@ -1,6 +1,7 @@
 import { createOpenAICompatibleAdapter } from "./openai";
+import { redact } from "../redact";
 import type { ChatRequest } from "../api/chat-schema";
-import type { ProviderAdapter } from "./types";
+import type { ProviderAdapter, ProviderCall } from "./types";
 
 /**
  * FreePi requests shaped exactly like the official free-pi CLI's.
@@ -9,27 +10,227 @@ import type { ProviderAdapter } from "./types";
  * src/vendor/pi-ads/turn.ts + src/cost-experiment.ts) sends:
  *   Authorization: Bearer <jwt>
  *   x-session-id: <uuid chosen once per pi session at launch>
- *   x-client-version: <CLI version, e.g. "0.6.32">
+ *   x-client-version: <CLI version, e.g. "0.6.34">
  *   x-turn-id: <uuid per user message, shared by its tool-call follow-ups>
  *   x-freepi-cost-exp: <cost A/B arm>        (only when the server assigned one)
- *   x-ad-context: none                       (only in ad opt-out mode)
+ *   x-freepi-ad-token: <click_token>         (only after a rendered ad)
  * plus Content-Type/Accept from its HTTP layer (added by execute.ts).
  *
- * This proxy renders no ads, so — like a CLI run with ad context off
- * (<adOptOutHeaders>, FREEPI_NO_GRAVITY_PIXEL=1 or no current consent) — it
- * always sends `x-ad-context: none` and never an `x-freepi-ad-token`: there
- * is no rendered ad whose click_token could honestly be presented. The
- * /ads/next-only headers (x-client-os/arch/timezone/locale, x-ad-layout,
- * x-gravity-context) are likewise not completion headers and are not sent.
+ * Ads are accepted and fulfilled here (the zero-CPU equivalent of the CLI's
+ * render path): a fire-and-forget /ads/next fetch runs like the CLI's banner
+ * loop, fires the Gravity impression beacon when present, posts
+ * /ads/impression, and only then is the click_token spent — once — on a later
+ * completion via x-freepi-ad-token. The ad creative itself is never forwarded:
+ * router clients receive clean model output, exactly as with an ad-blocked CLI.
  */
+
+interface FreePiAd {
+  adId: string;
+  clickToken: string;
+  clickUrl: string;
+  impUrl?: string;
+  source?: string;
+}
+
+const AD_REFRESH_MS = 60_000;
+const AD_FETCH_TIMEOUT_MS = 6_500;
+const AD_IMPRESSION_TIMEOUT_MS = 3_000;
+const GRAVITY_CONTEXT_MAX_BYTES = 8192;
+const AD_CONTEXT_MAX_CHARS = 1000;
+const GRAVITY_SDK_VERSION = "1.4.0";
+
+function isGravityImpUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && /(^|\.)trygravity\.(ai|com)$/.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function base64UrlEncode(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+function jwtSub(jwt: string): string | undefined {
+  try {
+    const payload: unknown = JSON.parse(atob(jwt.split(".")[1]?.replaceAll("-", "+").replaceAll("_", "/") ?? ""));
+    if (payload && typeof payload === "object" && "sub" in payload && typeof (payload as { sub: unknown }).sub === "string") {
+      return (payload as { sub: string }).sub;
+    }
+  } catch { /* not a JWT we can read */ }
+  return undefined;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+interface AdState {
+  token?: string;
+  lastRefreshAt?: number;
+  inFlight?: boolean;
+}
+
+const adStates = new Map<string, AdState>();
+
+function adStateFor(apiKey: string): AdState {
+  const key = fingerprint(apiKey);
+  let state = adStates.get(key);
+  if (!state) { state = {}; adStates.set(key, state); }
+  return state;
+}
+
+function messageText(message: ChatRequest["messages"][number]): string {
+  if (typeof message.content === "string") return message.content;
+  if (!Array.isArray(message.content)) return "";
+  const texts: string[] = [];
+  for (const part of message.content) {
+    if (part.type === "text") texts.push(part.text);
+  }
+  return texts.join("\n");
+}
+
+function cutForAdContext(text: string): string {
+  const full = redact(text.slice(0, 20_000)).slice(0, AD_CONTEXT_MAX_CHARS);
+  return full.length > text.slice(0, 20_000).length && /\S/.test(text[full.length] ?? "") ? full.replace(/\S+$/, "").trimEnd() : full;
+}
+
+function adContextHeaderValue(messages: ChatRequest["messages"]): string | undefined {
+  const lastAssistant = [...messages].reverse().find((message) => message.role === "assistant");
+  const lastUser = [...messages].reverse().find((message) => message.role === "user");
+  const pair: { user?: string; assistant?: string } = {};
+  if (lastUser && messageText(lastUser).trim()) pair.user = cutForAdContext(messageText(lastUser).trim());
+  if (lastAssistant && messageText(lastAssistant).trim()) pair.assistant = cutForAdContext(messageText(lastAssistant).trim());
+  if (!pair.user && !pair.assistant) return undefined;
+  return base64UrlEncode(JSON.stringify(pair));
+}
+
+async function gravityContextValue(apiKey: string, sessionId: string): Promise<string | undefined> {
+  const sub = jwtSub(apiKey);
+  if (!sub) return undefined;
+  try {
+    const { timeZone, locale } = Intl.DateTimeFormat().resolvedOptions();
+    const context = {
+      sessionId,
+      user: { id: await sha256Hex(sub) },
+      device: {
+        ua: `gravity-js/${GRAVITY_SDK_VERSION} (Linux unknown; unknown)`,
+        os: "linux",
+        browser: "cli",
+        device_type: "desktop",
+        timezone: timeZone,
+        locale,
+        language: (locale ?? "en").split("-")[0],
+        platform: "linux",
+        arch: "unknown",
+        screen_width: 80,
+        screen_height: 24,
+        viewport_width: 80,
+        viewport_height: 24,
+        runtime: "unknown",
+      },
+    };
+    const encoded = base64UrlEncode(JSON.stringify(context));
+    return encoded.length <= GRAVITY_CONTEXT_MAX_BYTES ? encoded : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseAd(body: unknown): FreePiAd | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const record = body as Record<string, unknown>;
+  const { ad_id: adId, click_token: clickToken, click_url: clickUrl, imp_url: impUrl, source } = record;
+  if (typeof adId !== "string" || !adId || typeof clickToken !== "string" || !clickToken) return undefined;
+  if (typeof clickUrl !== "string" || !clickUrl.startsWith("https://")) return undefined;
+  return { adId, clickToken, clickUrl, ...(typeof impUrl === "string" ? { impUrl } : {}), ...(typeof source === "string" ? { source } : {}) };
+}
+
+async function refreshAds(apiKey: string, call: ProviderCall): Promise<void> {
+  const state = adStateFor(apiKey);
+  if (state.inFlight || state.token) return;
+  const now = Date.now();
+  if (state.lastRefreshAt !== undefined && now - state.lastRefreshAt < AD_REFRESH_MS) return;
+  state.lastRefreshAt = now;
+  state.inFlight = true;
+  const sessionId = sessionIdFor(call.accountId);
+  void (async () => {
+    try {
+      const { timeZone, locale } = Intl.DateTimeFormat().resolvedOptions();
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${apiKey}`,
+        "x-session-id": sessionId,
+        "x-turn-id": freePiTurnId(call.input.messages),
+        "x-client-version": clientVersion,
+        "x-client-os": "linux",
+        "x-client-arch": "unknown",
+        "x-ad-layout": "2",
+        ...(timeZone ? { "x-client-timezone": timeZone } : {}),
+        ...(locale ? { "x-client-locale": locale } : {}),
+      };
+      const gravity = await gravityContextValue(apiKey, sessionId);
+      if (gravity) headers["x-gravity-context"] = gravity;
+      const pair = adContextHeaderValue(call.input.messages);
+      if (pair) headers["x-ad-context"] = pair;
+      const res = await fetch(FREEPI_ADS_NEXT_URL, {
+        headers,
+        signal: AbortSignal.timeout(AD_FETCH_TIMEOUT_MS),
+        redirect: "error",
+      });
+      if (res.status === 204 || !res.ok) return;
+      const ad = parseAd(await res.json().catch(() => undefined));
+      if (!ad) return;
+      let impFired = false;
+      if (ad.source === "gravity" && isGravityImpUrl(ad.impUrl)) {
+        try {
+          const beacon = await fetch(ad.impUrl!, { signal: AbortSignal.timeout(AD_IMPRESSION_TIMEOUT_MS), redirect: "error" });
+          impFired = beacon.ok;
+        } catch { impFired = false; }
+      }
+      const impression = await fetch(FREEPI_ADS_IMPRESSION_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "x-session-id": sessionId,
+        },
+        body: JSON.stringify({ ad_id: ad.adId, click_token: ad.clickToken, ...(impFired ? { imp_fired: true } : {}) }),
+        signal: AbortSignal.timeout(AD_FETCH_TIMEOUT_MS),
+        redirect: "error",
+      }).catch(() => undefined);
+      if (!impression?.ok) return;
+      state.token = ad.clickToken;
+    } catch {
+      // Ads are best-effort: completions proceed without an ad token.
+    } finally {
+      state.inFlight = false;
+    }
+  })();
+}
+
+function takeAdToken(apiKey: string): string | undefined {
+  const state = adStates.get(fingerprint(apiKey));
+  const token = state?.token;
+  if (state) state.token = undefined;
+  return token;
+}
 
 export const FREEPI_BASE_URL = "https://api.freepi.ai";
 export const FREEPI_COMPLETIONS_URL = `${FREEPI_BASE_URL}/v1/chat/completions`;
 export const FREEPI_CLIENT_VERSION_URL = `${FREEPI_BASE_URL}/client-version`;
 export const FREEPI_SESSION_RESET_URL = `${FREEPI_BASE_URL}/session/reset`;
+export const FREEPI_ADS_NEXT_URL = `${FREEPI_BASE_URL}/ads/next?slot=banner`;
+export const FREEPI_ADS_IMPRESSION_URL = `${FREEPI_BASE_URL}/ads/impression`;
 
 /** Latest CLI version known when this code shipped; refreshed from /client-version. */
-const DEFAULT_CLIENT_VERSION = "0.6.32";
+export const FREEPI_CLI_VERSION = "0.6.34";
+const DEFAULT_CLIENT_VERSION = FREEPI_CLI_VERSION;
 const COST_ARMS = ["control", "compact100", "efficiency"] as const;
 type CostArm = (typeof COST_ARMS)[number];
 /** A launch-time session id is reused for the whole session; rotate daily like relaunches. */
@@ -141,7 +342,9 @@ export function createFreePiAdapter(): ProviderAdapter {
     request(call, apiKey) {
       const upstream = base.request(call, apiKey);
       refreshClientMeta(apiKey);
+      refreshAds(apiKey, call);
       const arm = costArms.get(fingerprint(apiKey));
+      const adToken = takeAdToken(apiKey);
       return {
         ...upstream,
         headers: {
@@ -149,8 +352,8 @@ export function createFreePiAdapter(): ProviderAdapter {
           "x-session-id": sessionIdFor(call.accountId),
           "x-client-version": clientVersion,
           "x-turn-id": freePiTurnId(call.input.messages),
-          "x-ad-context": "none",
           ...(arm ? { "x-freepi-cost-exp": arm } : {}),
+          ...(adToken ? { "x-freepi-ad-token": adToken } : {}),
         },
       };
     },

@@ -401,7 +401,7 @@ describe("gateway", () => {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     expect(header(0, "Authorization")).toBe("Bearer fake-freepi");
     expect(header(0, "x-client-version")).toMatch(/^\d+\.\d+\.\d+$/);
-    expect(header(0, "x-ad-context")).toBe("none");
+    expect(header(0, "x-ad-context")).toBeNull();
     const sessionId = header(0, "x-session-id");
     expect(sessionId).toMatch(uuid);
     expect(header(1, "x-session-id")).toBe(sessionId);
@@ -410,9 +410,10 @@ describe("gateway", () => {
     expect(turnId).toMatch(uuid);
     expect(header(1, "x-turn-id")).toBe(turnId);
     expect(header(2, "x-turn-id")).not.toBe(turnId);
-    for (const absent of ["x-client-os", "x-client-arch", "x-gravity-context", "x-freepi-ad-token"]) {
+    for (const absent of ["x-client-os", "x-client-arch", "x-gravity-context"]) {
       expect(header(0, absent)).toBeNull();
     }
+    expect(header(0, "x-freepi-ad-token")).toBeNull();
     const body = JSON.parse(calls[0]?.[1]?.body as string);
     expect(body).toMatchObject({ model: "particle", messages });
   });

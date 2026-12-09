@@ -63,6 +63,7 @@ export const freepiPollSchema = z.strictObject({
   accountId: z.string().min(1).max(100).optional(),
   label,
   enabled: z.boolean().default(true),
+  flow: z.enum(["connect", "device"]).optional(),
 });
 export const antigravityPollSchema = z.strictObject({
   code: z.string().min(1).max(4096),

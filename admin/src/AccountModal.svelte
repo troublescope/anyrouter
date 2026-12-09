@@ -8,8 +8,9 @@
     saveAccount,
     startAntigravitySession,
     startFreePiAuth,
+    startFreePiDeviceAuth,
     type AntigravitySession,
-    type FreePiDeviceSession,
+    type FreePiSession,
   } from "./api";
   import CustomProviderForm from "./CustomProviderForm.svelte";
   import Modal from "./Modal.svelte";
@@ -34,8 +35,8 @@
   let busy = $state(false);
   let error = $state("");
 
-  // FreePi device flow
-  let device = $state<FreePiDeviceSession | null>(null);
+  // FreePi Connect (primary) / device-code (fallback) flow
+  let device = $state<FreePiSession | null>(null);
   let authBusy = $state(false);
   let copiedCode = $state(false);
   let pollController: AbortController | null = null;
@@ -152,12 +153,12 @@
     }
   }
 
-  async function beginFreePiLogin() {
+  async function beginFreePiLogin(useDevice = false) {
     error = "";
     copiedCode = false;
     authBusy = true;
     try {
-      const session = await startFreePiAuth();
+      const session = useDevice ? await startFreePiDeviceAuth() : await startFreePiAuth();
       device = session;
       startFreePiPolling(session);
     } catch (err) {
@@ -167,7 +168,7 @@
     }
   }
 
-  function startFreePiPolling(session: FreePiDeviceSession) {
+  function startFreePiPolling(session: FreePiSession) {
     pollController?.abort();
     clearTimeout(pollTimer);
     const controller = new AbortController();
@@ -187,6 +188,7 @@
           {
             sessionId: session.sessionId,
             ...(session.pollSecret ? { pollSecret: session.pollSecret } : {}),
+            flow: session.flow,
             ...(account ? { accountId: account.id } : {}),
             label: label.trim() || "FreePi",
             enabled,
@@ -310,30 +312,59 @@
           {#if oauthConnected}
             <span class="badge active">{m.account_modal_connected()}</span>
           {:else}
-            <button type="button" class="button" disabled={authBusy || Boolean(device)} onclick={beginFreePiLogin}>
+            <button type="button" class="button" disabled={authBusy || Boolean(device)} onclick={() => void beginFreePiLogin()}>
               {authBusy ? m.account_modal_freepi_starting() : device ? m.account_modal_freepi_waiting() : m.account_modal_freepi_connect()}
             </button>
           {/if}
         </div>
         {#if device}
           <div class="device-auth-steps">
-            <div class="device-code-row">
-              <span>{m.account_modal_code_label()}</span>
-              <code>{device.userCode}</code>
-              <button
-                type="button"
-                class="button quiet"
-                onclick={() => {
-                  void navigator.clipboard?.writeText(device!.userCode).then(() => { copiedCode = true; });
-                }}
-              >
-                <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
-                {copiedCode ? m.common_copied() : m.common_copy()}
-              </button>
-            </div>
-            <div>
-              {m.account_modal_freepi_open_code({ uri: device.verificationUri })}
-            </div>
+            {#if device.flow === "connect"}
+              <div>{m.account_modal_freepi_connect_open()}</div>
+              <div class="device-code-row">
+                <span>{m.account_modal_freepi_connect_code()}</span>
+              </div>
+              <div class="device-code-row">
+                <span>{m.account_modal_code_label()}</span>
+                <code>{device.confirmCode}</code>
+                <button
+                  type="button"
+                  class="button quiet"
+                  onclick={() => {
+                    void navigator.clipboard?.writeText(device!.confirmCode).then(() => { copiedCode = true; });
+                  }}
+                >
+                  <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
+                  {copiedCode ? m.common_copied() : m.common_copy()}
+                </button>
+              </div>
+              <div>
+                <a href={device.connectUrl} target="_blank" rel="noopener noreferrer">{m.account_modal_freepi_open_connect()}</a>
+              </div>
+              <div>
+                <button type="button" class="button quiet" disabled={authBusy} onclick={() => void beginFreePiLogin(true)}>
+                  {m.account_modal_freepi_device_fallback()}
+                </button>
+              </div>
+            {:else}
+              <div class="device-code-row">
+                <span>{m.account_modal_code_label()}</span>
+                <code>{device.userCode}</code>
+                <button
+                  type="button"
+                  class="button quiet"
+                  onclick={() => {
+                    void navigator.clipboard?.writeText(device!.userCode).then(() => { copiedCode = true; });
+                  }}
+                >
+                  <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
+                  {copiedCode ? m.common_copied() : m.common_copy()}
+                </button>
+              </div>
+              <div>
+                {m.account_modal_freepi_open_code({ uri: device.verificationUri })}
+              </div>
+            {/if}
           </div>
         {/if}
       </div>

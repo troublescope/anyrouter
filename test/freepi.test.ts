@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatRequest } from "../src/api/chat-schema";
 import { freepi, freePiTurnId, noteFreePiClientVersion } from "../src/providers/freepi";
+import { createOpenAICompatibleAdapter } from "../src/providers/openai";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const JWT = "unit-freepi-jwt";
@@ -10,13 +11,15 @@ function call(messages: ChatRequest["messages"], accountId = "unit-account-a"): 
 }
 
 function headersOf(messages: ChatRequest["messages"], accountId?: string, apiKey = JWT) {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ latest: "0.6.32" })));
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ latest: "0.6.34" })));
   const { headers } = freepi.request(
     { input: call(messages), upstreamModel: "particle", created: 0, accountId },
     apiKey,
   );
   return headers as Record<string, string>;
 }
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const user = (content: string): ChatRequest["messages"][number] => ({ role: "user", content });
 
@@ -34,10 +37,12 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
     expect(again["x-session-id"]).toBe(first["x-session-id"]);
     expect(otherAccount["x-session-id"]).toMatch(UUID);
     expect(otherAccount["x-session-id"]).not.toBe(first["x-session-id"]);
-    expect(first["x-ad-context"]).toBe("none");
-    // /ads/next-only and ad-rendering headers are not completion headers.
+    // No ad fetched yet: no opt-out header, no ad token on completions.
+    expect(first["x-ad-context"]).toBeUndefined();
+    expect(first["x-freepi-ad-token"]).toBeUndefined();
+    // /ads/next-only headers belong to the ad fetch, not to completions.
     for (const absent of ["x-client-os", "x-client-arch", "x-client-timezone", "x-client-locale",
-      "x-ad-layout", "x-gravity-context", "x-freepi-ad-token"]) {
+      "x-ad-layout", "x-gravity-context"]) {
       expect(first[absent]).toBeUndefined();
     }
   });
@@ -58,7 +63,7 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
   });
 
   it("asks /client-version exactly like the CLI (JWT + x-freepi-cost-exp: 1)", () => {
-    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ latest: "0.6.32" })));
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ latest: "0.6.34" })));
     const meta = freepi.models!(JWT);
     if (meta instanceof Promise) throw new Error("freepi models must stay synchronous");
     const { url, headers } = meta;
@@ -90,6 +95,64 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
     const other = await freepi.recover!({ input: call([user("Hello")]), upstreamModel: "particle", created: 0 }, JWT, 429, JSON.stringify({ code: "rate_limit_exceeded" }));
     expect(other).toBe(false);
     expect(reset).not.toHaveBeenCalled();
+  });
+
+  it("fulfills an ad in the background and spends its token once, without forwarding the creative", async () => {
+    const apiKey = "unit-freepi-ad-jwt";
+    const calls: Array<[string, RequestInit]> = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const href = String(url);
+      calls.push([href, init ?? {}]);
+      if (href.includes("/ads/next")) {
+        expect(new Headers(init?.headers).get("x-gravity-context")).toBeTruthy();
+        expect(new Headers(init?.headers).get("x-ad-context")).toBeTruthy();
+        expect(new Headers(init?.headers).get("x-client-os")).toBe("linux");
+        expect(new Headers(init?.headers).get("x-ad-layout")).toBe("2");
+        return Response.json({
+          ad_id: "ad_123", click_token: "tok_ad_123", click_url: "https://example.com/click",
+          creative: { headline: "Buy things", body: "Nice body", cta: "Click", accent: "#fff" },
+          source: "own",
+        });
+      }
+      if (href.includes("/ads/impression")) return Response.json({ ok: true });
+      if (href.includes("/client-version")) return Response.json({ latest: "0.6.34" });
+      throw new Error(`unexpected fetch ${href}`);
+    }));
+
+    const trigger = headersOf([user("Hello")], "unit-account-ads", apiKey);
+    expect(trigger["x-freepi-ad-token"]).toBeUndefined();
+    await tick(); await tick();
+
+    const impression = calls.find(([href]) => href.includes("/ads/impression"));
+    expect(impression).toBeTruthy();
+    expect(JSON.parse(impression![1].body as string)).toEqual({ ad_id: "ad_123", click_token: "tok_ad_123" });
+
+    const spent = headersOf([user("Hello")], "unit-account-ads", apiKey);
+    expect(spent["x-freepi-ad-token"]).toBe("tok_ad_123");
+    const again = headersOf([user("Hello")], "unit-account-ads", apiKey);
+    expect(again["x-freepi-ad-token"]).toBeUndefined();
+
+    // The creative never reaches the client-visible completion path.
+    const base = createOpenAICompatibleAdapter("https://example.com/v1/chat/completions");
+    const completion = base.completion(
+      { id: "chatcmpl_1", object: "chat.completion", model: "particle", choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] },
+      { input: call([user("Hello")]), upstreamModel: "particle", created: 0 },
+    ) as { choices: Array<{ message: { content: string } }> };
+    expect(JSON.stringify(completion)).not.toContain("Buy things");
+    expect(completion.choices[0]?.message.content).toBe("ok");
+  });
+
+  it("drops the ad token when the impression is rejected", async () => {
+    const apiKey = "unit-freepi-ad-reject-jwt";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const href = String(url);
+      if (href.includes("/ads/next")) return Response.json({ ad_id: "ad_9", click_token: "tok_9", click_url: "https://example.com/x", source: "own" });
+      if (href.includes("/ads/impression")) return new Response("no", { status: 500 });
+      return Response.json({ latest: "0.6.34" });
+    }));
+    headersOf([user("Hello")], "unit-account-ads-reject", apiKey);
+    await tick(); await tick();
+    expect(headersOf([user("Hello")], "unit-account-ads-reject", apiKey)["x-freepi-ad-token"]).toBeUndefined();
   });
 
   it("echoes the learned latest version and this token's cost arm (runs last: mutates module state)", () => {
