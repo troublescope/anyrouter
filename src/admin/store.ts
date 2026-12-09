@@ -1,5 +1,5 @@
 import { ROUTING_OBJECT } from "../account-cooldown";
-import type { AdminConfig, Combo, ProviderAccount, UsageLogEntry, UsageSummary } from "./contracts";
+import type { AdminConfig, Combo, ProviderAccount, TopologyData, UsageLogEntry, UsageSummary } from "./contracts";
 import { publicCustomProvider, readCustomProvider } from "../providers/custom";
 import type { RouterHop } from "../api/hop";
 import { discoverPrefixedModelsWithMeta } from "../catalog";
@@ -19,7 +19,7 @@ type AccountRow = Pick<ProviderAccount, "id" | "label" | "provider"> & {
 export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt`;
 
 export async function listAdminConfig(env: Env, options: { refreshModels?: boolean; routerHop?: RouterHop } = {}): Promise<AdminConfig> {
-  const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, discovered, metricRows] = await Promise.all([
+  const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, topologyRows, discovered, metricRows] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
       a.custom_config, k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
@@ -44,11 +44,24 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       totalRequests: number; successRequests: number | null; avgLatencyMs: number;
       totalTokens: number; cachedTokens: number; promptTokens: number; totalCostUsdMicros: number; cacheSavingsUsdMicros: number;
     }>().catch(() => null),
-    env.DB.prepare(`SELECT request_id AS requestId, account_id AS accountId, requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
+    env.DB.prepare(`SELECT request_id AS requestId, account_id AS accountId, router_key_id AS routerKeyId,
+      (SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id) AS keyName,
+      requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
       http_status AS httpStatus, error_code AS errorCode, streamed, latency_ms AS latencyMs,
       prompt_tokens AS promptTokens, completion_tokens AS completionTokens, cached_tokens AS cachedTokens,
       cost_usd_micros AS costUsdMicros, created_at AS createdAt
       FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>()
+      .catch(() => ({ results: [] })),
+    env.DB.prepare(`SELECT router_key_id AS keyId,
+        COALESCE((SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id), 'tanpa nama') AS keyName,
+        requested_model AS requestedModel, provider,
+        COUNT(*) AS requestCount,
+        SUM(CASE WHEN http_status < 400 THEN 1 ELSE 0 END) AS successCount
+      FROM usage_logs
+      WHERE created_at >= unixepoch() - 60 AND router_key_id IS NOT NULL
+      GROUP BY router_key_id, requested_model, provider
+      ORDER BY requestCount DESC`)
+      .all<{ keyId: string; keyName: string; requestedModel: string; provider: string | null; requestCount: number; successCount: number }>()
       .catch(() => ({ results: [] })),
     discoverPrefixedModelsWithMeta(env, { forceRefresh: options.refreshModels, routerHop: options.routerHop }).catch(() => ({ models: [], staleProviders: [], modelMetadata: {} })),
     env.DB.prepare(`SELECT account_id AS accountId,
@@ -93,6 +106,79 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       sampleCount: m.sampleCount ?? 0,
     };
   }
+  const tokenMap = new Map<string, TopologyData["tokens"][number]>();
+  const providerRequestCounts = new Map<string, number>();
+  let topologyTotal = 0;
+  let topologySuccess = 0;
+  for (const row of topologyRows.results) {
+    const count = Number(row.requestCount) || 0;
+    const success = Number(row.successCount) || 0;
+    topologyTotal += count;
+    topologySuccess += success;
+    let token = tokenMap.get(row.keyId);
+    if (!token) {
+      token = {
+        keyId: row.keyId,
+        keyName: row.keyName || "tanpa nama",
+        totalRequests: 0,
+        successRate: 100,
+        comboCounts: {},
+        providerCounts: {},
+      };
+      tokenMap.set(row.keyId, token);
+    }
+    token.totalRequests += count;
+    token.comboCounts[row.requestedModel] = (token.comboCounts[row.requestedModel] ?? 0) + count;
+    if (row.provider) {
+      token.providerCounts[row.provider] = (token.providerCounts[row.provider] ?? 0) + count;
+      providerRequestCounts.set(row.provider, (providerRequestCounts.get(row.provider) ?? 0) + count);
+    }
+  }
+  // Recompute per-token success rates from grouped rows (rows are grouped by combo/provider).
+  for (const token of tokenMap.values()) {
+    let total = 0;
+    let success = 0;
+    for (const row of topologyRows.results) {
+      if (row.keyId !== token.keyId) continue;
+      total += Number(row.requestCount) || 0;
+      success += Number(row.successCount) || 0;
+    }
+    token.totalRequests = total;
+    token.successRate = total ? Math.round((success / total) * 100) : 100;
+  }
+  const topologyProviders: TopologyData["providers"] = [];
+  const seenProviders = new Set<string>();
+  const cooldownByProvider = new Map<string, number>();
+  for (const account of accounts.results) {
+    const state = health.get(account.id);
+    if (state?.open_until && state.open_until > Date.now()) {
+      cooldownByProvider.set(account.provider, Math.max(cooldownByProvider.get(account.provider) ?? 0, state.open_until));
+    }
+  }
+  for (const account of accounts.results) {
+    const provider = account.provider;
+    if (seenProviders.has(provider)) continue;
+    seenProviders.add(provider);
+    topologyProviders.push({
+      provider,
+      label: account.label || provider,
+      requestCount: providerRequestCounts.get(provider) ?? 0,
+      cooldownUntilMs: cooldownByProvider.get(provider) ?? null,
+    });
+  }
+  for (const [provider, requestCount] of providerRequestCounts) {
+    if (seenProviders.has(provider)) continue;
+    seenProviders.add(provider);
+    topologyProviders.push({ provider, label: provider, requestCount, cooldownUntilMs: null });
+  }
+  topologyProviders.sort((a, b) => b.requestCount - a.requestCount);
+  const topology: TopologyData = {
+    tokens: [...tokenMap.values()].sort((a, b) => b.totalRequests - a.totalRequests),
+    providers: topologyProviders,
+    totalRequests: topologyTotal,
+    successRate: topologyTotal ? Math.round((topologySuccess / topologyTotal) * 100) : 100,
+    combos: [...byModel.keys()],
+  };
   return {
     accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted, custom_config }) => {
       const custom = readCustomProvider(custom_config);
@@ -117,6 +203,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     staleProviders: discovered.staleProviders,
     modelMetadata: discovered.modelMetadata,
     providerMetrics,
+    topology,
   };
 }
 

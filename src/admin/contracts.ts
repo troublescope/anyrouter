@@ -76,6 +76,8 @@ export interface UsageSummary {
 export interface UsageLogEntry {
   requestId: string;
   accountId?: string | null;
+  routerKeyId?: string | null;
+  keyName?: string | null;
   requestedModel: string;
   provider: string | null;
   upstreamModel: string | null;
@@ -105,6 +107,30 @@ export interface ProviderMetric {
   sampleCount: number;
 }
 
+export interface TopologyToken {
+  keyId: string;
+  keyName: string;
+  totalRequests: number;
+  successRate: number;
+  comboCounts: Record<string, number>;
+  providerCounts: Record<string, number>;
+}
+
+export interface TopologyProvider {
+  provider: string;
+  label: string;
+  requestCount: number;
+  cooldownUntilMs: number | null;
+}
+
+export interface TopologyData {
+  tokens: TopologyToken[];
+  providers: TopologyProvider[];
+  totalRequests: number;
+  successRate: number;
+  combos: string[];
+}
+
 export interface FirecrawlKeyEntry {
   id: string;
   label: string;
@@ -125,6 +151,7 @@ export interface AdminConfig {
   staleProviders?: string[];
   modelMetadata?: Record<string, ModelMetadata>;
   providerMetrics?: Record<string, ProviderMetric>;
+  topology?: TopologyData;
 }
 
 export interface CreatedRouterKey {

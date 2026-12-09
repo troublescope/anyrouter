@@ -99,7 +99,7 @@
 />
 
 <div class="dashboard-stack">
-<TopologyHero {config} {testResults} {selectedLog} {livePulse} />
+<TopologyHero {config} />
 
 <section class="stats-grid" aria-label="Gateway telemetry">
   <div class="stat-card">
