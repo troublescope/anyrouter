@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
-  import { formatNumber } from "./locale";
+  import { formatLatency, formatNumber } from "./locale";
+  import { getProviderHealth, providerLabels } from "./health";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
@@ -64,8 +65,8 @@
     return topology.successRate ?? 100;
   });
   let selectedCombo = $derived.by(() => {
-    if (!selectedToken) return topology.combos[0] ?? "auto-free";
-    return Object.entries(selectedToken.comboCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ?? topology.combos[0] ?? "auto-free";
+    if (!selectedToken) return topology.combos[0] ?? null;
+    return Object.entries(selectedToken.comboCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ?? topology.combos[0] ?? null;
   });
 
   let viewHeight = $derived.by(() => {
@@ -104,6 +105,67 @@
   function cooldownSeconds(provider: { cooldownUntilMs: number | null }) {
     if (!provider.cooldownUntilMs) return 0;
     return Math.max(0, Math.ceil((provider.cooldownUntilMs - nowMs) / 1000));
+  }
+
+  type ProviderStatus = "ok" | "warn" | "dead" | "off" | "idle";
+
+  function providerStatus(provider: TopologyProviderShape): ProviderStatus {
+    if (cooldownSeconds(provider) > 0) return "dead";
+    const account = config.accounts.find((item) => item.provider === provider.provider && item.label === provider.label);
+    if (account && !account.enabled) return "off";
+    if (account && account.credentialSource === "missing") return "dead";
+    const health = account ? getProviderHealth(account, undefined, config.recentLogs) : null;
+    if (health && health.health !== "ok") return health.health;
+    if (providerRequests(provider.provider) > 0) return "ok";
+    return "idle";
+  }
+
+  function statusLabel(status: ProviderStatus): string {
+    if (status === "dead") return m.topology_legend_cooldown();
+    if (status === "warn") return m.topology_legend_degraded();
+    if (status === "ok") return m.topology_legend_healthy();
+    return m.topology_legend_idle();
+  }
+
+  function statusPill(provider: TopologyProviderShape): string {
+    const sec = cooldownSeconds(provider);
+    if (sec > 0) return m.topology_cooldown({ seconds: sec });
+    const req = providerRequests(provider.provider);
+    if (req) return m.topology_req({ count: formatNumber(req) });
+    return m.topology_idle();
+  }
+
+  type TopologyProviderShape = { provider: string; label: string; requestCount: number; cooldownUntilMs: number | null };
+
+  let expanded = $state<string | null>(null);
+
+  function providerAccount(provider: TopologyProviderShape) {
+    return config.accounts.find((item) => item.provider === provider.provider && item.label === provider.label)
+      ?? config.accounts.find((item) => item.provider === provider.provider);
+  }
+
+  function providerLatency(provider: TopologyProviderShape): string | null {
+    const account = providerAccount(provider);
+    const metric = account ? config.providerMetrics?.[account.id] : undefined;
+    if (metric && metric.sampleCount > 0) return formatLatency(metric.avgLatencyMs);
+    const log = account
+      ? config.recentLogs.find((entry) => entry.accountId !== undefined ? entry.accountId === account.id : entry.provider === provider.provider)
+      : config.recentLogs.find((entry) => entry.provider === provider.provider);
+    return log ? formatLatency(log.latencyMs) : null;
+  }
+
+  function providerLastError(provider: TopologyProviderShape): string | null {
+    const account = providerAccount(provider);
+    const log = config.recentLogs.find((entry) =>
+      (account && entry.accountId !== undefined ? entry.accountId === account.id : entry.provider === provider.provider)
+      && entry.httpStatus >= 400);
+    if (!log) return null;
+    const code = log.errorCode?.trim();
+    return code ? `HTTP ${log.httpStatus} ${code}` : `HTTP ${log.httpStatus}`;
+  }
+
+  function toggleExpanded(providerName: string) {
+    expanded = expanded === providerName ? null : providerName;
   }
 
   function toggleToken(index: number) {
@@ -183,6 +245,13 @@
   }
 
   let clock: ReturnType<typeof setInterval> | undefined;
+  let isNarrow = $state(false);
+  let mq: MediaQueryList | undefined;
+
+  function onMediaChange(event: MediaQueryListEvent) {
+    isNarrow = event.matches;
+  }
+
   onMount(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("topo-pos") ?? "{}") as Record<string, Vec>;
@@ -199,6 +268,9 @@
       pos = {};
     }
     still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    mq = window.matchMedia("(max-width: 639px)");
+    isNarrow = mq.matches;
+    mq.addEventListener("change", onMediaChange);
     clock = setInterval(() => {
       nowMs = Date.now();
     }, 1000);
@@ -206,14 +278,56 @@
 
   onDestroy(() => {
     if (clock) clearInterval(clock);
+    mq?.removeEventListener("change", onMediaChange);
   });
 
   $effect(() => {
     if (sel >= visibleTokens.length) sel = -1;
+    if (expanded !== null && !providers.some((provider) => provider.provider === expanded)) expanded = null;
   });
 </script>
 
 <section class="topology-card" aria-label={m.topology_aria()}>
+  {#if isNarrow}
+    <div class="topo-mobile">
+      <div class="topo-hub">
+        <div class="topo-ring" style={`--rate:${overallRate}`}>
+          <span class="topo-pct">{formatNumber(overallRate)}%</span>
+          <span class="topo-sub">{m.topology_success()}</span>
+        </div>
+        {#if selectedCombo}<div class="topo-combo" title={selectedCombo}>{selectedCombo}</div>{/if}
+      </div>
+      <div class="topo-link" aria-hidden="true"></div>
+      <ul class="topo-rows">
+        {#each providers as provider (provider.provider)}
+          {@const st = providerStatus(provider)}
+          {@const isOpen = expanded === provider.provider}
+          {@const latency = providerLatency(provider)}
+          {@const lastError = providerLastError(provider)}
+          <li class="topo-row">
+            <button
+              type="button"
+              class="topo-row-btn"
+              aria-expanded={isOpen}
+              aria-label={`${providerLabels[provider.provider] ?? provider.provider}, ${statusLabel(st)}`}
+              onclick={() => toggleExpanded(provider.provider)}
+            >
+              <span class={`topo-dot dot-${st}`} aria-hidden="true"></span>
+              <span class="topo-name" title={provider.provider}>{providerLabels[provider.provider] ?? provider.provider}</span>
+              <span class={`topo-pill pill-${st}`}>{statusPill(provider)}</span>
+            </button>
+            {#if isOpen}
+              <div class="topo-detail">
+                <p class="topo-detail-name">{provider.provider}{provider.label && provider.label !== provider.provider ? ` · ${provider.label}` : ""}</p>
+                {#if latency}<p>{m.topology_latency({ latency })}</p>{/if}
+                <p>{lastError ? m.topology_last_error({ error: lastError }) : m.topology_no_error()}</p>
+              </div>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {:else}
   <div class="topology-panel">
     <svg
       bind:this={svgEl}
@@ -303,9 +417,16 @@
         <circle cx="330" cy={centerY} r="34" fill="none" stroke="var(--ok-ring)" stroke-width="2" pathLength="100" stroke-dasharray={`${overallRate} 100`} transform={`rotate(-90 330 ${centerY})`} />
         <text x="330" y={centerY} text-anchor="middle" class="topology-rate">{formatNumber(overallRate)}%</text>
         <text x="330" y={centerY + 14} text-anchor="middle" class="topology-muted">{m.topology_success()}</text>
-        <text x="330" y={viewHeight - 9} text-anchor="middle" class="topology-muted">{clipLabel(selectedCombo, 24)}</text>
+        {#if selectedCombo}<text x="330" y={viewHeight - 9} text-anchor="middle" class="topology-muted">{clipLabel(selectedCombo, 24)}</text>{/if}
       </g>
     </svg>
+  </div>
+  {/if}
+  <div class="topology-legend" aria-hidden="true">
+    <span class="legend-item"><span class="legend-dot dot-ok"></span>{m.topology_legend_healthy()}</span>
+    <span class="legend-item"><span class="legend-dot dot-warn"></span>{m.topology_legend_degraded()}</span>
+    <span class="legend-item"><span class="legend-dot dot-dead"></span>{m.topology_legend_cooldown()}</span>
+    <span class="legend-item"><span class="legend-dot dot-idle"></span>{m.topology_legend_idle()}</span>
   </div>
 </section>
 
@@ -364,7 +485,7 @@
 
   .topology-svg text {
     font-family: ui-monospace, Menlo, Consolas, monospace;
-    font-size: 11px;
+    font-size: 12px;
     fill: var(--ink);
   }
 
@@ -373,12 +494,225 @@
   }
 
   .topology-svg .topology-rate {
-    font-size: 16px;
+    font-size: 18px;
   }
 
   .topology-token,
   .topology-node-g {
     cursor: grab;
     touch-action: none;
+  }
+
+  .topology-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    justify-content: center;
+    margin-block-start: 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--mute);
+  }
+
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .legend-dot,
+  .topo-dot {
+    inline-size: 8px;
+    block-size: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .dot-ok { background: var(--ok); }
+  .dot-warn { background: var(--warn); }
+  .dot-dead { background: var(--danger); }
+  .dot-idle,
+  .dot-off { background: var(--muted); }
+
+  .topo-mobile {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .topo-hub {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding-block-start: 8px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .topo-ring {
+    position: relative;
+    inline-size: 96px;
+    block-size: 96px;
+    border-radius: 50%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    background:
+      conic-gradient(var(--ok) calc(var(--rate) * 1%), var(--line) 0);
+  }
+
+  .topo-ring::before {
+    content: "";
+    position: absolute;
+    inset: 3px;
+    border-radius: 50%;
+    background: var(--bg);
+  }
+
+  .topo-pct,
+  .topo-sub {
+    position: relative;
+    z-index: 1;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+    line-height: 1.2;
+    text-align: center;
+  }
+
+  .topo-pct {
+    font-size: 22px;
+    font-weight: 700;
+  }
+
+  .topo-sub {
+    font-size: 12px;
+    color: var(--secondary);
+  }
+
+  .topo-combo {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topo-link {
+    inline-size: 2px;
+    block-size: 20px;
+    margin-inline: auto;
+    background: var(--secondary);
+    opacity: 0.45;
+  }
+
+  .topo-rows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .topo-row {
+    min-inline-size: 0;
+    background: var(--node);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .topo-row-btn {
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: 48px;
+    padding: 8px 12px;
+    background: none;
+    border: 0;
+    color: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+
+  .topo-name {
+    flex: 1 1 0;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  .topo-pill {
+    flex: 0 0 auto;
+    max-inline-size: 100%;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--secondary);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px 10px;
+    line-height: 1.5;
+  }
+
+  .pill-ok {
+    color: var(--accent-pale-ink);
+    background: var(--ok-pale);
+  }
+
+  .pill-warn {
+    color: var(--warn-pale-ink);
+    background: var(--warn-pale);
+  }
+
+  .pill-dead,
+  .pill-off {
+    color: var(--danger-bg-ink);
+    background: var(--danger-bg);
+  }
+
+  .pill-idle {
+    color: var(--secondary);
+    background: var(--bg);
+  }
+
+  .topo-detail {
+    padding: 4px 12px 12px 28px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .topo-detail p {
+    margin: 0;
+  }
+
+  .topo-detail-name {
+    font-weight: 600;
+    color: var(--ink);
+    overflow-wrap: anywhere;
   }
 </style>
