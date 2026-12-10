@@ -62,6 +62,19 @@ export interface RouterKey {
   revokedAt: number | null;
 }
 
+export const TOKEN_SAVER_LIMITS = {
+  minSize: { min: 0, max: 65_536 },
+  recentCap: { min: 512, max: 1_048_576 },
+  oldCap: { min: 256, max: 1_048_576 },
+} as const;
+
+export interface TokenSaverSettings {
+  enabled: boolean;
+  minSize: number;
+  recentCap: number;
+  oldCap: number;
+}
+
 export interface UsageSummary {
   totalRequests: number;
   successRequests: number;
@@ -71,6 +84,8 @@ export interface UsageSummary {
   promptTokens: number;
   totalCostUsdMicros: number;
   cacheSavingsUsdMicros: number;
+  savedTokensToday: number;
+  savedTokensTotal: number;
 }
 
 export interface UsageLogEntry {
@@ -89,6 +104,9 @@ export interface UsageLogEntry {
   completionTokens: number | null;
   cachedTokens: number | null;
   costUsdMicros: number | null;
+  savedChars: number;
+  savedTokens: number;
+  compressionFailures: number;
   createdAt: number;
 }
 
@@ -145,6 +163,7 @@ export interface AdminConfig {
   keys: RouterKey[];
   firecrawlConfigured: boolean;
   firecrawlKeys?: FirecrawlKeyEntry[];
+  tokenSaver: TokenSaverSettings;
   usageSummary: UsageSummary;
   recentLogs: UsageLogEntry[];
   discoveredModels: string[];

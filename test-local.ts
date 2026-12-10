@@ -26,6 +26,9 @@ import type { AdminConfig, ComboStrategy } from "./src/admin/contracts";
 import { invalidateRoutingHealth } from "./src/routing-health";
 import { redact } from "./src/redact";
 import { exchangeAntigravityCode, resolveAntigravityClientSecret } from "./src/antigravity-oauth";
+import { DEFAULT_TOKEN_SAVER_SETTINGS } from "./src/token-saver";
+import { brokenToolJson, cleanedToolOutput, codingTranscript, encodedToolOutput, noisyToolOutput,
+  prettyToolJson, toolList, toolRound, toolStack } from "./test/token-saver-fixtures";
 
 // Capture Worker logs so the secrecy scenario can assert on them.
 const realLog = console.log;
@@ -1365,6 +1368,167 @@ await scenario("admin first load: 429 lockout carries Retry-After so the client 
   assert(locked.status === 429, `expected 429 lockout, got ${locked.status}`);
   assert(Number(locked.headers.get("Retry-After")) > 0, "lockout must carry Retry-After for client backoff");
   assert((await locked.json()).error.code === "auth_locked_out", "expected auth_locked_out code");
+});
+
+const savedHeader = "x-anyrouter-saved-tokens";
+const sentTools = () => mockProvider.calls.at(-1)!.body.messages.filter((message: { role: string }) => message.role === "tool");
+const savedTokens = (result: Response) => Number(result.headers.get(savedHeader));
+
+await scenario("Token Saver: cleans text, minifies JSON losslessly, preserves opaque results and other roles", async () => {
+  const binary = toolList(90) + "\0" + toolList(30);
+  const dataUrl = `data:image/png;base64,${encodedToolOutput}`;
+  const oversizedLine = "line: " + "very long field ".repeat(500);
+  const messages = [
+    { role: "system", content: noisyToolOutput }, { role: "user", content: noisyToolOutput },
+    { role: "assistant", content: noisyToolOutput },
+    ...toolRound("text", noisyToolOutput, prettyToolJson, brokenToolJson, encodedToolOutput, binary, dataUrl, oversizedLine),
+  ];
+  const res = await chat("openai-only", { messages, stream: true });
+  assert(res.status === 200 && savedTokens(res) > 0, "expected savings on a streaming Chat request");
+  await res.text();
+  const sent = mockProvider.calls.at(-1)!.body.messages;
+  assert(sent.slice(0, 3).every((message: { content: string }) => message.content === noisyToolOutput), "non-tool text changed");
+  assert(sent[3].tool_calls[0].function.arguments === '{ "command": "show output" }', "tool arguments changed");
+  const [clean, json, invalid, raw, control, url, line] = sentTools().map((message: { content: string }) => message.content);
+  assert(clean === cleanedToolOutput, "ANSI, progress, blank or repeated lines not cleaned correctly");
+  assert(json === '[[{"label":"two  spaces \\" here","n":1e400,"zero":-0}]]', "JSON lexemes changed");
+  assert(JSON.parse(json)[0][0].n === Infinity && Object.is(JSON.parse(json)[0][0].zero, -0), "JSON parse equality is required");
+  assert(invalid === brokenToolJson, "invalid JSON must be untouched");
+  assert(raw === encodedToolOutput && control === binary && url === dataUrl, "encoded or binary-looking output changed");
+  assert(line.length <= 2000 && line.includes("chars omitted]"), "long single line must include its marker within the limit");
+  await ctx.flush();
+  const [row] = usageRows();
+  assert(row.saved_tokens === savedTokens(res) && row.saved_tokens === Math.floor(row.saved_chars / 4), "SSE savings not batched with usage");
+});
+
+await scenario("Token Saver: head/tail caps two assistant/tool rounds before the context guard; errors preserve stacks", async () => {
+  const listing = toolList(650);
+  const messages = [
+    ...toolRound("old", listing, toolStack), ...toolRound("previous", listing), ...toolRound("recent", listing, listing),
+  ].map((message) => message.role === "tool" && message.tool_call_id === "old-1" ? { ...message, is_error: true } : message);
+  mockProvider.catalogs.set("openai", { data: [{ id: openaiKey[1], context_length: 16_500 }] });
+  await (await ctx.fetch("/v1/models", { headers: authHeaders })).text();
+  mockProvider.reset();
+  const request = { messages, max_tokens: 128 };
+  const res = await chat("openai-only", request);
+  assert(res.status === 200, "shortened input should fit the 16.5k-token context");
+  await res.text();
+  const [old, error, ...recent] = sentTools();
+  assert(old.content.length <= 2048 && old.content.startsWith("entry 0000") && old.content.endsWith("src/module-649/feature.ts"), "old output must retain head/tail within 2 KiB");
+  const match = /\[anyrouter: (\d+) lines omitted\]/.exec(old.content);
+  assert(match && Number(match[1]) === 650 - old.content.split("\n").length + 1, "marker must give the real omitted-line count");
+  assert(recent.length === 3 && recent.every(({ content }: { content: string }) => content.length > 15_500 && content.length <= 16_384), "parallel results must share one recent turn");
+  assert(error.content === toolStack && !("is_error" in error), "keep the old stack intact without leaking internal metadata upstream");
+  const calls = mockProvider.calls.length;
+  const optOut = await chat("openai-only", request, { headers: { ...authHeaders, "x-anyrouter-no-compress": "1" } });
+  assert(optOut.status === 400 && optOut.headers.get(savedHeader) === "0" && mockProvider.calls.length === calls, "opt-out must keep the raw context length");
+});
+
+await scenario("Token Saver: native and translated Messages plus Responses use the canonical result", async () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: encodedToolOutput } };
+  const blocks = [
+    { type: "tool_result", tool_use_id: "lookup", content: [{ type: "text", text: noisyToolOutput }] },
+    { type: "tool_result", tool_use_id: "error", is_error: true, content: toolStack },
+    { type: "tool_result", tool_use_id: "image", content: [{ type: "text", text: noisyToolOutput }, image] },
+  ];
+  const history = [
+    ...userTurn,
+    { role: "assistant", content: blocks.map(({ tool_use_id: id }) => ({ type: "tool_use", id, name: "shell", input: { detail: "  keep  " } })) },
+    { role: "user", content: blocks },
+  ];
+  for (const [model, native] of [["claude-only", true], ["openai-only", false]] as const) {
+    const res = await postProtocol(messagesPath, { model, max_tokens: 128, messages: history });
+    assert(res.status === 200 && savedTokens(res) === Math.floor((noisyToolOutput.length - cleanedToolOutput.length) / 4), "Messages should count the shortening once");
+    await res.text();
+    const messages = mockProvider.calls.at(-1)!.body.messages;
+    if (native) {
+      const [plain, error, mixed] = messages.at(-1).content;
+      assert(plain.content[0].text === cleanedToolOutput && error.is_error === true && error.content === toolStack, "native body missed compacted text or error flag");
+      assert(mixed.content[0].text === noisyToolOutput && mixed.content[1].source.data === encodedToolOutput, "native mixed media must be untouched");
+      assert(messages[1].content[0].input.detail === "  keep  ", "native tool_use arguments changed");
+    } else {
+      const [plain, error, mixed] = sentTools();
+      assert(plain.content === cleanedToolOutput && error.content === `Tool error: ${toolStack}`, "translated tool content incorrect");
+      assert(mixed.content === noisyToolOutput && messages.at(-1).content[0].image_url.url.endsWith(encodedToolOutput), "translated image changed");
+    }
+  }
+  const res = await postProtocol(responsesPath, { model: "openai-only", input: [
+    { role: "user", content: "hello" }, { type: "function_call", name: "shell", call_id: "result", arguments: "{}" },
+    { type: "function_call_output", call_id: "result", output: [{ type: "input_text", text: noisyToolOutput }] },
+  ] });
+  assert(res.status === 200 && savedTokens(res) > 0 && sentTools()[0].content === cleanedToolOutput, "Responses function output was not compressed");
+  await res.text();
+});
+
+await scenario("Token Saver: admin settings and opt-out, CORS, and daily/all-time usage totals", async () => {
+  const settingsPath = "/admin/api/settings/token-saver";
+  const adminHeaders = { Authorization: basic, Origin: "https://local.test", "Content-Type": "application/json" };
+  const save = (settings: object) => ctx.fetch(settingsPath, { method: "PUT", headers: adminHeaders, body: JSON.stringify(settings) });
+  const config = () => ctx.fetch("/admin/api/config", { headers: adminHeaders }).then((res) => res.json() as Promise<AdminConfig>);
+  const base = DEFAULT_TOKEN_SAVER_SETTINGS;
+  const listing = toolList(600);
+  const request = { messages: toolRound("config", listing, noisyToolOutput) };
+  try {
+    const bad = await save({ ...base, recentCap: 511 });
+    assert(bad.status === 400, "numeric ranges must be enforced by the API");
+    const disabled = await save({ ...base, enabled: false });
+    assert(disabled.status === 200 && (await disabled.json()).enabled === false, "failed to disable Token Saver");
+    const raw = await chat("openai-only", request);
+    assert(raw.headers.get(savedHeader) === "0" && sentTools()[0].content === listing, "global disable did not take effect");
+    await raw.text();
+    const settings = { ...base, minSize: 4096, recentCap: 4096 };
+    assert((await save(settings)).status === 200, "failed to change the cap and threshold");
+    const res = await chat("openai-only", request, { headers: { ...authHeaders, Origin: "https://browser.test" } });
+    const estimate = savedTokens(res);
+    assert(res.status === 200 && estimate > 0 && res.headers.get("Access-Control-Expose-Headers")?.includes(savedHeader), "saved header must be exposed to browsers");
+    assert(sentTools()[0].content.length <= 4096 && sentTools()[1].content === noisyToolOutput, "configured cap or threshold ignored");
+    await res.text();
+    const optOut = await chat("openai-only", request, { headers: { ...authHeaders, "x-anyrouter-no-compress": "1" } });
+    assert(optOut.headers.get(savedHeader) === "0" && sentTools()[0].content === listing, "opt-out did not apply");
+    await optOut.text();
+    await ctx.flush();
+    ctx.sqlite.prepare("UPDATE usage_logs SET saved_tokens = 5, saved_chars = 20, created_at = unixepoch('now','start of day') - 1 WHERE request_id = ?")
+      .run(raw.headers.get("x-request-id"));
+    const adminConfig = await config();
+    assert(adminConfig.tokenSaver.recentCap === 4096 && adminConfig.tokenSaver.enabled, "settings not reflected in aggregate config");
+    assert(adminConfig.usageSummary.savedTokensToday === estimate && adminConfig.usageSummary.savedTokensTotal === estimate + 5, "today/total savings aggregates incorrect");
+  } finally {
+    await save(base);
+  }
+});
+
+await scenario("Token Saver: a thrown compression rule fails open per result without logging its content", async () => {
+  const parse = JSON.parse;
+  const value = `{"not-for-logs": ${" ".repeat(2300)} true}`;
+  JSON.parse = function (text, ...args) {
+    if (text === value) throw new Error(value);
+    return parse(text, ...args);
+  };
+  try {
+    const res = await chat("openai-only", { messages: toolRound("throws", value, noisyToolOutput) });
+    assert(res.status === 200, "compression exception blocked routing");
+    await res.text();
+    const [unchanged, shortened] = sentTools();
+    assert(unchanged.content === value && shortened.content === cleanedToolOutput, "fail-open must be isolated to the affected result");
+    await ctx.flush();
+    assert(usageRows()[0].compression_failures === 1, "failed rule wasn't counted in usage");
+    assert(captured.some((line) => line.includes('"failures":1')) && !captured.some((line) => line.includes("not-for-logs")), "failure log leaked tool output or lacked its count");
+  } finally {
+    JSON.parse = parse;
+  }
+});
+
+await scenario("Token Saver: sample coding-agent transcript savings", async () => {
+  const outputs = codingTranscript();
+  const res = await chat("openai-only", { messages: outputs.flatMap((text, i) => toolRound(`command-${i}`, text)) });
+  assert(res.status === 200, "sample transcript did not reach upstream");
+  await res.text();
+  const forwarded = sentTools();
+  assert(forwarded[0].content === outputs[0], "large git diff was truncated or otherwise rewritten");
+  const before = outputs.reduce((sum, text) => sum + text.length, 0);
+  const after = forwarded.reduce((sum: number, { content }: { content: string }) => sum + content.length, 0);
+  assert(savedTokens(res) === Math.floor((before - after) / 4) && before - after > 0, "sample savings must agree with actual upstream payload");
+  realLog(`  Token Saver sample (git diff, grep, ls, npm install): ${before} → ${after} chars (${before - after} saved; ~${savedTokens(res)} tokens)`);
 });
 
 const failed = results.filter((r) => !r.ok);

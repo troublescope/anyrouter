@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { COMBO_STRATEGIES, CUSTOM_PROVIDER_TYPES, MAX_CUSTOM_MODELS } from "./contracts";
+import { COMBO_STRATEGIES, CUSTOM_PROVIDER_TYPES, MAX_CUSTOM_MODELS, TOKEN_SAVER_LIMITS } from "./contracts";
 import { validCustomHeaders } from "../providers/custom";
 
 const label = z.string().trim().min(1).max(100);
@@ -91,6 +91,13 @@ export const providerModelsSchema = z.union([
     })).max(2000),
   }),
 ]);
+export const tokenSaverSettingsSchema = z.strictObject({
+  enabled: z.boolean(),
+  minSize: z.int().min(TOKEN_SAVER_LIMITS.minSize.min).max(TOKEN_SAVER_LIMITS.minSize.max),
+  recentCap: z.int().min(TOKEN_SAVER_LIMITS.recentCap.min).max(TOKEN_SAVER_LIMITS.recentCap.max),
+  oldCap: z.int().min(TOKEN_SAVER_LIMITS.oldCap.min).max(TOKEN_SAVER_LIMITS.oldCap.max),
+}).refine(({ oldCap, recentCap }) => oldCap <= recentCap, { path: ["oldCap"] });
+
 export const firecrawlKeySchema = z.strictObject({
   apiKey,
   label: label.optional(),

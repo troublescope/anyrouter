@@ -8,6 +8,7 @@ import { FIRECRAWL_SETTING_KEY, listFirecrawlKeySummaries } from "../firecrawl";
 import type { FirecrawlEnv } from "../firecrawl";
 import { providerNames } from "../providers";
 import { readProviderKeys } from "../storage";
+import { readTokenSaverSettings } from "../token-saver";
 
 type AccountRow = Pick<ProviderAccount, "id" | "label" | "provider"> & {
   enabled: number;
@@ -19,7 +20,7 @@ type AccountRow = Pick<ProviderAccount, "id" | "label" | "provider"> & {
 export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt`;
 
 export async function listAdminConfig(env: Env, options: { refreshModels?: boolean; routerHop?: RouterHop } = {}): Promise<AdminConfig> {
-  const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, topologyRows, discovered, metricRows] = await Promise.all([
+  const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, topologyRows, discovered, metricRows, tokenSaver] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
       a.custom_config, k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
@@ -35,21 +36,21 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       COALESCE(SUM(COALESCE(cached_tokens, 0)), 0) AS cachedTokens,
       COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) AS promptTokens,
       COALESCE(SUM(COALESCE(cost_usd_micros, 0)), 0) AS totalCostUsdMicros,
+      COALESCE(SUM(saved_tokens), 0) AS savedTokensTotal,
+      COALESCE(SUM(CASE WHEN created_at >= unixepoch('now', 'start of day') THEN saved_tokens END), 0) AS savedTokensToday,
       COALESCE(SUM(CASE WHEN COALESCE(cached_tokens, 0) > 0 THEN ROUND(
         cached_tokens
         * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%claude%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%haiku%' THEN 0.90 ELSE 0.75 END)
         * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%:free' THEN 0 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4.5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o1%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o3%' THEN 15 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4o%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%pro%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%5.4%' THEN 3 ELSE 0.15 END)
       ) ELSE 0 END), 0) AS cacheSavingsUsdMicros
-      FROM usage_logs`).first<{
-      totalRequests: number; successRequests: number | null; avgLatencyMs: number;
-      totalTokens: number; cachedTokens: number; promptTokens: number; totalCostUsdMicros: number; cacheSavingsUsdMicros: number;
-    }>(),
+      FROM usage_logs`).first<Omit<UsageSummary, "successRequests"> & { successRequests: number | null }>(),
     env.DB.prepare(`SELECT request_id AS requestId, account_id AS accountId, router_key_id AS routerKeyId,
       (SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id) AS keyName,
       requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
       http_status AS httpStatus, error_code AS errorCode, streamed, latency_ms AS latencyMs,
       prompt_tokens AS promptTokens, completion_tokens AS completionTokens, cached_tokens AS cachedTokens,
-      cost_usd_micros AS costUsdMicros, created_at AS createdAt
+      cost_usd_micros AS costUsdMicros, saved_tokens AS savedTokens, saved_chars AS savedChars,
+      compression_failures AS compressionFailures, created_at AS createdAt
       FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>(),
     env.DB.prepare(`SELECT router_key_id AS keyId,
         COALESCE((SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id), 'tanpa nama') AS keyName,
@@ -68,6 +69,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       COUNT(*) AS sampleCount
       FROM usage_logs WHERE account_id IS NOT NULL GROUP BY account_id`)
       .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>(),
+    readTokenSaverSettings(env.DB, true),
   ]);
   const health = await (async () => {
     try {
@@ -94,6 +96,8 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     promptTokens: summaryRow?.promptTokens ?? 0,
     totalCostUsdMicros: summaryRow?.totalCostUsdMicros ?? 0,
     cacheSavingsUsdMicros: summaryRow?.cacheSavingsUsdMicros ?? 0,
+    savedTokensToday: summaryRow?.savedTokensToday ?? 0,
+    savedTokensTotal: summaryRow?.savedTokensTotal ?? 0,
   };
   const providerMetrics: AdminConfig["providerMetrics"] = {};
   for (const m of metricRows.results) {
@@ -194,6 +198,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     keys: keys.results,
     firecrawlConfigured: firecrawlKeys.length > 0,
     firecrawlKeys,
+    tokenSaver,
     usageSummary,
     recentLogs: logRows.results.map((row) => ({ ...row, streamed: row.streamed === 1 })),
     discoveredModels: discovered.models.map((item) => item.id),

@@ -1,4 +1,4 @@
-import type { AdminConfig, CreatedRouterKey, CustomProviderModel } from "../../src/admin/contracts";
+import type { AdminConfig, CreatedRouterKey, CustomProviderModel, TokenSaverSettings } from "../../src/admin/contracts";
 import { clearAdminCache } from "./cache";
 import * as m from "./paraglide/messages.js";
 
@@ -97,6 +97,8 @@ export interface AccountTestResult {
   details?: { requestBodies: string[] };
 }
 
+export const saveTokenSaverSettings = (body: TokenSaverSettings) =>
+  request<TokenSaverSettings>("/settings/token-saver", { method: "PUT", body });
 export const saveFirecrawlKey = (apiKey: string, label?: string) =>
   request<{ configured: boolean; count?: number }>("/settings/firecrawl", {
     method: "PUT",

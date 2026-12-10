@@ -31,6 +31,23 @@ const toolChoice = z.union([
   z.enum(["none", "auto", "required"]),
   z.object({ type: z.literal("function"), function: z.object({ name: functionName }) }),
 ]);
+export const toolResultInfo = Symbol("toolResultInfo");
+interface ToolResultInfo {
+  isError?: boolean;
+  // Protocol converters can retain the source parts for opaque-content checks and mirror
+  // a successful shortening into a native request. Symbols are never serialized upstream.
+  parts?: readonly { text: string; cache_control?: unknown }[];
+  skip?: boolean;
+  prefix?: string;
+  updateNative?: (text: string) => void;
+}
+
+const toolMessage = z.object({
+  role: z.literal("tool"), content, tool_call_id: toolCallId, cache_control: cacheControl.optional(),
+  is_error: z.boolean().optional(),
+}).transform(({ is_error, ...msg }): typeof msg & { [toolResultInfo]?: ToolResultInfo } =>
+  is_error ? { ...msg, [toolResultInfo]: { isError: true } } : msg);
+
 const message = z.discriminatedUnion("role", [
   z.object({ role: z.enum(["system", "developer"]), content, cache_control: cacheControl.optional() }),
   z.object({ role: z.literal("user"), content: userContent, cache_control: cacheControl.optional() }),
@@ -41,7 +58,7 @@ const message = z.discriminatedUnion("role", [
     tool_calls: z.array(functionCall).optional(),
     cache_control: cacheControl.optional(),
   }),
-  z.object({ role: z.literal("tool"), content, tool_call_id: toolCallId, cache_control: cacheControl.optional() }),
+  toolMessage,
 ]);
 
 export const chatSchema = z.object({

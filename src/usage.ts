@@ -15,6 +15,9 @@ export interface UsageLogInput {
   completionTokens: number | null;
   cachedTokens: number | null;
   costUsdMicros: number | null;
+  savedTokens?: number;
+  savedChars?: number;
+  compressionFailures?: number;
 }
 
 export function extractUsageMetrics(
@@ -67,7 +70,8 @@ function estimateCostMicros(model: string | null, prompt: number, completion: nu
 
 const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   request_id, router_key_id, account_id, requested_model, provider, upstream_model,
-  http_status, error_code, streamed, latency_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd_micros
+  http_status, error_code, streamed, latency_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd_micros,
+  saved_tokens, saved_chars, compression_failures
 ) SELECT json_extract(entry.value, '$.requestId'),
   (SELECT id FROM router_keys WHERE id = json_extract(entry.value, '$.routerKeyId')),
   (SELECT id FROM provider_accounts WHERE id = json_extract(entry.value, '$.accountId')),
@@ -76,7 +80,10 @@ const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   json_extract(entry.value, '$.errorCode'), json_extract(entry.value, '$.streamed'),
   MAX(0, json_extract(entry.value, '$.latencyMs')), json_extract(entry.value, '$.promptTokens'),
   json_extract(entry.value, '$.completionTokens'), json_extract(entry.value, '$.cachedTokens'),
-  json_extract(entry.value, '$.costUsdMicros') FROM json_each(?) entry`;
+  json_extract(entry.value, '$.costUsdMicros'),
+  COALESCE(json_extract(entry.value, '$.savedTokens'), 0),
+  COALESCE(json_extract(entry.value, '$.savedChars'), 0),
+  COALESCE(json_extract(entry.value, '$.compressionFailures'), 0) FROM json_each(?) entry`;
 
 const pendingUsage = new WeakMap<D1Database, UsageLogInput[]>();
 const MAX_BATCH_ROWS = 32;

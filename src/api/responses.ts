@@ -2,7 +2,7 @@ import { z } from "zod";
 import { STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE } from "../providers/sse";
 import { isRecord, UpstreamError, type UpstreamUsage } from "../providers/types";
 import { firstChoice, outputId, sseEvent, toolDeltas, type ChatOutput, type StreamOutput } from "./chat-output";
-import type { ChatRequest } from "./chat-schema";
+import { toolResultInfo, type ChatRequest } from "./chat-schema";
 import { errorResponse } from "./errors";
 
 const name = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
@@ -11,7 +11,7 @@ const text = z.union([z.string(), z.array(z.object({ type: z.enum(["input_text",
 const item = z.union([
   z.object({ type: z.literal("message").optional(), role: z.enum(["user", "assistant", "system", "developer"]), content: text }),
   z.object({ type: z.literal("function_call"), call_id: callId, name, arguments: z.string() }),
-  z.object({ type: z.literal("function_call_output"), call_id: callId, output: text }),
+  z.object({ type: z.literal("function_call_output"), call_id: callId, output: text, is_error: z.boolean().optional() }),
   // Stateless clients can replay opaque reasoning items. Chat adapters cannot use them.
   z.object({ type: z.literal("reasoning") }),
 ]);
@@ -49,7 +49,9 @@ export function responsesToChat(input: z.infer<typeof responsesSchema>): ChatReq
       if (last?.role === "assistant") (last.tool_calls ??= []).push(call);
       else messages.push({ role: "assistant", content: null, tool_calls: [call] });
     } else if (item.type === "function_call_output") {
-      messages.push({ role: "tool", tool_call_id: item.call_id, content: toText(item.output) });
+      messages.push({ role: "tool", tool_call_id: item.call_id, content: toText(item.output), [toolResultInfo]: {
+        isError: item.is_error, parts: typeof item.output === "string" ? undefined : item.output,
+      } });
     } else if (item.type !== "reasoning") {
       messages.push({ role: item.role, content: toText(item.content) });
     }

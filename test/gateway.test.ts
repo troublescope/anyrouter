@@ -4,6 +4,7 @@ import type { D1Migration } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROUTING_OBJECT, type RoutingKey } from "../src/account-cooldown";
 import app from "../src/index";
+import { cleanedToolOutput, noisyToolOutput, toolRound, toolStack } from "./token-saver-fixtures";
 
 const testEnv = env as Cloudflare.Env & { TEST_MIGRATIONS: D1Migration[] };
 
@@ -223,6 +224,58 @@ describe("gateway", () => {
         { type: "tool_result", tool_use_id: "toolu_2", content: [{ type: "text", text: "12:00" }] },
       ] },
     ]);
+  });
+
+  it("compresses tool results across Chat, native Messages, and Responses and supports opt-out", async () => {
+    upstream.mockImplementation(async (url) => url === anthropicUrl ? claudeCompletion() : openaiCompletion());
+    const header = "x-anyrouter-saved-tokens";
+    const expected = String(Math.floor((noisyToolOutput.length - cleanedToolOutput.length) / 4));
+    const chatHistory = toolRound("round", noisyToolOutput);
+    const result = await chat("openai-only", { messages: chatHistory });
+    expect(result.status).toBe(200);
+    expect(result.headers.get(header)).toBe(expected);
+    expect(requestBody(0).messages[1].content).toBe(cleanedToolOutput);
+    await result.text();
+
+    const native = await exports.default.fetch("https://router.test/v1/messages", { method: "POST", headers,
+      body: JSON.stringify({ model: "claude-only", max_tokens: 32, messages: [
+        ...messages, { role: "assistant", content: [
+          { type: "tool_use", id: "result", name: "shell", input: { command: "ls" } },
+          { type: "tool_use", id: "error", name: "shell", input: { command: "test" } },
+        ] }, { role: "user", content: [
+          { type: "tool_result", tool_use_id: "result", content: noisyToolOutput },
+          { type: "tool_result", tool_use_id: "error", is_error: true, content: toolStack },
+        ] },
+      ] }),
+    });
+    expect(native.status).toBe(200);
+    expect(native.headers.get(header)).toBe(expected);
+    expect(requestBody(1).messages[2].content).toMatchObject([
+      { content: cleanedToolOutput }, { is_error: true, content: toolStack },
+    ]);
+    await native.text();
+
+    const responses = await exports.default.fetch("https://router.test/v1/responses", { method: "POST", headers,
+      body: JSON.stringify({ model: "openai-only", input: [
+        { type: "function_call", call_id: "result", name: "shell", arguments: "{}" },
+        { type: "function_call_output", call_id: "result", output: noisyToolOutput },
+      ] }),
+    });
+    expect(responses.status).toBe(200);
+    expect(responses.headers.get(header)).toBe(expected);
+    expect(requestBody(2).messages[1].content).toBe(cleanedToolOutput);
+    await responses.text();
+
+    const optedOut = await chat("openai-only", { messages: chatHistory }, { ...headers, "x-anyrouter-no-compress": "1" });
+    expect(optedOut.status).toBe(200);
+    expect(optedOut.headers.get(header)).toBe("0");
+    expect(requestBody(3).messages[1].content).toBe(noisyToolOutput);
+    await optedOut.text();
+    await vi.waitFor(async () => {
+      const row = await env.DB.prepare("SELECT saved_tokens, saved_chars FROM usage_logs WHERE request_id = ?")
+        .bind(result.headers.get("x-request-id")).first();
+      expect(row).toEqual({ saved_tokens: Number(expected), saved_chars: noisyToolOutput.length - cleanedToolOutput.length });
+    });
   });
 
   it("keeps OpenAI tool deltas and emits the requested alias in SSE", async () => {

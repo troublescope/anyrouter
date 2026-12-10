@@ -28,6 +28,7 @@ function routingMeta(c: Context<GatewayEnv>): RouteChatMeta {
   return {
     routerKeyId: c.var.routerKeyId ?? null,
     routerHop: c.var.routerHop,
+    noCompress: c.req.header("x-anyrouter-no-compress") === "1",
     waitUntil(promise) { try { c.executionCtx.waitUntil(promise); } catch {} },
   };
 }
@@ -61,7 +62,8 @@ app.use("/v1/*", cors({
     return origin && configured.split(",").some((allowed) => allowed.trim() === origin) ? origin : null;
   },
   allowMethods: ["GET", "HEAD", "POST", "OPTIONS"],
-  allowHeaders: ["authorization", "x-api-key", "content-type", "anthropic-version", "anthropic-beta"],
+  allowHeaders: ["authorization", "x-api-key", "content-type", "anthropic-version", "anthropic-beta", "x-anyrouter-no-compress"],
+  exposeHeaders: ["x-anyrouter-saved-tokens"],
   maxAge: 600,
 }));
 app.use("/v1/*", guardRouterHop);

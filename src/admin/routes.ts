@@ -15,12 +15,13 @@ import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from ".
 import { readProviderKeys } from "../storage";
 import { redact, redactUpstreamError } from "../redact";
 import { invalidateRoutingHealth } from "../routing-health";
+import { readTokenSaverSettings, writeTokenSaverSettings } from "../token-saver";
 import { protectAdmin } from "./access";
 import { DEFAULT_ANTHROPIC_VERSION, DEFAULT_CUSTOM_TIMEOUT_MS, isCustomProviderType, MAX_CUSTOM_MODELS, type CustomProviderSettings, type CustomProviderType, type RouterKey } from "./contracts";
 import {
   antigravityPollSchema, createAccountSchema, createComboSchema, createCustomProviderSchema, createKeySchema,
   customModelSchema, fetchCustomModelsSchema, firecrawlKeySchema, freepiPollSchema, providerModelsSchema,
-  updateAccountSchema, updateComboSchema, updateCustomProviderSchema,
+  tokenSaverSettingsSchema, updateAccountSchema, updateComboSchema, updateCustomProviderSchema,
 } from "./schema";
 import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, createPkcePair, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
 import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, writeCombo } from "./store";
@@ -124,6 +125,13 @@ admin.get("/api/config", async (c) => {
   } catch {
     return errorResponse(503, "config_unavailable", "Admin configuration could not be loaded; try again shortly");
   }
+});
+
+admin.get("/api/settings/token-saver", async (c) => c.json(await readTokenSaverSettings(c.env.DB, true)));
+admin.put("/api/settings/token-saver", async (c) => {
+  const settings = await parseBody(c.req.raw, tokenSaverSettingsSchema);
+  await writeTokenSaverSettings(c.env.DB, settings);
+  return c.json(settings);
 });
 
 const accountCreateSchema = z.union([createAccountSchema, createCustomProviderSchema]);

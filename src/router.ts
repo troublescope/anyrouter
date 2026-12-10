@@ -16,6 +16,7 @@ import { INCOMPLETE_FRAME, sseResponse, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MES
 import { UpstreamError, type ProviderAdapter, type ProviderCall, type UpstreamUsage } from "./providers/types";
 import { routingHealth, routingKeyId } from "./routing-health";
 import { findTargets, readProviderKeys, type RouteTarget } from "./storage";
+import { applyTokenSaver, readTokenSaverSettings } from "./token-saver";
 import { enqueueUsageLog, extractUsageMetrics } from "./usage";
 
 function retryAfterUntil(value: string | null): number {
@@ -173,6 +174,7 @@ export interface RouteChatMeta {
   output?: ChatOutput;
   nativeMessages?: NativeMessagesRequest;
   waitUntil?: (promise: Promise<unknown>) => void;
+  noCompress?: boolean;
 }
 
 export async function routeChat(
@@ -183,7 +185,27 @@ export async function routeChat(
   meta: RouteChatMeta = {},
 ): Promise<Response> {
   const startedAt = Date.now();
-  const errorResponse = meta.output?.error ?? defaultErrorResponse;
+  let savedTokens = 0;
+  let savedChars = 0;
+  let compressionFailures = 0;
+  if (!meta.noCompress && input.messages.some((message) => message.role === "tool")) {
+    try {
+      const settings = await readTokenSaverSettings(env.DB);
+      ({ savedTokens, savedChars, failures: compressionFailures } = applyTokenSaver(input, settings));
+    } catch {
+      // A settings read failure must not block routing or enable a disabled feature.
+      console.warn(JSON.stringify({ message: "token_saver_settings_unavailable", request_id: requestId }));
+    }
+    if (compressionFailures) {
+      console.warn(JSON.stringify({ message: "token_saver_failures", request_id: requestId, failures: compressionFailures }));
+    }
+  }
+  const withSavedHeader = (response: Response) => {
+    response.headers.set("x-anyrouter-saved-tokens", String(savedTokens));
+    return response;
+  };
+  const respondError = meta.output?.error ?? defaultErrorResponse;
+  const errorResponse: typeof defaultErrorResponse = (...args) => withSavedHeader(respondError(...args));
   const clientDisconnected = () => errorResponse(499, "client_disconnected", "Client closed the request");
   const record = (fields: {
     accountId: string | null;
@@ -211,6 +233,9 @@ export async function routeChat(
       completionTokens: fields.completionTokens ?? null,
       cachedTokens: fields.cachedTokens ?? null,
       costUsdMicros: fields.costUsdMicros ?? null,
+      savedTokens,
+      savedChars,
+      compressionFailures,
     }, meta.waitUntil);
   };
 
@@ -354,7 +379,7 @@ export async function routeChat(
         supportsReasoning: target.metadata?.supportsReasoning,
       };
       if (input.stream) {
-        return await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, {
+        return withSavedHeader(await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, {
           output: meta.output,
           onTtfb,
           stream: {
@@ -371,7 +396,7 @@ export async function routeChat(
               });
             },
           },
-        });
+        }));
       }
       let usage: UpstreamUsage | undefined;
       const onUsage = (value: UpstreamUsage | undefined) => { usage = value; };
@@ -384,7 +409,7 @@ export async function routeChat(
         : await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { output: meta.output, onTtfb, onUsage });
       success();
       record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model) });
-      return response;
+      return withSavedHeader(response);
     } catch (error) {
       if (signal.aborted) {
         neutral();
@@ -421,7 +446,7 @@ export async function routeChat(
       accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model,
       httpStatus: 502, errorCode: STREAM_INCOMPLETE, ...extractUsageMetrics(usage, target.upstream_model),
     });
-    return meta.output ? errorResponse(502, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE) : sseResponse(INCOMPLETE_FRAME);
+    return meta.output ? errorResponse(502, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE) : withSavedHeader(sseResponse(INCOMPLETE_FRAME));
   }
   const headers = Number.isFinite(earliest)
     ? { "Retry-After": String(Math.max(1, Math.ceil((earliest - Date.now()) / 1000))) }

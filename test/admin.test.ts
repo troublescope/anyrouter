@@ -6,6 +6,7 @@ import type { AdminConfig, CreatedRouterKey } from "../src/admin/contracts";
 import { decryptCredential, hashRouterKey } from "../src/credentials";
 import type { EncryptedCredential } from "../src/credentials";
 import app from "../src/index";
+import { DEFAULT_TOKEN_SAVER_SETTINGS } from "../src/token-saver";
 
 const origin = "https://router.test";
 const testEnv = env as Cloudflare.Env & { TEST_MIGRATIONS: D1Migration[] };
@@ -112,6 +113,26 @@ describe("admin dashboard", () => {
     const recovered = await config();
     expect(typeof recovered.usageSummary.totalRequests).toBe("number");
     expect(Array.isArray(recovered.recentLogs)).toBe(true);
+  });
+
+  it("validates and persists global Token Saver settings behind admin authorization", async () => {
+    const path = "/api/settings/token-saver";
+    const defaults = DEFAULT_TOKEN_SAVER_SETTINGS;
+    const settings = { enabled: false, minSize: 4096, recentCap: 8192, oldCap: 1024 };
+    const put = (body: object) => admin(path, { method: "PUT", body });
+    expect(await (await admin(path)).json()).toEqual(defaults);
+    expect((await admin(path, { auth: "" })).status).toBe(401);
+    expect((await admin(path, { method: "PUT", body: settings, origin: "https://other.test" })).status).toBe(403);
+    expect((await put({ ...settings, oldCap: settings.recentCap + 1 })).status).toBe(400);
+    try {
+      expect(await (await put(settings)).json()).toEqual(settings);
+      expect(await (await admin(path)).json()).toEqual(settings);
+      expect((await config()).tokenSaver).toEqual(settings);
+      expect(await env.DB.prepare("SELECT enabled, min_size, recent_cap, old_cap FROM token_saver_settings").first())
+        .toEqual({ enabled: 0, min_size: 4096, recent_cap: 8192, old_cap: 1024 });
+    } finally {
+      expect((await put(defaults)).status).toBe(200);
+    }
   });
 
   it("fails Antigravity login clearly when ANTIGRAVITY_CLIENT_SECRET is not configured", async () => {

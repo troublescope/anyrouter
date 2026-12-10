@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ChatRequest } from "./chat-schema";
+import { toolResultInfo, type ChatRequest } from "./chat-schema";
 
 const cache_control = z.looseObject({ type: z.string().min(1) }).optional();
 const text = z.object({ type: z.literal("text"), text: z.string(), cache_control });
@@ -107,14 +107,25 @@ export function messagesToChat(input: MessagesInput): ChatRequest {
         if (block.type !== "tool_result") {
           content.push(toPart(block));
         } else {
-          let result = block.is_error ? "Tool error: " : "";
+          const prefix = block.is_error ? "Tool error: " : "";
+          const parts: z.infer<typeof text>[] = [];
+          let hasImage = false;
+          let result = prefix;
           if (typeof block.content === "string") result += block.content;
           else for (const part of block.content ?? []) {
-            if (part.type === "text") result += part.text;
-            else content.push(toPart(part));
+            if (part.type === "text") parts.push(part);
+            else { hasImage = true; content.push(toPart(part)); }
           }
+          if (parts.length) result += parts.map(({ text }) => text).join("");
           // OpenAI tool messages are text-only; route result images with the following user content.
-          messages.push({ role: "tool", tool_call_id: block.tool_use_id, content: result });
+          messages.push({ role: "tool", tool_call_id: block.tool_use_id, content: result, [toolResultInfo]: {
+            isError: block.is_error, skip: hasImage, parts, prefix,
+            // The native request shares these parsed user blocks. Keep the native format and is_error.
+            updateNative(next) {
+              if (typeof block.content === "string") block.content = next;
+              else if (parts.length) block.content = [{ ...parts.at(-1)!, text: next }];
+            },
+          } });
         }
       }
       if (content.length) messages.push({ role: "user", content });

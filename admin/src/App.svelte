@@ -300,7 +300,8 @@
         </div>
       {/if}
       {#if activePage === "dashboard"}
-        <Dashboard {config} {testResults} {livePulse} header={headerProps} />
+        <Dashboard {config} {testResults} {livePulse} header={headerProps}
+          onTokenSaverSaved={(settings) => { if (config) config.tokenSaver = settings; }} />
       {:else if activePage === "accounts"}
         <ProvidersPage
           {config}
