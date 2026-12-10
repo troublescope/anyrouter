@@ -11,12 +11,14 @@ import { responsesSchema, responsesToChat, responsesOutput } from "./api/respons
 import { guardRouterHop, type RouterHop } from "./api/hop";
 import { BodyLimitError, readJson } from "./api/json";
 import { FirecrawlError, firecrawlFetch, hasFirecrawlKey, webfetchSchema } from "./firecrawl";
+import { acquireLargeSlot, holdUntilStreamEnds, isLargeRequest, releaseLargeSlot, requestSizeBucket } from "./large-request";
 import { renderWebFetchSkill } from "./skills/webfetch";
 import type { FirecrawlEnv } from "./firecrawl";
 import { mcp } from "./mcp";
 import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
 import { routeChat, type RouteChatMeta } from "./router";
 import { findRouterKey, listModels } from "./storage";
+import { bumpCounter, bumpSizeBucket } from "./usage";
 
 export { AccountCooldown } from "./account-cooldown";
 
@@ -76,6 +78,9 @@ app.use("/v1/*", async (c, next) => {
     });
   }
   c.set("routerKeyId", keyId);
+  if (c.req.method === "POST" && Number(c.req.header("content-length")) > MAX_CHAT_BYTES) {
+    return errorForPath(c.req.path)(413, "body_too_large", "Maximum request body is 1 MiB");
+  }
   const verdict = await checkFixedWindow(
     c.env.SEARCH_CACHE,
     `apikey:${keyId}`,
@@ -87,6 +92,44 @@ app.use("/v1/*", async (c, next) => {
     });
   }
   await next();
+});
+
+app.use("/v1/*", async (c, next) => {
+  const request = c.req.raw;
+  if (request.method !== "POST") return next();
+  bumpSizeBucket(requestSizeBucket(request));
+  if (!isLargeRequest(request)) return next();
+  const { signal } = request;
+  const granted = await acquireLargeSlot(c.env, signal);
+  if (signal.aborted) {
+    if (granted) releaseLargeSlot();
+    return errorForPath(c.req.path)(499, "client_disconnected", "Client closed the request");
+  }
+  if (!granted) {
+    bumpCounter("rejected_busy");
+    return errorForPath(c.req.path)(503, "server_busy", "Server is busy handling large requests; retry shortly", {
+      headers: { "Retry-After": "1" },
+    });
+  }
+  bumpCounter("large_requests");
+  let released = false;
+  let streaming = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    signal.removeEventListener("abort", release);
+    releaseLargeSlot();
+  };
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    await next();
+    if (c.res.body && c.res.headers.get("content-type")?.includes("text/event-stream")) {
+      c.res = holdUntilStreamEnds(c.res, signal, release);
+      streaming = true;
+    }
+  } finally {
+    if (!streaming) release();
+  }
 });
 
 app.get("/v1/models", async (c) => c.json({ object: "list", data: await listModels(c.env, c.var.routerHop) }));

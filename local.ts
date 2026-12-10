@@ -207,7 +207,7 @@ export function createLocalContext(): LocalContext {
     ADMIN_USERNAME: TEST_ADMIN_USER,
     ADMIN_PASSWORD: TEST_ADMIN_PASSWORD,
     // 32 bytes base64 (same test value as vitest.config.ts) — never a real secret.
-    ADMIN_CREDENTIALS_KEY: "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh=",
+    ADMIN_CREDENTIALS_KEY: "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY=",
     PROVIDER_API_KEYS: JSON.stringify({
       "test-openai": "fake-openai-secret",
       "test-anthropic": "fake-anthropic-secret",
@@ -249,7 +249,12 @@ export function createLocalContext(): LocalContext {
       ]);
     },
     async fetch(path, init = {}) {
-      const request = new Request(new URL(path, "https://local.test"), init);
+      const headers = new Headers(init?.headers ?? {});
+      const body = init?.body;
+      if (typeof body === "string" && !headers.has("content-length")) {
+        headers.set("content-length", String(new TextEncoder().encode(body).byteLength));
+      }
+      const request = new Request(new URL(path, "https://local.test"), { ...init, headers });
       const execCtx = {
         waitUntil(p: Promise<unknown>) {
           pending.push(Promise.resolve(p).catch(() => undefined));

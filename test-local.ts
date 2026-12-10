@@ -21,6 +21,9 @@ import { installMockFetch, mockProvider, pausedOpenaiStream } from "./mock-provi
 import { readdirSync } from "node:fs";
 import { createParser } from "eventsource-parser";
 import { enqueueUsageLog } from "./src/usage";
+import { largeSlotInFlight, resetLargeSlotsForTests } from "./src/large-request";
+import { invalidateProviderCredentialCaches, readProviderKeys } from "./src/storage";
+import { usageCounters } from "./src/usage";
 import { ROUTING_OBJECT, type RoutingKey } from "./src/account-cooldown";
 import type { AdminConfig, ComboStrategy } from "./src/admin/contracts";
 import { invalidateRoutingHealth } from "./src/routing-health";
@@ -57,6 +60,8 @@ function usageRows(): any[] {
 }
 
 function resetScenario(): void {
+  resetLargeSlotsForTests();
+  delete ctx.env.LARGE_REQ_SLOTS;
   mockProvider.reset("normal");
   ctx.sqlite.exec("DELETE FROM usage_logs");
   ctx.cooldowns.clear();
@@ -1368,6 +1373,203 @@ await scenario("admin first load: 429 lockout carries Retry-After so the client 
   assert(locked.status === 429, `expected 429 lockout, got ${locked.status}`);
   assert(Number(locked.headers.get("Retry-After")) > 0, "lockout must carry Retry-After for client backoff");
   assert((await locked.json()).error.code === "auth_locked_out", "expected auth_locked_out code");
+});
+
+await scenario("large requests: authenticate and check declared size without reading, even while the slot is busy", async () => {
+  ctx.env.LARGE_REQ_SLOTS = "1";
+  let reads = 0;
+  const rejected = (length: number, requestHeaders: Record<string, string> = {}) => {
+    const init = { method: "POST", duplex: "half", headers: { ...requestHeaders, "Content-Length": String(length) },
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) { reads++; controller.error(new Error("Rejection must not read the body")); },
+      }, { highWaterMark: 0 }),
+    };
+    return ctx.fetch("/v1/chat/completions", init);
+  };
+  const invalid = { Authorization: `Bearer ar_${"02".repeat(32)}` };
+  const before = usageCounters();
+  assert((await rejected(300_000, invalid)).status === 401, "invalid key must be rejected before admission");
+  assert((await rejected(1024 * 1024 + 1)).status === 401, "missing key must win over the size check");
+  assert(largeSlotInFlight() === 0 && reads === 0, "unauthenticated requests must neither take slots nor read bodies");
+  assert(JSON.stringify(usageCounters()) === JSON.stringify(before), "auth rejection must not enter the limiter");
+
+  const ready = Promise.withResolvers<ReturnType<typeof pausedOpenaiStream>>();
+  mockProvider.plan = (call) => {
+    const fixture = pausedOpenaiStream(call);
+    ready.resolve(fixture);
+    return fixture.response;
+  };
+  const flood = Promise.all(Array.from({ length: 12 }, () => rejected(300_000, invalid)));
+  const body = JSON.stringify({ model: "openai-only", stream: true, messages: [{ role: "user", content: "Hello" }] });
+  const init = { method: "POST", headers: authHeaders, duplex: "half", body: new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(body)); controller.close(); },
+  }) };
+  // A POST with no Content-Length still takes a slot, even for a small actual body.
+  const admitted = ctx.fetch("/v1/chat/completions", init);
+  const fixture = await within(ready.promise, "valid request admitted during unauthenticated flood");
+  fixture.sendFirst();
+  const response = await within(admitted, "headerless POST response");
+  try {
+    const oversized = await rejected(1024 * 1024 + 1, authHeaders);
+    assert(oversized.status === 413 && (await oversized.json()).error.code === "body_too_large", "oversized declaration must be rejected before slot acquisition");
+    assert((await flood).every((res) => res.status === 401), "unauthenticated flood should get 401 even with a full slot");
+    assert(response.status === 200 && largeSlotInFlight() === 1, "valid headerless POST should hold the one slot");
+    const after = usageCounters();
+    assert(after.large_requests === before.large_requests + 1 && after.rejected_busy === before.rejected_busy, "rejected requests must not compete for slots");
+    assert(reads === 0 && mockProvider.calls.length === 1, "only the admitted request may read and reach the provider");
+  } finally {
+    fixture.finish();
+    await within(response.text(), "headerless POST cleanup");
+  }
+});
+
+await scenario("large-request semaphore: 12 concurrent streams admit 2, rest 503 server_busy + Retry-After without upstream calls", async () => {
+  ctx.env.LARGE_REQ_SLOTS = "2";
+  const before = usageCounters();
+  const heapBefore = process.memoryUsage().heapUsed;
+  const fixtures: ReturnType<typeof pausedOpenaiStream>[] = [];
+  mockProvider.plan = (call) => {
+    const fixture = pausedOpenaiStream(call);
+    fixtures.push(fixture);
+    return fixture.response;
+  };
+  const bigContent = "x".repeat(300_000);
+  const mkLarge = () => ctx.fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: authHeaders,
+    body: JSON.stringify({ model: "openai-only", stream: true, messages: [{ role: "user", content: bigContent }] }),
+  });
+  const responses: Response[] = [];
+  const pending: Promise<Response>[] = [];
+  for (let i = 0; i < 12; i++) pending.push(mkLarge());
+  const deadline = Date.now() + 4_000;
+  while (Date.now() < deadline && fixtures.length < 2) await new Promise((r) => setTimeout(r, 10));
+  for (const fixture of fixtures) fixture.sendFirst();
+  const settled = await Promise.allSettled(pending);
+  for (const s of settled) if (s.status === "fulfilled") responses.push(s.value);
+  const ok = responses.filter((r) => r.status === 200);
+  const busy = responses.filter((r) => r.status === 503);
+  assert(ok.length === 2, `expected 2 admitted streams, got ${ok.length} (statuses ${responses.map((r) => r.status).join(",")})`);
+  assert(busy.length === 10, `expected 10 busy rejections, got ${busy.length}`);
+  for (const res of busy) {
+    assert(res.headers.get("Retry-After") === "1", "busy response must carry Retry-After: 1");
+    const body = await res.json() as { error?: { code?: string } };
+    assert(body.error?.code === "server_busy", `expected server_busy code, got ${JSON.stringify(body)}`);
+  }
+  assert(mockProvider.calls.length === 2, `busy requests must not reach upstream, calls=${mockProvider.calls.length}`);
+  const afterCounters = usageCounters();
+  assert(afterCounters.rejected_busy === before.rejected_busy + 10, "each busy response must increment the counter");
+  assert(afterCounters.sizeBuckets["256KB-1MB"] === (before.sizeBuckets["256KB-1MB"] ?? 0) + 12, "each eligible request must count in its size bucket");
+  for (const fixture of fixtures) fixture.finish();
+  await Promise.all(ok.map((res) => within(res.text(), "admitted stream completion")));
+  mockProvider.plan = null;
+  const after = await ctx.fetch("/v1/chat/completions", {
+    method: "POST", headers: authHeaders,
+    body: JSON.stringify({ model: "openai-only", stream: true, messages: [{ role: "user", content: bigContent }] }),
+  });
+  assert(after.status === 200, `slot must be released after stream end, got ${after.status}`);
+  await after.text();
+  const heapAfter = process.memoryUsage().heapUsed;
+  realLog(`  heapUsed before=${(heapBefore / 1048576).toFixed(1)}MB after=${(heapAfter / 1048576).toFixed(1)}MB (rough proxy)`);
+});
+
+await scenario("large-request semaphore: slot released on client abort and upstream error; small requests unaffected", async () => {
+  ctx.env.LARGE_REQ_SLOTS = "1";
+  const bigContent = "y".repeat(300_000);
+  const largeBody = JSON.stringify({ model: "openai-only", stream: true, messages: [{ role: "user", content: bigContent }] });
+  const readyAbort = Promise.withResolvers<ReturnType<typeof pausedOpenaiStream>>();
+  mockProvider.plan = (call) => {
+    const fixture = pausedOpenaiStream(call);
+    readyAbort.resolve(fixture);
+    return fixture.response;
+  };
+  const aborter = new AbortController();
+  const first = ctx.fetch("/v1/chat/completions", { method: "POST", headers: authHeaders, body: largeBody, signal: aborter.signal });
+  const fixtureAbort = await within(readyAbort.promise, "abort fixture");
+  fixtureAbort.sendFirst();
+  const firstRes = await within(first, "first large stream");
+  assert(firstRes.status === 200 && largeSlotInFlight() === 1, `expected admitted stream, got ${firstRes.status}`);
+  const second = await ctx.fetch("/v1/chat/completions", { method: "POST", headers: authHeaders, body: largeBody });
+  assert(second.status === 503, `second large request while slot held should be 503, got ${second.status}`);
+  aborter.abort();
+  assert(largeSlotInFlight() === 0, "client abort must release the slot immediately");
+  await within(fixtureAbort.cancelled, "upstream cancellation on abort");
+  const readyError = Promise.withResolvers<ReturnType<typeof pausedOpenaiStream>>();
+  mockProvider.plan = (call) => {
+    const fixture = pausedOpenaiStream(call);
+    readyError.resolve(fixture);
+    return fixture.response;
+  };
+  const retriedPromise = ctx.fetch("/v1/chat/completions", { method: "POST", headers: authHeaders, body: largeBody });
+  const fixtureError = await within(readyError.promise, "error fixture");
+  fixtureError.sendFirst();
+  const retried = await within(retriedPromise, "retry after abort");
+  assert(retried.status === 200, `retry after abort should acquire slot, got ${retried.status}`);
+  fixtureError.drop();
+  await retried.text().catch(() => "");
+  mockProvider.plan = null;
+  const afterError = await ctx.fetch("/v1/chat/completions", { method: "POST", headers: authHeaders, body: largeBody });
+  assert(afterError.status === 200, `slot must be released after upstream error, got ${afterError.status}`);
+  await afterError.text();
+  const small = await chat("openai-only", { stream: true });
+  assert(small.status === 200, `small request must be unaffected, got ${small.status}`);
+  await small.text();
+});
+
+await scenario("large-request passthrough: openai-only stream forwards bytes without per-chunk re-stringify", async () => {
+  ctx.env.LARGE_REQ_SLOTS = "4";
+  const frame = `data: ${JSON.stringify({
+    id: "chatcmpl_mock", object: "chat.completion.chunk", created: 1, model: "upstream-openai",
+    choices: [{ index: 0, delta: { content: "passthrough hi" }, finish_reason: null }],
+  })}\n\n`;
+  const raw = `${frame}data: ${JSON.stringify({
+    id: "chatcmpl_mock", object: "chat.completion.chunk", created: 1, model: "upstream-openai",
+    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+  })}\n\ndata: [DONE]\n\n`;
+  mockProvider.plan = () => new Response(raw, { headers: { "Content-Type": "text/event-stream" } });
+  const content = "z".repeat(300_000);
+  const res = await ctx.fetch("/v1/chat/completions", {
+    method: "POST", headers: authHeaders,
+    body: JSON.stringify({ model: "openai-only", stream: true, messages: [{ role: "user", content }] }),
+  });
+  assert(res.status === 200, `expected 200, got ${res.status}`);
+  const text = await res.text();
+  assert(text.includes("passthrough hi"), "passthrough content missing");
+  assert(text.endsWith("data: [DONE]\n\n") || text.includes("data: [DONE]"), "passthrough must terminate with [DONE]");
+  const parsed = text.split("\n").filter((l) => l.startsWith("data: ") && l !== "data: [DONE]").map((l) => JSON.parse(l.slice(6)));
+  assert(parsed[0].choices[0].delta.content === "passthrough hi", "passthrough chunk shape changed");
+  assert(parsed[0].model === "openai-only", `model alias must be rewritten, got ${parsed[0].model}`);
+});
+
+await scenario("admin provider key rotation clears both local caches and routes with the new key immediately", async () => {
+  const rotate = (apiKey: string) => ctx.fetch(`/admin/api/accounts/${OPENAI_ACCOUNT}`, {
+    method: "PATCH", headers: { Authorization: basic, Origin: "https://local.test", "Content-Type": "application/json" },
+    body: JSON.stringify({ apiKey }),
+  });
+  const importKey = crypto.subtle.importKey;
+  let decryptImports = 0;
+  crypto.subtle.importKey = (...args) => {
+    if (args[4].includes("decrypt")) decryptImports++;
+    return importKey.apply(crypto.subtle, args);
+  };
+  try {
+    assert((await rotate("fake-rotation-initial")).status === 200, "initial provider key should save");
+    assert((await chat("openai-only")).status === 200, "initial credential should route");
+    assert(mockProvider.calls.at(-1)?.headers.authorization === "Bearer fake-rotation-initial", "provider should see the initial key");
+    assert((await chat("openai-only")).status === 200 && decryptImports === 1, "decrypt cache should be warm");
+    const keys = readProviderKeys(ctx.env.PROVIDER_API_KEYS);
+    assert(readProviderKeys(ctx.env.PROVIDER_API_KEYS) === keys, "provider config cache should be warm");
+
+    assert((await rotate("fake-rotation-replacement")).status === 200, "replacement provider key should save");
+    assert(readProviderKeys(ctx.env.PROVIDER_API_KEYS) !== keys, "rotation must clear the local parsed provider config");
+    assert((await chat("openai-only")).status === 200, "replacement credential should route without waiting for expiry");
+    assert(Number(decryptImports) === 2, "rotation must clear the local imported decryption key");
+    assert(mockProvider.calls.at(-1)?.headers.authorization === "Bearer fake-rotation-replacement", "provider should see the replacement key");
+  } finally {
+    crypto.subtle.importKey = importKey;
+    ctx.sqlite.prepare("DELETE FROM provider_credentials WHERE account_id = ?").run(OPENAI_ACCOUNT);
+    invalidateProviderCredentialCaches();
+  }
 });
 
 const savedHeader = "x-anyrouter-saved-tokens";

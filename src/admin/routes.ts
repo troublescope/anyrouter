@@ -12,7 +12,7 @@ import { FREEPI_CLI_VERSION } from "../providers/freepi";
 import { customProviderAdapter, decryptCustomHeaders, publicCustomProvider, readCustomProvider, validateCustomBaseUrl, type StoredCustomProvider } from "../providers/custom";
 import { executeProvider } from "../providers/execute";
 import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from "../providers/types";
-import { readProviderKeys } from "../storage";
+import { invalidateProviderCredentialCaches, readProviderKeys } from "../storage";
 import { redact, redactUpstreamError } from "../redact";
 import { invalidateRoutingHealth } from "../routing-health";
 import { readTokenSaverSettings, writeTokenSaverSettings } from "../token-saver";
@@ -93,6 +93,11 @@ async function storeCustomSettings(env: Env, id: string, settings: CustomProvide
   return JSON.stringify({ ...settings, extra_headers } satisfies StoredCustomProvider);
 }
 
+function invalidateProviderAccountConfig(env: Env, provider: string, id: string): Promise<void> {
+  invalidateProviderCredentialCaches();
+  return invalidateAccountModelCache(env, provider, id);
+}
+
 async function clearRoutingAccount(env: Env, id: string): Promise<void> {
   await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).clearAccount(id);
   invalidateRoutingHealth(env);
@@ -157,6 +162,7 @@ admin.post("/api/accounts", async (c) => {
       .bind(id, label, provider, id, Number(enabled), config),
     replaceCredential(db, id, credential),
   ]);
+  invalidateProviderCredentialCaches();
   return c.json({ id }, 201);
 });
 
@@ -193,7 +199,7 @@ admin.patch("/api/accounts/:id", async (c) => {
   if (apiKey) statements.push(replaceCredential(db, id, await secureCredential(c.env, id, apiKey)));
   const [updated] = await db.batch(statements);
   if (updated?.meta.changes) {
-    await invalidateAccountModelCache(c.env, existing.provider, id);
+    await invalidateProviderAccountConfig(c.env, existing.provider, id);
     if (apiKey || custom) await afterCredentialUpdate(c.env, id);
     return c.json({ id });
   }
@@ -209,7 +215,7 @@ admin.delete("/api/accounts/:id", async (c) => {
     SELECT 1 FROM model_routes WHERE account_id = ?
   )`).bind(id, id).run();
   if (removed.meta.changes) {
-    await invalidateAccountModelCache(c.env, existing.provider, id);
+    await invalidateProviderAccountConfig(c.env, existing.provider, id);
     return c.body(null, 204);
   }
   return errorResponse(409, "account_in_use", "Remove this account from its combos before deleting it");
@@ -370,7 +376,7 @@ admin.post("/api/freepi/poll", async (c) => {
         replaceCredential(db, accountId, credential),
       ]);
       if (!updated?.meta.changes) return notFound("FreePi provider account not found");
-      await invalidateAccountModelCache(c.env, "freepi", accountId);
+      await invalidateProviderAccountConfig(c.env, "freepi", accountId);
       await afterCredentialUpdate(c.env, accountId);
       return c.json({ status: "complete", accountId });
     }
@@ -381,6 +387,7 @@ admin.post("/api/freepi/poll", async (c) => {
         .bind(id, label, id, Number(enabled)),
       replaceCredential(db, id, credential),
     ]);
+    invalidateProviderCredentialCaches();
     return c.json({ status: "complete", accountId: id }, 201);
   }
   if (status === "slow_down" || res.status === 429) {
@@ -443,7 +450,7 @@ admin.post("/api/antigravity/poll", async (c) => {
       replaceCredential(db, accountId, credential),
     ]);
     if (!updated?.meta.changes) return notFound("Antigravity provider account not found");
-    await invalidateAccountModelCache(c.env, "antigravity", accountId);
+    await invalidateProviderAccountConfig(c.env, "antigravity", accountId);
     await afterCredentialUpdate(c.env, accountId);
     return c.json({ status: "complete", accountId, ...(discovered.email ? { email: discovered.email } : {}) });
   }
@@ -454,6 +461,7 @@ admin.post("/api/antigravity/poll", async (c) => {
       .bind(id, finalLabel, id, Number(enabled)),
     replaceCredential(db, id, credential),
   ]);
+  invalidateProviderCredentialCaches();
   return c.json({ status: "complete", accountId: id, ...(discovered.email ? { email: discovered.email } : {}) }, 201);
 });
 
@@ -655,7 +663,7 @@ admin.put("/api/accounts/:id/models", async (c) => {
     const unique = [...new Map(body.models.map((m) => [m.id, m.enabled])).entries()];
     await db.prepare("DELETE FROM provider_models WHERE account_id = ?").bind(id).run();
     await upsertProviderModelsBatch(db, id, unique);
-    await invalidateAccountModelCache(c.env, row.provider, id);
+    await invalidateProviderAccountConfig(c.env, row.provider, id);
     return c.json({ ok: true, count: unique.length, enabledCount: unique.filter(([, e]) => e).length });
   }
 
@@ -692,7 +700,7 @@ admin.put("/api/accounts/:id/models", async (c) => {
   for (const modelId of disableSet) updates.set(modelId, false);
 
   await upsertProviderModelsBatch(db, id, [...updates.entries()]);
-  await invalidateAccountModelCache(c.env, row.provider, id);
+  await invalidateProviderAccountConfig(c.env, row.provider, id);
 
   const stats = await db.prepare(
     "SELECT COUNT(*) AS count, COALESCE(SUM(enabled), 0) AS enabledCount FROM provider_models WHERE account_id = ?",

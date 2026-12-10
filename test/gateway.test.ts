@@ -1,9 +1,10 @@
 import { env, exports } from "cloudflare:workers";
-import { applyD1Migrations, runInDurableObject } from "cloudflare:test";
+import { applyD1Migrations, createExecutionContext, runInDurableObject, waitOnExecutionContext } from "cloudflare:test";
 import type { D1Migration } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROUTING_OBJECT, type RoutingKey } from "../src/account-cooldown";
 import app from "../src/index";
+import { largeSlotInFlight } from "../src/large-request";
 import { cleanedToolOutput, noisyToolOutput, toolRound, toolStack } from "./token-saver-fixtures";
 
 const testEnv = env as Cloudflare.Env & { TEST_MIGRATIONS: D1Migration[] };
@@ -142,6 +143,65 @@ describe("gateway", () => {
     expect(await unsupported.json()).toMatchObject({ error: { param: "n" } });
     expect((await chat("combo", { messages: [{ role: "user", content: "a".repeat(1024 * 1024) }] })).status).toBe(413);
     expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("keeps unauthenticated and oversized POSTs out of the limiter without reading their bodies", async () => {
+    let reads = 0;
+    const before = largeSlotInFlight();
+    const invalid = { Authorization: `Bearer ar_${"02".repeat(32)}` };
+    const rejected = async (size: number, auth: HeadersInit) => {
+      const requestHeaders = new Headers(auth);
+      requestHeaders.set("Content-Length", String(size));
+      const request = new Request("https://router.test/v1/chat/completions", {
+        method: "POST", headers: requestHeaders, body: new ReadableStream<Uint8Array>({
+          pull(controller) { reads++; controller.error(new Error("Rejection must not read the body")); },
+        }, { highWaterMark: 0 }),
+      });
+      const response = await app.fetch(request, env);
+      expect(request.bodyUsed).toBe(false);
+      return response;
+    };
+    const results = await Promise.all(Array.from({ length: 12 }, () => rejected(300_000, invalid)));
+    expect(results.map((res) => res.status)).toEqual(Array(12).fill(401));
+    expect((await rejected(1024 * 1024 + 1, {})).status).toBe(401);
+    const oversized = await rejected(1024 * 1024 + 1, { "x-api-key": token });
+    expect(oversized.status).toBe(413);
+    expect(await oversized.json()).toMatchObject({ error: { code: "body_too_large" } });
+    expect(reads).toBe(0);
+    expect(largeSlotInFlight()).toBe(before);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it("holds the configured large POST slot through SSE until the client aborts", async () => {
+    upstream.mockImplementationOnce(async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode(openaiFrame({ content: "first" }))); },
+    }), { headers: { "Content-Type": "text/event-stream" } })).mockImplementation(async () => openaiCompletion());
+    const ctx = createExecutionContext();
+    const aborter = new AbortController();
+    const bindings = { ...env, LARGE_REQ_SLOTS: "1" };
+    const large = (stream: boolean, signal?: AbortSignal) => {
+      const body = JSON.stringify({ model: "openai-only", stream, messages: [{ role: "user", content: "a".repeat(300_000) }] });
+      return app.request("https://router.test/v1/chat/completions", {
+        method: "POST", headers: { ...headers, "Content-Length": String(body.length) }, body, signal,
+      }, bindings, ctx);
+    };
+    try {
+      const first = await large(true, aborter.signal);
+      expect(first.status).toBe(200);
+      expect(largeSlotInFlight()).toBe(1);
+      const busy = await large(false);
+      expect(busy.status).toBe(503);
+      expect(busy.headers.get("Retry-After")).toBe("1");
+      expect(await busy.json()).toMatchObject({ error: { code: "server_busy" } });
+      expect(upstream).toHaveBeenCalledTimes(1);
+      aborter.abort();
+      await first.body?.cancel().catch(() => {});
+      expect(largeSlotInFlight()).toBe(0);
+      expect((await large(false)).status).toBe(200);
+    } finally {
+      aborter.abort();
+      await waitOnExecutionContext(ctx);
+    }
   });
 
   it("rewrites model aliases and uses the server-side OpenAI credential", async () => {

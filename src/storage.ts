@@ -1,7 +1,7 @@
 import { isCustomProviderType, type ComboStrategy, type ModelMetadata } from "./admin/contracts";
 import type { RouterHop } from "./api/hop";
 import { discoverPrefixedModelsWithMeta, type ListedModel } from "./catalog";
-import { hashRouterKey } from "./credentials";
+import { CredentialCache, hashRouterKey, invalidateImportedKeys } from "./credentials";
 import type { EncryptedCredential } from "./credentials";
 import { customModelMetadata, findCustomModel, readCustomProvider } from "./providers/custom";
 import type { ProviderName } from "./providers/types";
@@ -106,8 +106,20 @@ export async function findTargets(db: D1Database, model: string): Promise<{ stra
   return { strategy: results[0]!.strategy, targets };
 }
 
+const providerKeysCache = new CredentialCache<ReadonlyMap<string, string>>();
+
+export function invalidateProviderCredentialCaches(): void {
+  invalidateImportedKeys();
+  providerKeysCache.clear();
+}
+
 export function readProviderKeys(secret: string | undefined): ReadonlyMap<string, string> {
-  if (!secret) return new Map();
+  if (!secret) {
+    providerKeysCache.clear();
+    return new Map();
+  }
+  const cached = providerKeysCache.get(secret);
+  if (cached) return cached;
   const keys: unknown = JSON.parse(secret);
   if (!keys || typeof keys !== "object" || Array.isArray(keys)) throw new Error("Invalid provider keys configuration");
   const entries = new Map<string, string>();
@@ -115,5 +127,6 @@ export function readProviderKeys(secret: string | undefined): ReadonlyMap<string
     if (typeof value !== "string") throw new Error("Invalid provider key value");
     if (value.trim()) entries.set(ref, value.trim());
   }
+  providerKeysCache.set(secret, entries);
   return entries;
 }

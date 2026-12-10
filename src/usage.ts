@@ -15,9 +15,30 @@ export interface UsageLogInput {
   completionTokens: number | null;
   cachedTokens: number | null;
   costUsdMicros: number | null;
+  bodySizeBucket?: string | null;
   savedTokens?: number;
   savedChars?: number;
   compressionFailures?: number;
+}
+
+const COUNTER_KEYS = ["rejected_busy", "large_requests"] as const;
+type CounterKey = (typeof COUNTER_KEYS)[number];
+const counters: Record<CounterKey, number> = { rejected_busy: 0, large_requests: 0 };
+const sizeBuckets = new Map<string, number>();
+
+export function bumpCounter(key: CounterKey): number {
+  counters[key] += 1;
+  return counters[key];
+}
+
+export function bumpSizeBucket(bucket: string): number {
+  const next = (sizeBuckets.get(bucket) ?? 0) + 1;
+  sizeBuckets.set(bucket, next);
+  return next;
+}
+
+export function usageCounters(): { rejected_busy: number; large_requests: number; sizeBuckets: Record<string, number> } {
+  return { ...counters, sizeBuckets: Object.fromEntries(sizeBuckets) };
 }
 
 export function extractUsageMetrics(

@@ -1,3 +1,5 @@
+import { waitUntil } from "cloudflare:workers";
+
 export interface EncryptedCredential {
   iv: string;
   ciphertext: string;
@@ -13,10 +15,59 @@ function toBase64(value: Uint8Array) {
   return btoa(String.fromCharCode(...value));
 }
 
+const CREDENTIAL_CACHE_TTL_MS = 5_000;
+
+export class CredentialCache<T> {
+  private entry: { source: string; value: T; expiresAt: number } | undefined;
+  private version = 0;
+
+  get generation(): number { return this.version; }
+
+  get(source: string): T | undefined {
+    const entry = this.entry;
+    if (!entry) return;
+    if (entry.expiresAt <= Date.now() || entry.source !== source) {
+      this.clear();
+      return;
+    }
+    return entry.value;
+  }
+
+  set(source: string, value: T): void {
+    const version = ++this.version;
+    this.entry = { source, value, expiresAt: Date.now() + CREDENTIAL_CACHE_TTL_MS };
+    const expire = () => { if (this.version === version) this.clear(); };
+    // A request can end before the TTL; keep the eviction running without keeping the old value.
+    try {
+      waitUntil(new Promise<void>((resolve) => { setTimeout(resolve, CREDENTIAL_CACHE_TTL_MS); }).then(expire, expire));
+    } catch {
+      expire();
+    }
+  }
+
+  clear(): void {
+    this.entry = undefined;
+    this.version++;
+  }
+}
+
+const importedKeys = { encrypt: new CredentialCache<CryptoKey>(), decrypt: new CredentialCache<CryptoKey>() };
+
+export function invalidateImportedKeys(): void {
+  importedKeys.encrypt.clear();
+  importedKeys.decrypt.clear();
+}
+
 async function importKey(secret: string, usage: "encrypt" | "decrypt"): Promise<CryptoKey> {
+  const cache = importedKeys[usage];
+  const cached = cache.get(secret);
+  if (cached) return cached;
+  const generation = cache.generation;
   const bytes = fromBase64(secret);
   if (bytes.length !== 32) throw new Error("ADMIN_CREDENTIALS_KEY must be a base64-encoded 32-byte key");
-  return crypto.subtle.importKey("raw", bytes, "AES-GCM", false, [usage]);
+  const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, [usage]);
+  if (cache.generation === generation) cache.set(secret, key);
+  return key;
 }
 
 function additionalData(accountId: string) {

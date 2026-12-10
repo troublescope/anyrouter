@@ -14,6 +14,7 @@ interface __BaseEnv_Env {
 	RATE_LIMIT_RPM?: string;
 	CORS_ALLOWED_ORIGINS?: string;
 	SSE_KEEP_ALIVE_MS?: string;
+	LARGE_REQ_SLOTS?: string;
 	ACCOUNT_COOLDOWN: DurableObjectNamespace<import("./src/index").AccountCooldown>;
 }
 declare namespace Cloudflare {

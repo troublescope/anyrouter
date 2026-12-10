@@ -213,7 +213,7 @@ describe("admin dashboard", () => {
     expect(await query.first()).toBeNull();
   });
 
-  it("saves combo order atomically and routes using the dashboard credential", async () => {
+  it("saves combo order atomically and uses a rotated dashboard credential on the next request", async () => {
     const a = await addAccount("A", "fake-key-a");
     const b = await addAccount("B", "fake-key-b");
     const id = "test/combo";
@@ -227,15 +227,21 @@ describe("admin dashboard", () => {
     expect((await config()).combos).toEqual([{ id, enabled: true, strategy: "priority", routes: reversed.map((route) => ({ ...route, weight: 1 })) }]);
     const newKey = await admin("/api/keys", { method: "POST", body: { label: "test" } });
     const { secret } = await newKey.json<CreatedRouterKey>();
-    const completion = await exports.default.fetch(`${origin}/v1/chat/completions`, {
+    const complete = () => exports.default.fetch(`${origin}/v1/chat/completions`, {
       method: "POST", headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
       body: JSON.stringify({ model: id, messages: [{ role: "user", content: "Hi" }] }),
     });
+    const completion = await complete();
     expect(completion.status).toBe(200);
     expect(await completion.json()).toMatchObject({ model: id });
     const upstream = fetchMock.mock.calls.find(([url]) => String(url) === "https://api.openai.com/v1/chat/completions");
     expect(new Headers(upstream?.[1]?.headers).get("Authorization")).toBe("Bearer fake-key-b");
     expect(JSON.parse(String(upstream?.[1]?.body))).toMatchObject({ model: "model-b" });
+    const rotated = await admin(`/api/accounts/${b}`, { method: "PATCH", body: { apiKey: "fake-key-b-rotated" } });
+    expect(rotated.status).toBe(200);
+    expect((await complete()).status).toBe(200);
+    const latest = fetchMock.mock.calls.filter(([url]) => String(url) === "https://api.openai.com/v1/chat/completions").at(-1);
+    expect(new Headers(latest?.[1]?.headers).get("Authorization")).toBe("Bearer fake-key-b-rotated");
     expect((await admin(path, { method: "DELETE" })).status).toBe(204);
     expect((await config()).combos).toEqual([]);
   });

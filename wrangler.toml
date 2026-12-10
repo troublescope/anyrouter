@@ -14,6 +14,8 @@ RATE_LIMIT_RPM = "300"
 CORS_ALLOWED_ORIGINS = "*"
 # Idle interval between SSE keep-alive comments, in milliseconds.
 SSE_KEEP_ALIVE_MS = "15000"
+# Concurrent large (>=256KB) POSTs admitted per isolate; excess gets 503 server_busy.
+LARGE_REQ_SLOTS = "2"
 
 [secrets]
 required = ["PROVIDER_API_KEYS", "ADMIN_CREDENTIALS_KEY", "ADMIN_PASSWORD"]
