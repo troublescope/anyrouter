@@ -12,6 +12,8 @@
     "build": "npm run admin:build && wrangler deploy --dry-run --outdir dist",
     "types": "wrangler types --strict-vars false",
     "typecheck": "tsc --noEmit && tsc -p admin/tsconfig.json --noEmit",
+    "typecheck:worker": "tsc --noEmit",
+    "typecheck:admin": "tsc -p admin/tsconfig.json --noEmit",
     "test": "npm run admin:build && vitest run",
     "deploy": "npm run admin:build && wrangler deploy",
     "key:generate": "node scripts/generate-key.mjs"
