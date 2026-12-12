@@ -1,63 +1,86 @@
-# Anyrouter
+# AnyRouter
 
-Gateway AI OpenAI-compatible di Cloudflare Workers, dibangun dengan Hono dan TypeScript. MVP ini merutekan chat ke OpenAI Chat Completions atau Anthropic Messages. Alias model dapat menunjuk ke satu target atau combo dengan beberapa target berurutan.
+OpenAI-compatible AI gateway on Cloudflare Workers (Hono + TypeScript): one
+client-visible model alias ("combo") routes to one or more provider accounts,
+with fallback, circuit breakers, and protocol translation (OpenAI Chat /
+Responses, Anthropic Messages, Gemini). Admin dashboard: **Svelte 5** SPA at
+`/admin`, protected by HTTP Basic auth.
 
-## Struktur
+## TL;DR
 
-```text
-admin/                     Dashboard React; di-build sebelum Worker
-src/
-  index.ts                 Endpoint Hono, autentikasi, validasi
-  admin/                   Validasi JWT Cloudflare Access dan API konfigurasi
-  api/                     Skema HTTP, respons error, pembaca JSON terbatas
-  router.ts                Strategi combo, filter kemampuan, dan fallback
-  storage.ts               Akses konfigurasi dan hash API key di D1
-  account-cooldown.ts       Koordinator SQLite untuk circuit breaker, latensi, dan round robin
-  providers/               Adapter OpenAI/Anthropic, eksekusi upstream, SSE
-  net/                     Egress via proxy: TLS userspace, dialer HTTP CONNECT/SOCKS5/trojan, socket dial
-  passthrough.ts           Relay embeddings/images ke base OpenAI-compatible
-migrations/
-  0001_gateway.sql         Akun provider, alias, urutan target, dan router keys
-  0002_usage_schema.sql    Tabel usage (belum ditulis oleh MVP)
-  0003_admin_credentials.sql Label akun dan penyimpanan kredensial terenkripsi
-examples/seed.sql          Contoh provider dan combo; tidak otomatis diterapkan
-scripts/generate-key.mjs   Generator router key dan SQL registrasi
-test/                      Tes Workers untuk gateway dan dashboard
-wrangler.toml              Binding D1, Durable Objects, dan KV (cadangan search)
+```sh
+# Local (Node ≥ 22.12)
+npm ci
+cp .dev.vars.example .dev.vars && chmod 600 .dev.vars   # fill in the secrets
+npx wrangler d1 migrations apply DB --local
+npm run key:generate                                    # then run the printed INSERT
+npm run dev                                             # http://localhost:8787  (admin: /admin)
+
+# Deploy (D1 + KV resources must exist; their IDs live in wrangler.toml)
+npx wrangler d1 migrations apply DB --remote
+npm run deploy -- --secrets-file ~/.config/anyrouter/production.env  # first deploy only, 0600 file outside the repo
+npm run deploy                                                                 # later deploys keep existing secrets
+# → https://anyrouter.<subdomain>.workers.dev/admin
 ```
 
-## Jalankan lokal
+More: [Quick start](#quick-start) · [Deploy](#deploy-to-workers) ·
+[Claude Code / Codex](#connecting-claude-code-and-codex)
 
-Butuh Node.js ≥ 22.12 dan npm. Untuk development di platform yang didukung Wrangler (misalnya Linux/macOS), gunakan Wrangler/Workerd dari dependensi proyek. Android/Termux memerlukan binary Workerd yang kompatibel dengan platform tersebut.
+## Features
+
+- **Protocols**: OpenAI Chat Completions, OpenAI Responses, Anthropic
+  Messages (+ `count_tokens`), Gemini `generateContent` — all translated to
+  one internal routing engine. Embeddings and images pass through to an
+  OpenAI-compatible upstream. Stateless MCP endpoint at `POST /mcp`.
+- **Providers**: built-in `openai`, `anthropic`, `openrouter`, `agentrouter`,
+  `opencode`, `freepi`, `fortytwo`, `megaseek`, `nvidia`, `numes`,
+  `antigravity`, plus per-account custom `openai-compatible` /
+  `anthropic-compatible` providers configured in the dashboard.
+- **Combos**: alias → ordered targets, capability/context filtering, strategies
+  `priority` (default), `round_robin`, `weighted`, `fastest` (TTFB EWMA),
+  `cheapest`.
+- **Resilience**: per-(account, model) circuit breaker, reauth holds,
+  half-open probes, fallback before the first streamed frame commits.
+- **Dashboard**: accounts (encrypted credentials, per-account proxy URL),
+  combos, router keys with per-key model scope, usage logs, Token Saver
+  settings. Changes apply immediately — no redeploy.
+
+## Quick start
 
 ```sh
 npm ci
 cp .dev.vars.example .dev.vars
 chmod 600 .dev.vars
 npx wrangler d1 migrations apply DB --local
-npx wrangler d1 execute DB --local --file examples/seed.sql
+npx wrangler d1 execute DB --local --file examples/seed.sql   # optional example data
 npm run key:generate
 ```
 
-Isi `PROVIDER_API_KEYS` di `.dev.vars`, lalu jalankan perintah `INSERT` yang dicetak oleh generator. Simpan nilai `ar_…` yang dihasilkan di tempat aman; D1 hanya menyimpan hash SHA-256 dari key 256-bit acak. Jangan commit `.dev.vars` atau menyimpan key di seed.
-
-Contoh struktur secret (ganti dengan kredensial asli):
+Fill `PROVIDER_API_KEYS` in `.dev.vars`, then run the `INSERT` the generator
+prints. Keep the generated `ar_…` value somewhere safe — D1 stores only its
+SHA-256 hash (256-bit random key). Never commit `.dev.vars` or put keys in a
+seed file.
 
 ```dotenv
 PROVIDER_API_KEYS='{"openai-primary":"<openai-key>","anthropic-primary":"<anthropic-key>"}'
-# Optional, only for Antigravity accounts (no hardcoded fallback; login fails clearly without it):
+# Optional, only for Antigravity accounts (no hardcoded fallback):
 # ANTIGRAVITY_CLIENT_SECRET='<antigravity-oauth-client-secret>'
-# Optional var: per-router-key request limit per minute (default 300, wrangler.toml [vars]):
+# Optional var: per-router-key requests/minute (default 300, see wrangler.toml):
 # RATE_LIMIT_RPM='300'
 ```
 
-Nilai `secret_ref` di D1 merujuk ke nama properti di objek tersebut. Akun tanpa secret dilewati. Ubah `upstream_model` di [`examples/seed.sql`](examples/seed.sql) sebelum menjalankan seed jika model contoh tidak tersedia di akun Anda. Untuk konfigurasi yang sudah dimasukkan, gunakan `UPDATE` langsung di D1. Operator dapat menonaktifkan alias/akun dengan `enabled = 0`; revoke key dengan mengisi `revoked_at = unixepoch()` atau atur `expires_at` sebagai Unix timestamp detik.
+The `secret_ref` in D1 names a property of that JSON object; accounts without
+a resolvable credential are skipped. Adjust `upstream_model` in
+[`examples/seed.sql`](examples/seed.sql) before seeding if the example models
+don't exist on your accounts. Operators can disable an alias/account with
+`enabled = 0`, revoke a key via `revoked_at = unixepoch()`, or set `expires_at`
+as a Unix-seconds timestamp.
 
 ```sh
 npm run dev
 ```
 
-Gunakan base URL `http://localhost:8787/v1` dan API key router di OpenAI SDK. Contoh dengan `curl` (isi variabel `ROUTER_KEY` dengan key yang didaftarkan):
+Use base URL `http://localhost:8787/v1` with a router key in any OpenAI SDK:
 
 ```sh
 curl http://localhost:8787/v1/models \
@@ -66,22 +89,24 @@ curl http://localhost:8787/v1/models \
 curl -N http://localhost:8787/v1/chat/completions \
   -H "Authorization: Bearer $ROUTER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"router-default","messages":[{"role":"user","content":"Jelaskan D1 dalam satu kalimat."}],"stream":true,"stream_options":{"include_usage":true}}'
+  -d '{"model":"router-default","messages":[{"role":"user","content":"Explain D1 in one sentence."}],"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-## Hubungkan Claude Code dan Codex
+## Connecting Claude Code and Codex
 
-Buat alias dengan target aktif dan gunakan **router key** (`ar_…`), bukan key provider. Contoh di bawah memakai alias `router-default` dari seed.
+Create an alias with an active target and use a **router key** (`ar_…`), never
+a provider key. Examples below use the `router-default` alias from the seed.
 
-**Claude Code** memakai base URL tanpa `/v1`:
+**Claude Code** uses a base URL without `/v1`:
 
 ```sh
 ANTHROPIC_BASE_URL=http://localhost:8787 ANTHROPIC_API_KEY="$ROUTER_KEY" claude --model router-default
 ```
 
-Gunakan satu kredensial router. Jika `ANTHROPIC_AUTH_TOKEN` juga disetel, hapus atau samakan nilainya dengan `ANTHROPIC_API_KEY`.
+Use a single router credential. If `ANTHROPIC_AUTH_TOKEN` is also set, unset
+it or make it equal to `ANTHROPIC_API_KEY`.
 
-**Codex CLI** memakai `/v1/responses`. Tambahkan ke `~/.codex/config.toml`:
+**Codex CLI** uses `/v1/responses`. Add to `~/.codex/config.toml`:
 
 ```toml
 model_provider = "anyrouter"
@@ -94,62 +119,227 @@ env_key = "ROUTER_KEY"
 wire_api = "responses"
 ```
 
-Ekspor `ROUTER_KEY` sebelum menjalankan `codex`. Responses bersifat stateless di router: `store` diabaikan dan riwayat dikirim via `input`, bukan `previous_response_id`.
+Export `ROUTER_KEY` before running `codex`. Responses is stateless here:
+`store` is ignored and history travels via `input`, not `previous_response_id`.
 
-## Perilaku MVP
+## Behavior
 
-- **`GET /v1/models`** menampilkan alias aktif dengan setidaknya satu akun aktif. Jika katalog menyediakan metadata, alias combo menyertakan `context_length` minimum yang diketahui dan `capabilities` (`tools`, `vision`, `reasoning`); nilai yang tidak diketahui tidak ditampilkan. Ini bukan cek kesehatan atau kredensial upstream.
-- **`POST /v1/chat/completions`** mendukung JSON/SSE, satu choice, dan function tool calls. Parameter yang didukung ada di [`src/api/chat-schema.ts`](src/api/chat-schema.ts). Tool non-search **dieksekusi oleh klien**, bukan gateway.
-- **`POST /v1/messages`** menerima format Anthropic (teks, gambar, tool, dan thinking untuk target native yang mendukungnya). Stream native diteruskan tanpa mengubah payload event. **`POST /v1/messages/count_tokens`** memberi estimasi lokal `chars/4` tanpa memanggil provider.
-- **`POST /v1/responses`** menerima input teks atau riwayat message/function dan mengembalikan Responses JSON/SSE dengan usage jika tersedia.
-- **Gemini** — `POST /v1/models/{model}:generateContent`, `:streamGenerateContent?alt=sse` (wajib `alt=sse`), dan `:countTokens` (estimasi lokal `chars/4`), plus `GET /v1beta/models`. Diterjemahkan ke router internal yang sama (teks, gambar inline, function calls/responses, `generationConfig`).
-- **Embeddings & images** — `POST /v1/embeddings` dan `POST /v1/images/generations` diteruskan ke base OpenAI-compatible (built-in atau custom `openai-compatible`) dengan model upstream disubstitusikan; status/body upstream dipertahankan apa adanya, fallback hanya pada 429/5xx.
-- **Scope per-key** — saat membuat router key, isi **Allowed models** (alias pisah koma) atau kolom `allowed_models` di D1 (migrasi `0017`): key terbatas hanya dapat memakai alias tersebut dan daftar `/v1/models` ikut terfilter; di luar scope balasannya `404 model_not_found` seperti model yang tidak dikenal.
-- **Proxy egress** — field **Proxy URL** per akun di dashboard (tersimpan terenkripsi, didahulukan), atau secret opsional `PROVIDER_PROXIES='{"<secret_ref>":"socks5://user:pass@host:port"}'` / var `DEFAULT_PROXY_URL` untuk semua akun. Skema: `http(s)://` (CONNECT), `socks5://`, `trojan://password@host:port?sni=…&allowInsecure=1`. Handshake proxy berjalan plaintext, lalu koneksi di-upgrade ke TLS userspace di dalam tunnel (native `startTls` workerd tidak bisa membungkus socket yang sudah bertukar byte). Dial yang gagal sebelum byte request terkirim jatuh kembali ke `fetch` langsung; tombol Test akun melewati proxy yang sama.
-- **Token Saver** aktif secara default pada Chat Completions, Messages, dan Responses. Hanya hasil tool teks yang diproses: mulai dari 2.048 karakter, maksimum 16.384 karakter untuk dua putaran tool terbaru dan 2.048 untuk yang lebih lama. Hasil error mendapat batas 32.768 karakter tanpa pemotongan per baris; diff hanya dibersihkan dan dideduplikasi. Gambar dan data yang tampak biner tidak diubah. Penanda `[anyrouter: … omitted]` menunjukkan keluaran yang dipotong; jalankan ulang tool dengan rentang lebih kecil untuk mendapatkan bagian tersebut. Atur lewat **Dashboard → Endpoint settings** atau `GET`/`PUT /admin/api/settings/token-saver` (`enabled`, `minSize`, `recentCap`, `oldCap`). Perubahan pengaturan dapat membutuhkan hingga 30 detik untuk berlaku di isolate lain. Kirim `x-anyrouter-no-compress: 1` untuk satu request tanpa kompresi; header `x-anyrouter-saved-tokens` melaporkan estimasi karakter yang dihemat dibagi empat (dibulatkan ke bawah). Statistik harian memakai UTC. Terapkan migrasi `0015_usage_saved_tokens.sql` sebelum menjalankan versi ini.
-- **Combo** menyaring target berdasarkan dukungan tool dan batas konteks yang diketahui. Strategi `priority` (default) mengikuti `model_routes.priority` dan memakai rendezvous hashing hanya saat prioritas sama. Pilihan lain: `round_robin`, `weighted`, `fastest` (TTFB EWMA), dan `cheapest` (model gratis dulu). Atur strategi dan bobot lewat dashboard.
-- **Fallback** melewati target dalam cooldown. Dua kegagalan sementara atau satu `429` membuka circuit breaker per akun dan model; backoff mulai dari 10 detik dan menghormati `Retry-After` yang lebih panjang. `401`/`403` menandai akun perlu autentikasi ulang selama 30 menit; `content-blocked` dan `model_not_found` menahan target masing-masing 12 detik dan 10 menit. Kesalahan input `400`/`413`/`422` langsung dikembalikan tanpa fallback.
-- **Streaming** tidak berganti provider setelah frame pertama; jika gagal, router mengirim frame error tanpa `[DONE]`. Batas waktu 25 detik per target untuk memperoleh respons JSON lengkap atau frame SSE pertama; SSE maksimum 5 menit per target. Batas body request 1 MiB dan respons JSON upstream 8 MiB.
-- **`search`** boleh dihilangkan atau diisi `off`. `auto` dan `native` mengembalikan `400` sampai fase web search.
+- **`GET /v1/models`** lists active aliases with at least one active account.
+  When the catalog provides metadata, combo aliases include the minimum known
+  `context_length` and `capabilities` (`tools`, `vision`, `reasoning`);
+  unknown values are omitted. This is not an upstream health or credential check.
+- **`POST /v1/chat/completions`** supports JSON/SSE, a single choice, and
+  function tool calls. Supported parameters: [`src/api/chat-schema.ts`](src/api/chat-schema.ts).
+  Non-search tools are executed by the **client**, never the gateway.
+- **`POST /v1/messages`** accepts Anthropic format (text, images, tools, and
+  thinking for native targets that support it); native streams are relayed
+  byte-for-byte. **`POST /v1/messages/count_tokens`** is a local `chars/4`
+  estimate — no provider call.
+- **`POST /v1/responses`** accepts text or message/function history and
+  returns Responses JSON/SSE with usage when available.
+- **Gemini** — `POST /v1/models/{model}:generateContent`,
+  `:streamGenerateContent?alt=sse` (`alt=sse` required), and `:countTokens`
+  (local `chars/4` estimate), plus `GET /v1beta/models`. Translated into the
+  same internal router (text, inline images, function calls/responses,
+  `generationConfig`).
+- **Embeddings & images** — `POST /v1/embeddings` and
+  `POST /v1/images/generations` pass through to an OpenAI-compatible base
+  (built-in or custom `openai-compatible`) with the upstream model
+  substituted; upstream status/body are preserved verbatim, fallback only on
+  429/5xx.
+- **Per-key scope** — set **Allowed models** when creating a router key
+  (comma-separated aliases) or the `allowed_models` column in D1 (migration
+  `0017`): a scoped key can only use those aliases and `/v1/models` is
+  filtered accordingly; anything outside scope returns
+  `404 model_not_found`, indistinguishable from an unknown model.
+- **Proxy egress** — per-account **Proxy URL** field in the dashboard (stored
+  encrypted, takes precedence), or the optional `PROVIDER_PROXIES` secret
+  (`{"<secret_ref>":"socks5://user:pass@host:port"}`) / `DEFAULT_PROXY_URL`
+  var for all accounts. Schemes: `http(s)://` (CONNECT), `socks5://`,
+  `trojan://password@host:port?sni=…&allowInsecure=1`. The proxy handshake
+  runs plaintext, then the connection is upgraded to userspace TLS inside the
+  tunnel (workerd's native `startTls` cannot wrap a socket that already
+  exchanged bytes). A dial that fails before any request bytes are sent falls
+  back to direct `fetch`; the dashboard's account Test button goes through
+  the same proxy.
+- **Token Saver** is on by default for Chat Completions, Messages, and
+  Responses. Only text tool results are processed: starting at 2,048
+  characters, up to 16,384 characters for the two most recent tool rounds and
+  2,048 for older ones. Error results get a 32,768-character cap with no
+  per-line trimming; diffs are only cleaned and deduplicated. Images and
+  binary-looking data are untouched. `[anyrouter: … omitted]` marks truncated
+  output — re-run the tool with a smaller range to get the missing part.
+  Configure via **Dashboard → Endpoint settings** or
+  `GET`/`PUT /admin/api/settings/token-saver`
+  (`enabled`, `minSize`, `recentCap`, `oldCap`); changes can take up to 30s
+  to reach other isolates. Send `x-anyrouter-no-compress: 1` to skip
+  compression for one request; the response header `x-anyrouter-saved-tokens`
+  reports estimated saved characters ÷ 4 (floored). Daily stats use UTC.
+  Requires migration `0015_usage_saved_tokens.sql`.
+- **Combos** filter targets by known tool support and context limits.
+  Strategy `priority` (default) follows `model_routes.priority` and uses
+  rendezvous hashing only to break ties. Others: `round_robin`, `weighted`,
+  `fastest` (TTFB EWMA), `cheapest` (free models first). Set strategy and
+  weights in the dashboard.
+- **Fallback** skips targets in cooldown. Two transient failures or one `429`
+  opens the per-(account, model) breaker; backoff starts at 10s and honors a
+  longer `Retry-After`. `401`/`403` marks the account for reauth (30 min);
+  `content-blocked` and `model_not_found` hold the target for 12s and 10 min
+  respectively. Client input errors `400`/`413`/`422` return immediately, no
+  fallback.
+- **Streaming** never switches provider after the first frame; on failure the
+  router emits an error frame without `[DONE]`. Per-target deadlines: 25s to
+  obtain a complete JSON response or the first SSE frame; SSE capped at 5 min
+  per target. Request body cap 1 MiB, upstream JSON response cap 8 MiB.
+- **`search`** may be omitted or `off`. `auto` enables server-side `web_fetch`
+  / `web_search` tools via Firecrawl (needs secret `FIRECRAWL_API_KEY`,
+  non-streaming only, max 3 rounds; without a key → `503`). `native` always
+  returns `400`.
+- **Usage** is written to `usage_logs` (deferred batches): one final row per
+  request with token counts, latency, and estimated cost — prompts are never
+  stored, unknown token/cost values stay `NULL`.
 
-Upstream ditetapkan di adapter dan tidak bisa dipilih sebagai URL oleh klien. Router key tanpa scope dapat memakai semua model di database ini; batasi dengan **Allowed models** bila satu key hanya boleh mengakses subset model. Rate limit klien memakai `RATE_LIMIT_RPM` per router key (default 300/menit). Gunakan HTTPS dan pertimbangkan rate limit Cloudflare sebelum membuka endpoint untuk pihak lain. Saat memakai combo, prompt dapat dikirim ke lebih dari satu provider jika terjadi fallback.
+Upstreams are fixed in the adapters; clients cannot pick a URL. A router key
+without scope can use every model in the database — restrict it with
+**Allowed models** when a key should only reach a subset. Client rate limiting
+is `RATE_LIMIT_RPM` per router key (default 300/min). Use HTTPS and consider
+Cloudflare rate limiting before exposing the endpoint to others. With combos,
+a prompt may be sent to more than one provider if fallback occurs.
 
-## Deploy ke Workers
+## Architecture
 
-1. Login ke akun Cloudflare tujuan dan buat resource jika belum tersedia:
+```text
+admin/                     Svelte 5 dashboard SPA (Vite); built before the Worker
+src/
+  index.ts                 Hono app: auth + rate-limit middleware, /v1/* routes, mounts /mcp and /admin
+  router.ts                Target resolution, capability/context filtering, combo ranking, fallback (the core)
+  storage.ts               D1 reads: router keys, combo targets, model list, legacy secrets
+  catalog.ts               Provider model discovery → KV cache (1h fresh, 7d stale fallback)
+  account-cooldown.ts      Durable Object (SQLite): breaker state, reauth holds, TTFB, round-robin
+  credentials.ts           AES-256-GCM credential encryption, router-key hashing/generation
+  usage.ts                 Deferred batched usage_logs inserts (waitUntil)
+  rate-limit.ts            KV fixed-window limits + admin login lockout
+  firecrawl.ts             /v1/webfetch + server-side search tools
+  mcp.ts                   Stateless MCP JSON-RPC at POST /mcp
+  api/                     Zod schemas, protocol translators, bounded JSON readers, error shapes
+  providers/               Adapters + execution plumbing (timeouts, SSE, redaction)
+  net/                     Proxy egress: userspace TLS, HTTP CONNECT / SOCKS5 / trojan dialers
+  passthrough.ts           Embeddings/images relay over the same transports
+  admin/                   Basic-auth guard + dashboard CRUD API
+migrations/                D1 schema 0001–0018 (no 0016)
+examples/seed.sql          Example provider/combo data; not applied automatically
+scripts/generate-key.mjs   Router-key generator
+test/                      Vitest suite (Cloudflare pool)
+wrangler.toml              Bindings: D1 DB, KV SEARCH_CACHE, Durable Object ACCOUNT_COOLDOWN, Workers Assets
+```
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the detailed design and
+the agent-facing summary in [`AGENTS.md`](AGENTS.md).
+
+## Deploy to Workers
+
+1. Log in to the target Cloudflare account and create the resources if needed:
    ```sh
    npx wrangler login
    npx wrangler d1 create anyrouter
    npx wrangler kv namespace create search-cache
    ```
-2. Isi `database_id` dan ID `SEARCH_CACHE` di [`wrangler.toml`](wrangler.toml) dengan nilai asli. Durable Object dibuat lewat migrasi `v1` ketika deploy. KV belum dipakai oleh MVP.
-3. Terapkan skema ke D1 produksi. Jangan jalankan seed lokal jika akan menggunakan dashboard untuk konfigurasi:
+2. Put the real `database_id` and `SEARCH_CACHE` id in [`wrangler.toml`](wrangler.toml).
+   The Durable Object is created by migration tag `v1` on deploy. KV
+   (`SEARCH_CACHE`) backs the model-catalog cache, per-key rate limits,
+   Firecrawl cache/cooldowns, Antigravity OAuth state, and admin login lockout.
+3. Apply the schema to production D1. Skip the local seed if you'll configure
+   everything from the dashboard:
    ```sh
    npx wrangler d1 migrations apply DB --remote
    ```
-4. Untuk deployment pertama, buat file secret baru dengan izin `0600`, di luar repo. Simpan `ADMIN_CREDENTIALS_KEY` dengan aman; jangan membuat ulang nilainya saat redeploy. Mengganti secret ini tanpa mengenkripsi ulang data membuat kredensial provider lama tidak dapat dibaca.
+4. For the first deploy only, create a secrets file with `0600` permissions,
+   **outside** the repo. Three secrets are required (`wrangler.toml`
+   `[secrets] required`): `PROVIDER_API_KEYS`, `ADMIN_CREDENTIALS_KEY`,
+   `ADMIN_PASSWORD`. Keep `ADMIN_CREDENTIALS_KEY` safe and never regenerate
+   it on redeploy — rotating it without re-encrypting makes stored provider
+   credentials unreadable.
    ```sh
    secrets="$HOME/.config/anyrouter/production.env"
    mkdir -p "$(dirname "$secrets")"
-   (umask 077; set -C; printf 'PROVIDER_API_KEYS={}\nADMIN_CREDENTIALS_KEY=%s\n' "$(openssl rand -base64 32)" > "$secrets")
+   (umask 077; set -C; printf 'PROVIDER_API_KEYS={}\nADMIN_CREDENTIALS_KEY=%s\nADMIN_PASSWORD=%s\n' \
+     "$(openssl rand -base64 32)" "<dashboard-password>" > "$secrets")
    npm run deploy -- --secrets-file "$secrets"
    ```
-   `PROVIDER_API_KEYS={}` cukup jika semua akun akan dibuat dari dashboard. Jangan unggah `.dev.vars` ke produksi. Setelah deployment pertama, `npm run deploy` mempertahankan secret Worker yang ada.
+   `PROVIDER_API_KEYS={}` is enough if every account will be created from the
+   dashboard; `ADMIN_PASSWORD` is the `/admin` login password (without it the
+   dashboard returns `503`). Never upload `.dev.vars` to production. After the
+   first deploy, plain `npm run deploy` preserves the existing Worker secrets.
 
-### Aktifkan dashboard dengan Cloudflare Access
+### Dashboard: HTTP Basic auth
 
-Dashboard dan semua endpoint `/admin` menolak akses sampai validasi JWT dikonfigurasi. Agar login Cloudflare Access tidak mengganggu klien `/v1`, tambahkan [Custom Domain Worker](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/), misalnya `router.example.com`, di zone Cloudflare Anda.
+The `/admin` dashboard is protected by HTTP Basic auth — **not** Cloudflare
+Access (the code no longer validates Access JWTs; `CF_ACCESS_*` vars are
+unused):
 
-1. Di **Zero Trust → Access controls → Applications**, buat satu [aplikasi Self-hosted](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/) dengan dua public hostname/path: `router.example.com/admin` dan `router.example.com/admin/*`. Wildcard tidak mencakup path induk. Buat kebijakan **Allow** hanya untuk email atau grup operator. Jangan tambahkan `/v1/*` dan jangan pakai **Bypass**.
-2. Isi `CF_ACCESS_TEAM_DOMAIN` (misalnya `nama-tim.cloudflareaccess.com`, tanpa `https://`) dan `CF_ACCESS_AUD` (Application Audience Tag dari aplikasi tersebut) di [`wrangler.toml`](wrangler.toml), lalu jalankan `npm run deploy`. Worker memverifikasi signature, issuer, audience, dan masa berlaku JWT. `/v1/*` tetap membutuhkan router key Bearer, bukan JWT Access.
-3. Buka `https://router.example.com/admin` lalu login. Tambahkan akun OpenAI atau Anthropic, buat alias dan susun target berdasarkan prioritas, lalu buat Router Key. Gunakan `https://router.example.com/v1` sebagai base URL klien dan alias combo sebagai `model`.
+- Username: var `ADMIN_USERNAME` (default `admin`).
+- Password: secret `ADMIN_PASSWORD` — required; until it is set, every
+  `/admin` request returns `503 auth_not_configured`. Five failed logins
+  trigger a temporary KV lockout.
+- `/v1/*` is unaffected and still requires a router-key Bearer token (`ar_…`).
 
-Perubahan akun, urutan combo, dan router key langsung tersimpan di D1, tanpa SQL atau deployment ulang. Ganti key provider lewat **Edit**; nilai sebelumnya tidak pernah dikirim kembali ke browser. Jika sebelumnya memakai `PROVIDER_API_KEYS`, key baru dari dashboard akan menggantikan key legacy untuk akun itu. Router key hanya ditampilkan saat dibuat dan hanya hash-nya disimpan. **Revoke** membatalkan akses untuk request berikutnya.
+Open `https://anyrouter.<subdomain>.workers.dev/admin` (or your custom
+domain) and log in. Add a provider account, create an alias/combo with targets
+in priority order, then create a router key. Use `https://<host>/v1` as the
+client base URL and the combo alias as `model`. A custom domain is optional —
+the `workers.dev` URL works out of the box — but consider your own hostname so
+client URLs don't change if the workers.dev subdomain is ever disabled.
 
-Pemeriksaan lokal: `npm run typecheck`, `npm test`, dan `npm run build` (dry run, tidak mengunggah apa pun). Di Termux, gunakan [harness mock tanpa Wrangler](docs/ARCHITECTURE.md#local-harness-stage-3-no-wrangler). Setelah mengubah binding Wrangler, jalankan `npm run types` untuk memperbarui `worker-configuration.d.ts`.
+Account, combo-order, and router-key changes are written to D1 immediately —
+no SQL, no redeploy. Provider keys are edited via **Edit**; the previous value
+is never sent back to the browser. A key created in the dashboard supersedes
+the legacy `PROVIDER_API_KEYS` entry for that account. Router keys are shown
+once at creation; only their hash is stored. **Revoke** cuts access on the
+next request.
 
-## Tahap berikutnya
+## Configuration
 
-1. **Web search:** `auto` memilih search native jika target mendukungnya; jika tidak, gateway menambahkan dan menjalankan hanya tool `web_search` lewat Brave/Tavily, maksimum tiga putaran. `native` hanya memakai target yang mendukung search native. KV menyimpan cache hasil dengan TTL.
-2. **Usage log:** tulis satu baris final per `X-Request-Id` setelah JSON selesai, SSE selesai, atau stream berhenti. Catat token, latency, dan estimasi biaya tanpa menyimpan prompt; token/biaya yang tidak diketahui tetap `NULL`. Tabel sudah ada, tetapi penulisan dan perhitungan biaya belum dibuat.
-3. **Provider tambahan dan tampilan usage:** tambah adapter Gemini/OpenRouter dan tampilkan metrik per request di dashboard.
+| Required secret | Purpose |
+|---|---|
+| `PROVIDER_API_KEYS` | Legacy JSON map `secret_ref → provider key`. `{}` is fine if all credentials are entered in the dashboard. |
+| `ADMIN_CREDENTIALS_KEY` | 32 random bytes, base64. AES-256-GCM key for stored provider credentials. Treat as permanent. |
+| `ADMIN_PASSWORD` | `/admin` Basic-auth password. |
+
+| Optional secret | Purpose |
+|---|---|
+| `ANTIGRAVITY_CLIENT_SECRET` | Only needed to add/refresh Antigravity accounts. |
+| `FIRECRAWL_API_KEY` | Comma-separated Firecrawl keys; enables `search=auto` and `/v1/webfetch`. |
+| `PROVIDER_PROXIES` | JSON map `secret_ref → proxy URL` for per-account egress. |
+
+| Var (`wrangler.toml`) | Default | Purpose |
+|---|---|---|
+| `ADMIN_USERNAME` | `admin` | `/admin` username |
+| `RATE_LIMIT_RPM` | `300` | Per-router-key requests/minute |
+| `CORS_ALLOWED_ORIGINS` | `*` | Browser origins allowed on `/v1/*` |
+| `SSE_KEEP_ALIVE_MS` | `15000` | Streaming keep-alive comment interval |
+| `LARGE_REQ_SLOTS` | `2` | Concurrent large (≥256 KB) POSTs admitted per isolate |
+| `DEFAULT_PROXY_URL` | _(empty)_ | Fallback proxy for all provider egress |
+
+## Development
+
+```sh
+npm run typecheck    # worker + admin TypeScript
+npm run admin:build  # build the dashboard into admin/dist (required before dev/deploy/test)
+npm test             # Vitest (Cloudflare pool)
+npm run build        # dry-run deploy — uploads nothing
+npm run types        # regenerate worker-configuration.d.ts after binding/var/secret changes
+```
+
+Notes:
+
+- `npm test` builds the admin first, so Svelte build failures surface as test
+  failures.
+- The Vitest suite needs a platform where workerd runs (Linux/macOS/CI). On
+  Android/Termux, workerd has no binary (`Unsupported platform: android arm64`)
+  and both `npm test` and `wrangler dev` fail to start; remote-only commands
+  (`deploy`, `d1 … --remote`, `whoami`) still work if you patch the local
+  workerd shim in `node_modules/{miniflare,wrangler}/node_modules/workerd/lib/main.js`
+  to fall back to a no-op binary instead of throwing. The patch is wiped by
+  `npm ci`. For local logic testing on Termux/Windows, use the no-Wrangler
+  Node harness described in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+- There is no CI, lint, or formatter configured — don't invent commands for them.
