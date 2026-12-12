@@ -21,7 +21,23 @@ export function anthropicErrorResponse(status: number, _code: string, message: s
   return Response.json(anthropicErrorBody(status, message), { status, headers: options.headers });
 }
 
+const GEMINI_STATUS: Record<number, string> = {
+  400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND",
+  413: "INVALID_ARGUMENT", 429: "RESOURCE_EXHAUSTED", 499: "CANCELLED", 500: "INTERNAL",
+  502: "UNAVAILABLE", 503: "UNAVAILABLE", 504: "DEADLINE_EXCEEDED",
+};
+
+export function geminiErrorBody(status: number, message: string) {
+  return { error: { code: status, message, status: GEMINI_STATUS[status] ?? (status >= 500 ? "INTERNAL" : "INVALID_ARGUMENT") } };
+}
+
+export function geminiErrorResponse(status: number, _code: string, message: string, options: ErrorOptions = {}): Response {
+  return Response.json(geminiErrorBody(status, message), { status, headers: options.headers });
+}
+
 export function errorForPath(path: string) {
   const endpoint = path.endsWith("/") ? path.slice(0, -1) : path;
-  return endpoint === "/v1/messages" || endpoint === "/v1/messages/count_tokens" ? anthropicErrorResponse : errorResponse;
+  if (endpoint === "/v1/messages" || endpoint === "/v1/messages/count_tokens") return anthropicErrorResponse;
+  if (endpoint.startsWith("/v1beta/") || endpoint.startsWith("/v1/models/")) return geminiErrorResponse;
+  return errorResponse;
 }

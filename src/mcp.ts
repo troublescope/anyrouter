@@ -12,7 +12,7 @@ import { findRouterKey, listModels } from "./storage";
  * Anyrouter model as tools. No server-side sessions: initialize completes
  * in-line and notifications are accepted silently (202).
  */
-export const mcp = new Hono<{ Bindings: Env; Variables: { routerKeyId: string | null; routerHop: RouterHop } }>();
+export const mcp = new Hono<{ Bindings: Env; Variables: { routerKeyId: string | null; routerKeyScope: string[] | null; routerHop: RouterHop } }>();
 
 const MAX_MCP_BYTES = 1024 * 1024;
 const PROTOCOL_VERSION = "2025-03-26";
@@ -112,7 +112,8 @@ async function handleToolCall(env: Env, meta: RouteChatMeta, name: string, args:
   switch (name) {
     case "list_models": {
       const models = await listModels(env, meta.routerHop);
-      return toolText(models.map((m) => m.id).join("\n") || "(no models configured)");
+      const visible = meta.allowedModels ? models.filter((m) => meta.allowedModels!.includes(m.id)) : models;
+      return toolText(visible.map((m) => m.id).join("\n") || "(no models configured)");
     }
     case "list_providers": {
       const { results } = await env.DB.prepare(
@@ -131,16 +132,17 @@ async function handleToolCall(env: Env, meta: RouteChatMeta, name: string, args:
 
 mcp.use("*", guardRouterHop);
 mcp.use("*", async (c, next) => {
-  const keyId = await findRouterKey(c.env.DB, c.req.header("Authorization"), c.req.header("x-api-key"));
-  if (!keyId) {
+  const key = await findRouterKey(c.env.DB, c.req.header("Authorization"), c.req.header("x-api-key"));
+  if (!key) {
     return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Missing or invalid router API key" } }, 401, {
       "WWW-Authenticate": 'Bearer realm="anyrouter"',
     });
   }
-  c.set("routerKeyId", keyId);
+  c.set("routerKeyId", key.id);
+  c.set("routerKeyScope", key.allowedModels);
   const verdict = await checkFixedWindow(
     c.env.SEARCH_CACHE,
-    `apikey:${keyId}`,
+    `apikey:${key.id}`,
     apiKeyRateLimitPerMinute(c.env),
   );
   if (!verdict.allowed) {
@@ -194,7 +196,7 @@ mcp.post("/", async (c) => {
         ? params.arguments
         : {}) as Record<string, unknown>;
       const result = await handleToolCall(c.env, {
-        routerKeyId: c.var.routerKeyId, routerHop: c.var.routerHop,
+        routerKeyId: c.var.routerKeyId, allowedModels: c.var.routerKeyScope, routerHop: c.var.routerHop,
         waitUntil: (promise) => { try { c.executionCtx.waitUntil(promise); } catch {} },
       }, name, args, c.req.raw.signal);
       return c.json(rpcResult(id, result));

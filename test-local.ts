@@ -3,6 +3,7 @@
  *
  *   ./node_modules/.bin/esbuild test-local.ts --bundle --platform=node \
  *     --format=esm --alias:cloudflare:workers=./cloudflare-stub.ts \
+ *     --alias:cloudflare:sockets=./cloudflare-sockets-stub.ts \
  *     --outfile=./.local-test.mjs && node ./.local-test.mjs
  * (/tmp is not writable on Termux; delete .local-test.mjs afterwards.)
  *
@@ -1731,6 +1732,84 @@ await scenario("Token Saver: sample coding-agent transcript savings", async () =
   const after = forwarded.reduce((sum: number, { content }: { content: string }) => sum + content.length, 0);
   assert(savedTokens(res) === Math.floor((before - after) / 4) && before - after > 0, "sample savings must agree with actual upstream payload");
   realLog(`  Token Saver sample (git diff, grep, ls, npm install): ${before} → ${after} chars (${before - after} saved; ~${savedTokens(res)} tokens)`);
+});
+
+await scenario("gemini: generateContent, alt=sse streaming, and countTokens ride the shared router", async () => {
+  const res = await postProtocol("/v1beta/models/openai-only:generateContent", {
+    contents: [{ role: "user", parts: [{ text: "Hello" }] }],
+    generationConfig: { maxOutputTokens: 64 },
+  });
+  const body = await res.json();
+  assert(res.status === 200, `gemini generateContent: expected 200, got ${res.status} ${JSON.stringify(body)}`);
+  assert(body.candidates?.[0]?.content?.parts?.[0]?.text === "mock hello", "gemini completion text mismatch");
+  assert(body.candidates?.[0]?.finishReason === "STOP", "gemini finishReason mismatch");
+  assert(body.usageMetadata?.totalTokenCount === 18, "gemini usageMetadata mismatch");
+  assert(body.modelVersion === "openai-only", "gemini modelVersion must be the client alias");
+
+  const count = await postProtocol("/v1beta/models/openai-only:countTokens", {
+    contents: [{ parts: [{ text: "hello world" }] }],
+  });
+  const countBody = await count.json();
+  assert(count.status === 200 && countBody.totalTokens === 3, `countTokens estimate mismatch: ${JSON.stringify(countBody)}`);
+
+  const streamed = await postProtocol("/v1/models/openai-only:streamGenerateContent?alt=sse", {
+    contents: [{ parts: [{ text: "Hello" }] }],
+  });
+  assert(streamed.status === 200, `gemini stream: expected 200, got ${streamed.status}`);
+  const frames = (await streamed.text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+  const text = frames.flatMap((f) => f.candidates?.[0]?.content?.parts ?? []).filter((p) => p.text).map((p) => p.text).join("");
+  assert(text === "mock hello", `gemini stream text mismatch: ${text}`);
+  assert(frames.at(-1)?.candidates?.[0]?.finishReason === "STOP", "gemini stream final frame must carry finishReason");
+  assert(frames.at(-1)?.usageMetadata?.totalTokenCount === 18, "gemini stream final frame must carry usageMetadata");
+
+  const noAlt = await postProtocol("/v1/models/openai-only:streamGenerateContent", { contents: [{ parts: [{ text: "hi" }] }] });
+  assert(noAlt.status === 400, "streamGenerateContent without alt=sse must be rejected");
+  await noAlt.text();
+});
+
+await scenario("router key scope: allowed_models gates chat, models list, and passthrough; unset means unrestricted", async () => {
+  const scopedToken = `ar_${"02".repeat(32)}`;
+  const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(scopedToken)))]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+  ctx.sqlite.prepare("INSERT INTO router_keys (id, label, key_hash, allowed_models) VALUES ('scoped', 'scoped', ?, '[\"openai-only\"]')")
+    .run(hash);
+  const scopedHeaders = { Authorization: `Bearer ${scopedToken}`, "Content-Type": "application/json" };
+  try {
+    const allowed = await postProtocol("/v1/chat/completions", { model: "openai-only", messages: [{ role: "user", content: "Hello" }] }, scopedHeaders);
+    assert(allowed.status === 200, `scoped key must reach allowed model, got ${allowed.status}`);
+    await allowed.text();
+
+    const denied = await postProtocol("/v1/chat/completions", { model: "combo", messages: [{ role: "user", content: "Hello" }] }, scopedHeaders);
+    const deniedBody = await denied.json();
+    assert(denied.status === 404 && deniedBody.error?.code === "model_not_found", `scoped-out model must 404 as unknown, got ${denied.status} ${JSON.stringify(deniedBody)}`);
+
+    const modelsRes = await ctx.fetch("/v1/models", { headers: scopedHeaders });
+    const modelsBody = await modelsRes.json();
+    const ids = (modelsBody.data ?? []).map((m: { id: string }) => m.id);
+    assert(ids.length === 1 && ids[0] === "openai-only", `models list must be scope-filtered: ${ids.join(",")}`);
+
+    const deniedPassthrough = await postProtocol("/v1/embeddings", { model: "combo", input: "hi" }, scopedHeaders);
+    assert(deniedPassthrough.status === 404, "scoped passthrough must 404");
+    await deniedPassthrough.text();
+  } finally {
+    ctx.sqlite.prepare("DELETE FROM router_keys WHERE id = 'scoped'").run();
+  }
+});
+
+await scenario("passthrough: embeddings and image generations relay upstream model, status, and body", async () => {
+  const before = mockProvider.calls.length;
+  const emb = await postProtocol("/v1/embeddings", { model: "openai-only", input: "hello" });
+  assert(emb.status === 200, `embeddings: expected 200, got ${emb.status}`);
+  await emb.text();
+  const embCall = mockProvider.calls.slice(before).find((c) => c.url.includes("/embeddings"));
+  assert(embCall?.url.endsWith("api.openai.com/v1/embeddings"), `embeddings must hit the OpenAI embeddings path: ${embCall?.url}`);
+  assert(embCall.body.model === "upstream-openai", "embeddings must substitute the upstream model");
+
+  const img = await postProtocol("/v1/images/generations", { model: "openai-only", prompt: "a cat" });
+  assert(img.status === 200, `images: expected 200, got ${img.status}`);
+  await img.text();
+  const imgCall = mockProvider.calls.slice(before).find((c) => c.url.includes("/images/generations"));
+  assert(imgCall?.body.model === "upstream-openai" && imgCall.body.prompt === "a cat", "images must substitute model and keep the client body");
 });
 
 const failed = results.filter((r) => !r.ok);

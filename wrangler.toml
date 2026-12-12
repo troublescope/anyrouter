@@ -16,12 +16,18 @@ CORS_ALLOWED_ORIGINS = "*"
 SSE_KEEP_ALIVE_MS = "15000"
 # Concurrent large (>=256KB) POSTs admitted per isolate; excess gets 503 server_busy.
 LARGE_REQ_SLOTS = "2"
+# Optional default proxy for provider egress when PROVIDER_PROXIES has no
+# entry for an account's secret_ref: http(s)://, socks5://, or trojan:// URL.
+DEFAULT_PROXY_URL = ""
 
 [secrets]
 required = ["PROVIDER_API_KEYS", "ADMIN_CREDENTIALS_KEY", "ADMIN_PASSWORD"]
 # Optional secret (not required above): ANTIGRAVITY_CLIENT_SECRET — needed only
 # to add/refresh Antigravity accounts. Set with:
 #   wrangler secret put ANTIGRAVITY_CLIENT_SECRET
+# Optional secret: PROVIDER_PROXIES — JSON map {"<secret_ref>":"socks5://…"}
+# routing that account's provider egress through the given proxy. Set with:
+#   wrangler secret put PROVIDER_PROXIES
 # There is no hardcoded fallback; Antigravity login fails clearly without it.
 
 [assets]

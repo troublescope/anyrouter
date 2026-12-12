@@ -9,3 +9,8 @@ ADMIN_PASSWORD=''
 # ANTIGRAVITY_CLIENT_SECRET=''
 # Optional: per-router-key requests/minute (default in code: 300).
 # RATE_LIMIT_RPM='300'
+# Optional: per-account provider egress proxies, keyed by secret_ref.
+# Schemes: http(s):// (CONNECT), socks5://, trojan://password@host:port?sni=…
+# PROVIDER_PROXIES='{"openai-primary":"socks5://user:pass@127.0.0.1:1080"}'
+# Optional: fallback proxy for accounts without an entry above.
+# DEFAULT_PROXY_URL='http://127.0.0.1:3128'

@@ -9,6 +9,9 @@ import { attachCachedMetadata, findAutoTargets, findPrefixedTargets } from "./ca
 import { decryptCredential, sha256Hex } from "./credentials";
 import { FIRECRAWL_TOOLS, runFirecrawlTool } from "./firecrawl";
 import type { FirecrawlEnv } from "./firecrawl";
+import { createFailoverProxyTransport } from "./net/proxy";
+import { proxyLabel, readProxyConfig, resolveProxy, type ProxyConfig } from "./net/proxy-config";
+import { cloudflareSocketDial } from "./net/socket-dial";
 import { adapters } from "./providers";
 import { customProviderAdapter, decryptCustomHeaders, readCustomProvider } from "./providers/custom";
 import { executeProvider } from "./providers/execute";
@@ -170,6 +173,8 @@ async function runSearchLoop(
 
 export interface RouteChatMeta {
   routerKeyId?: string | null;
+  /** null/undefined = unrestricted; array = only these client-visible models. */
+  allowedModels?: string[] | null;
   routerHop?: RouterHop;
   output?: ChatOutput;
   nativeMessages?: NativeMessagesRequest;
@@ -239,6 +244,10 @@ export async function routeChat(
     }, meta.waitUntil);
   };
 
+  if (meta.allowedModels && !meta.allowedModels.includes(input.model)) {
+    record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 404, errorCode: "model_not_found" });
+    return errorResponse(404, "model_not_found", "Unknown model alias", { param: "model" });
+  }
   const combo = await findTargets(env.DB, input.model);
   const strategy = combo?.strategy ?? "priority";
   const targets = combo?.targets ?? await findPrefixedTargets(env.DB, input.model)
@@ -270,6 +279,23 @@ export async function routeChat(
   } catch {
     console.error(JSON.stringify({ message: "invalid_provider_keys_configuration", request_id: requestId }));
   }
+  let proxies: ReturnType<typeof readProxyConfig> | null = null;
+  try {
+    proxies = readProxyConfig(env);
+  } catch {
+    console.error(JSON.stringify({ message: "invalid_proxy_configuration", request_id: requestId }));
+  }
+  // A dial that fails before any request bytes are sent (proxy unreachable,
+  // handshake/TLS failure) falls back to direct fetch so a broken proxy
+  // entry degrades to the pre-proxy behavior instead of failing requests;
+  // failures after that point surface as upstream errors and fail over.
+  const transportFor = (proxy: ProxyConfig | null) => proxy
+    ? createFailoverProxyTransport(proxy, cloudflareSocketDial, (stage) => {
+      console.warn(JSON.stringify({
+        message: "proxy_dial_failed_fallback_direct", request_id: requestId, proxy: proxyLabel(proxy), stage,
+      }));
+    })
+    : undefined;
   if (signal.aborted) return clientDisconnected();
   const configured = capable.filter((target) => target.credential || (!isCustomProviderType(target.provider) && keys.has(target.secret_ref)));
   const health = routingHealth(env, meta.waitUntil);
@@ -378,8 +404,10 @@ export async function routeChat(
         routerHop: meta.routerHop, nativeMessages: adapter.nativeMessages ? meta.nativeMessages : undefined,
         supportsReasoning: target.metadata?.supportsReasoning,
       };
+      const transport = transportFor(resolveProxy(proxies, target.secret_ref));
       if (input.stream) {
         return withSavedHeader(await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, {
+          transport,
           output: meta.output,
           onTtfb,
           stream: {
@@ -404,9 +432,9 @@ export async function routeChat(
         ? await runSearchLoop(env as FirecrawlEnv, providerInput, new Set(searchTools.map((tool) => tool.function.name)), signal, (current) => {
           const tokens = current === providerInput ? promptTokens : promptRequirements(current).promptTokens;
           if (!fitsContext(target, current, tokens)) throw new UpstreamError(400, null, "context_length_exceeded");
-          return executeProvider(adapter, limitCall({ ...call, input: current }, target, tokens), apiKey, signal, { onTtfb, onUsage });
+          return executeProvider(adapter, limitCall({ ...call, input: current }, target, tokens), apiKey, signal, { transport, onTtfb, onUsage });
         })
-        : await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { output: meta.output, onTtfb, onUsage });
+        : await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { transport, output: meta.output, onTtfb, onUsage });
       success();
       record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model) });
       return withSavedHeader(response);

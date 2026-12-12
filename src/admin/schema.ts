@@ -56,7 +56,10 @@ const routes = z.array(z.strictObject({
 
 export const updateComboSchema = z.strictObject({ enabled: z.boolean(), strategy: z.enum(COMBO_STRATEGIES).optional(), routes });
 export const createComboSchema = updateComboSchema.extend({ id: alias });
-export const createKeySchema = z.strictObject({ label, expiresInDays: z.int().min(1).max(3650).optional() });
+export const createKeySchema = z.strictObject({
+  label, expiresInDays: z.int().min(1).max(3650).optional(),
+  allowedModels: z.array(z.string().trim().min(1).max(200)).max(256).optional(),
+});
 export const freepiPollSchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   pollSecret: z.string().min(1).max(256).optional(),

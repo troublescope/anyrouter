@@ -3,7 +3,9 @@
 OpenAI-compatible AI gateway on **Cloudflare Workers + Hono + TypeScript**, with a
 **Svelte 5 + Vite** admin SPA. It routes one client-visible model alias ("combo")
 to one or more upstream provider accounts, with fallback, circuit breakers, and
-protocol translation (OpenAI Chat, OpenAI Responses, Anthropic Messages).
+protocol translation (OpenAI Chat, OpenAI Responses, Anthropic Messages,
+Gemini generateContent), embeddings/images passthrough, and per-account
+proxy egress with userspace TLS (src/net/).
 `docs/ARCHITECTURE.md` is the detailed design doc; this file is the operational
 summary. **Code wins over docs** — `README.md` is partly stale (it says "React
 admin", "Cloudflare Access", "usage not written yet"; the code is Svelte,
@@ -51,7 +53,7 @@ build/typecheck never sees them. `admin/dist` must exist first.
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/anyrouter-routing.XXXXXX")
   trap 'rm -f "$scratch/test-local.mjs"; rmdir "$scratch"' EXIT
   ./node_modules/.bin/esbuild test-local.ts --bundle --platform=node --format=esm \
-    --alias:cloudflare:workers=./cloudflare-stub.ts --outfile="$scratch/test-local.mjs"
+    --alias:cloudflare:workers=./cloudflare-stub.ts --alias:cloudflare:sockets=./cloudflare-sockets-stub.ts --outfile="$scratch/test-local.mjs"
   node "$scratch/test-local.mjs"
 )
 ```
@@ -93,15 +95,26 @@ src/api/                chat-schema (Zod), messages-input/output, responses (tra
                         to the internal ChatRequest), errors (OpenAI vs Anthropic shapes),
                         json (bounded readers), hop (loop guard), chat-output.
 src/providers/          Adapters + execute.ts (fetch/timeouts/SSE plumbing) + sse.ts.
+src/net/                Proxy egress stack ported from Floway: duplex/SocketDial
+                        contracts, userspace TLS (workerd startTls cannot wrap
+                        post-handshake sockets), HTTP/1.1-over-stream, CF dialer
+                        (cloudflare:sockets) + Node dialer for the harness, and
+                        HTTP CONNECT / SOCKS5 / trojan dialers. Configured per
+                        account via the PROVIDER_PROXIES secret (secret_ref →
+                        proxy URL) or DEFAULT_PROXY_URL; executeProvider takes a
+                        transport and falls back to direct fetch when a dial
+                        fails before any bytes are sent. src/passthrough.ts
+                        relays embeddings/images through the same transports.
 src/admin/              access.ts (Basic auth), routes.ts (CRUD API, ~750 lines),
                         store.ts (GET /api/config aggregate), schema.ts (Zod),
                         contracts.ts (types shared with the SPA).
 admin/src/              Svelte 5 SPA: App.svelte + one component per page/modal,
                         api.ts (typed fetch wrapper), cache.ts, auto-combo*.ts.
-migrations/             D1 schema 0001-0014. 0011 made provider_accounts.provider
+migrations/             D1 schema 0001-0017. 0011 made provider_accounts.provider
                         free-form text — new built-in providers need NO migration.
 test/                   Vitest (Cloudflare pool): gateway, admin, custom-providers,
-                        freepi, rate-limit, redact.
+                        freepi, rate-limit, redact, ported-features (proxy
+                        config, key scope, Gemini translation).
 skills/, src/skills/    Agent skill docs; webfetch skill is also served at
                         GET /skills/anyrouter-webfetch/SKILL.md.
 ```
@@ -112,9 +125,10 @@ Durable Object `ACCOUNT_COOLDOWN` (SQLite class, migration tag `v1`);
 Workers Assets `ADMIN_ASSETS` serving `./admin/dist` with `run_worker_first` so
 Basic auth always runs before static files. Required secrets:
 `PROVIDER_API_KEYS`, `ADMIN_CREDENTIALS_KEY`, `ADMIN_PASSWORD`. Optional:
-`ANTIGRAVITY_CLIENT_SECRET`, `FIRECRAWL_API_KEY` (comma list). Vars:
+`ANTIGRAVITY_CLIENT_SECRET`, `FIRECRAWL_API_KEY` (comma list),
+`PROVIDER_PROXIES` (JSON map secret_ref → proxy URL). Vars:
 `ADMIN_USERNAME` (default `admin`), `RATE_LIMIT_RPM`, `CORS_ALLOWED_ORIGINS`,
-`SSE_KEEP_ALIVE_MS`.
+`SSE_KEEP_ALIVE_MS`, `DEFAULT_PROXY_URL`.
 
 ## How a chat request flows
 

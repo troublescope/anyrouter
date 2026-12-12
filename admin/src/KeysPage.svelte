@@ -24,6 +24,7 @@
   let panel = $state<Panel | null>(null);
   let label = $state("");
   let expiresInDays = $state("");
+  let allowedModelsInput = $state("");
   let busy = $state(false);
   let error = $state("");
   let copiedSecret = $state(false);
@@ -57,12 +58,19 @@
       return;
     }
 
+    const allowedModels = [...new Set(allowedModelsInput.split(",").map((s) => s.trim()).filter(Boolean))];
+    if (allowedModels.length > 256) {
+      error = m.keys_create_failed();
+      return;
+    }
+
     busy = true;
     error = "";
     try {
       const created = await createKey({
         label: trimmed,
         ...(days !== undefined ? { expiresInDays: days } : {}),
+        ...(allowedModels.length ? { allowedModels } : {}),
       });
       copiedSecret = false;
       panel = { type: "issued", created };
@@ -102,6 +110,7 @@
       onclick={() => {
         label = "";
         expiresInDays = "";
+        allowedModelsInput = "";
         error = "";
         panel = { type: "create" };
       }}
@@ -125,6 +134,9 @@
               <span class="meta-divider"></span>
               {k.expiresAt ? m.keys_expires_on({ date: formatDate(k.expiresAt) }) : m.keys_no_expiration()}
             </p>
+            {#if k.allowedModels}
+              <p class="mono">{m.keys_scope_restricted({ count: k.allowedModels.length, models: k.allowedModels.join(", ") })}</p>
+            {/if}
           </div>
           <span class={`badge ${!isRevoked(k) && status === m.keys_status_active() ? "active" : "warn"}`}>{status}</span>
           <div class="row-actions">
@@ -158,6 +170,10 @@
       <div class="field">
         <label for="key-label">{m.keys_label()}</label>
         <input id="key-label" type="text" bind:value={label} placeholder={m.keys_label_placeholder()} required />
+      </div>
+      <div class="field">
+        <label for="key-scope">{m.keys_scope_label()}</label>
+        <input id="key-scope" type="text" bind:value={allowedModelsInput} placeholder={m.keys_scope_placeholder()} />
       </div>
       <div class="field">
         <label for="key-exp">{m.keys_exp_label()}</label>

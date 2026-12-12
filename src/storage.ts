@@ -26,9 +26,27 @@ type RouteRow = { [Key in keyof Omit<RouteTarget, "credential" | "metadata">]: R
 
 const keyEncoder = new TextEncoder();
 
+export interface RouterKeyIdentity {
+  id: string;
+  /** null = unrestricted; array = client-visible model ids this key may use. */
+  allowedModels: string[] | null;
+}
+
+/** Parse the stored scope JSON; a corrupt value denies everything (fail closed). */
+export function parseAllowedModels(raw: string | null): string[] | null {
+  if (raw === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === "string");
+  } catch {
+    return [];
+  }
+}
+
 export async function findRouterKey(
   db: D1Database, authorization: string | undefined, apiKey?: string,
-): Promise<string | null> {
+): Promise<RouterKeyIdentity | null> {
   const bearer = authorization?.match(/^Bearer +(ar_[0-9a-f]{64})$/i)?.[1];
   const headerKey = apiKey?.match(/^(ar_[0-9a-f]{64})$/i)?.[1];
   if ((authorization !== undefined && !bearer) || (apiKey !== undefined && !headerKey)) return null;
@@ -37,9 +55,11 @@ export async function findRouterKey(
   const token = bearer ?? headerKey;
   if (!token) return null;
   const hash = await hashRouterKey(token);
-  return db.prepare(`SELECT id FROM router_keys
+  const row = await db.prepare(`SELECT id, allowed_models FROM router_keys
     WHERE key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > unixepoch())`)
-    .bind(hash).first<string>("id");
+    .bind(hash).first<{ id: string; allowed_models: string | null }>();
+  if (!row) return null;
+  return { id: row.id, allowedModels: parseAllowedModels(row.allowed_models) };
 }
 
 export async function listModels(env: Env, routerHop?: RouterHop) {

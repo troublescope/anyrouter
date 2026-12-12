@@ -19,6 +19,8 @@
     "key:generate": "node scripts/generate-key.mjs"
   },
   "dependencies": {
+    "@noble/hashes": "^1.8.2",
+    "@reclaimprotocol/tls": "^0.1.5",
     "eventsource-parser": "4.1.3",
     "hono": "4.13.23",
     "jose": "6.3.0",

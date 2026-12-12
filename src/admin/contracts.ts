@@ -60,6 +60,8 @@ export interface RouterKey {
   createdAt: number;
   expiresAt: number | null;
   revokedAt: number | null;
+  /** null = every model; array = only these client-visible model ids. */
+  allowedModels: string[] | null;
 }
 
 export const TOKEN_SAVER_LIMITS = {

@@ -1,16 +1,19 @@
-import { Hono, type Context } from "hono";
-import type { ZodType } from "zod";
+import { Hono, type Context, type Next } from "hono";
+import { z, type ZodType } from "zod";
 import { cors } from "hono/cors";
 import { protectAdmin } from "./admin/access";
 import { admin } from "./admin/routes";
 import { chatSchema } from "./api/chat-schema";
-import { anthropicErrorResponse, errorForPath, errorResponse } from "./api/errors";
+import { anthropicErrorResponse, errorForPath, errorResponse, geminiErrorResponse } from "./api/errors";
+import { estimateGeminiTokens, geminiSchema, geminiToChat } from "./api/gemini-input";
+import { geminiOutput } from "./api/gemini-output";
 import { countTokensSchema, estimateInputTokens, messagesSchema, messagesToChat, nativeMessagesRequest } from "./api/messages-input";
 import { messagesOutput } from "./api/messages-output";
 import { responsesSchema, responsesToChat, responsesOutput } from "./api/responses";
 import { guardRouterHop, type RouterHop } from "./api/hop";
 import { BodyLimitError, readJson } from "./api/json";
 import { FirecrawlError, firecrawlFetch, hasFirecrawlKey, webfetchSchema } from "./firecrawl";
+import { routePassthrough } from "./passthrough";
 import { acquireLargeSlot, holdUntilStreamEnds, isLargeRequest, releaseLargeSlot, requestSizeBucket } from "./large-request";
 import { renderWebFetchSkill } from "./skills/webfetch";
 import type { FirecrawlEnv } from "./firecrawl";
@@ -23,12 +26,13 @@ import { bumpCounter, bumpSizeBucket } from "./usage";
 export { AccountCooldown } from "./account-cooldown";
 
 const MAX_CHAT_BYTES = 1024 * 1024;
-type GatewayEnv = { Bindings: Env; Variables: { requestId: string; routerKeyId: string | null; routerHop: RouterHop } };
+type GatewayEnv = { Bindings: Env; Variables: { requestId: string; routerKeyId: string | null; routerKeyScope: string[] | null; routerHop: RouterHop } };
 const app = new Hono<GatewayEnv>();
 
 function routingMeta(c: Context<GatewayEnv>): RouteChatMeta {
   return {
     routerKeyId: c.var.routerKeyId ?? null,
+    allowedModels: c.var.routerKeyScope ?? null,
     routerHop: c.var.routerHop,
     noCompress: c.req.header("x-anyrouter-no-compress") === "1",
     waitUntil(promise) { try { c.executionCtx.waitUntil(promise); } catch {} },
@@ -57,33 +61,41 @@ app.use("*", async (c, next) => {
   if (!c.res.headers.has("Cache-Control")) c.header("Cache-Control", "no-store");
 });
 
-app.use("/v1/*", cors({
+const v1Cors = cors({
   origin: (origin, c) => {
     const configured = (c.env as Env).CORS_ALLOWED_ORIGINS?.trim() ?? "*";
     if (configured === "*") return "*";
     return origin && configured.split(",").some((allowed) => allowed.trim() === origin) ? origin : null;
   },
   allowMethods: ["GET", "HEAD", "POST", "OPTIONS"],
-  allowHeaders: ["authorization", "x-api-key", "content-type", "anthropic-version", "anthropic-beta", "x-anyrouter-no-compress"],
+  allowHeaders: ["authorization", "x-api-key", "content-type", "anthropic-version", "anthropic-beta", "x-anyrouter-no-compress", "x-goog-api-key"],
   exposeHeaders: ["x-anyrouter-saved-tokens"],
   maxAge: 600,
-}));
+});
+app.use("/v1/*", v1Cors);
+app.use("/v1beta/*", v1Cors);
 app.use("/v1/*", guardRouterHop);
+app.use("/v1beta/*", guardRouterHop);
 
-app.use("/v1/*", async (c, next) => {
-  const keyId = await findRouterKey(c.env.DB, c.req.header("Authorization"), c.req.header("x-api-key"));
-  if (!keyId) {
+const v1Auth = async (c: Context<GatewayEnv>, next: Next) => {
+  const key = await findRouterKey(
+    c.env.DB,
+    c.req.header("Authorization"),
+    c.req.header("x-api-key") ?? c.req.header("x-goog-api-key") ?? c.req.query("key"),
+  );
+  if (!key) {
     return errorForPath(c.req.path)(401, "invalid_api_key", "Missing or invalid router API key", {
       headers: { "WWW-Authenticate": 'Bearer realm="anyrouter"' },
     });
   }
-  c.set("routerKeyId", keyId);
+  c.set("routerKeyId", key.id);
+  c.set("routerKeyScope", key.allowedModels);
   if (c.req.method === "POST" && Number(c.req.header("content-length")) > MAX_CHAT_BYTES) {
     return errorForPath(c.req.path)(413, "body_too_large", "Maximum request body is 1 MiB");
   }
   const verdict = await checkFixedWindow(
     c.env.SEARCH_CACHE,
-    `apikey:${keyId}`,
+    `apikey:${key.id}`,
     apiKeyRateLimitPerMinute(c.env),
   );
   if (!verdict.allowed) {
@@ -92,9 +104,11 @@ app.use("/v1/*", async (c, next) => {
     });
   }
   await next();
-});
+};
+app.use("/v1/*", v1Auth);
+app.use("/v1beta/*", v1Auth);
 
-app.use("/v1/*", async (c, next) => {
+const v1LargeSlot = async (c: Context<GatewayEnv>, next: Next) => {
   const request = c.req.raw;
   if (request.method !== "POST") return next();
   bumpSizeBucket(requestSizeBucket(request));
@@ -130,9 +144,15 @@ app.use("/v1/*", async (c, next) => {
   } finally {
     if (!streaming) release();
   }
-});
+};
+app.use("/v1/*", v1LargeSlot);
+app.use("/v1beta/*", v1LargeSlot);
 
-app.get("/v1/models", async (c) => c.json({ object: "list", data: await listModels(c.env, c.var.routerHop) }));
+app.get("/v1/models", async (c) => {
+  const scope = c.var.routerKeyScope;
+  const models = await listModels(c.env, c.var.routerHop);
+  return c.json({ object: "list", data: scope ? models.filter((m) => scope.includes(m.id)) : models });
+});
 
 app.post("/v1/chat/completions", async (c) => {
   let body: unknown;
@@ -184,6 +204,95 @@ app.post("/v1/responses", async (c) => {
   const chat = responsesToChat(input);
   if (!chat.messages.length) return errorResponse(400, "invalid_request", "Provide a message or tool item in input", { param: "input" });
   return routeChat(c.env, chat, c.req.raw.signal, c.var.requestId, { ...routingMeta(c), output: responsesOutput });
+});
+
+// Gemini native surface: /v1/models/{model}:generateContent (+v1beta). The
+// model and action share one path segment, split on the last ":".
+async function handleGemini(c: Context<GatewayEnv>, rawParam: string) {
+  const separator = rawParam.lastIndexOf(":");
+  if (separator <= 0) return geminiErrorResponse(404, "not_found", "Unknown Gemini model action");
+  const model = rawParam.slice(0, separator);
+  const action = rawParam.slice(separator + 1);
+  if (action !== "generateContent" && action !== "streamGenerateContent" && action !== "countTokens") {
+    return geminiErrorResponse(404, "not_found", `Unknown action ${action}`);
+  }
+  const input = await parseCodingRequest(c.req.raw, geminiSchema, geminiErrorResponse);
+  if (input instanceof Response) return input;
+  if (action === "countTokens") return c.json({ totalTokens: estimateGeminiTokens(input) });
+  let chat;
+  try {
+    chat = geminiToChat(input, model);
+  } catch (error) {
+    return geminiErrorResponse(400, "invalid_request", error instanceof Error ? error.message : "Invalid Gemini request");
+  }
+  if (!chat.messages.length) return geminiErrorResponse(400, "invalid_request", "Provide at least one content turn", { param: "contents" });
+  if (action === "streamGenerateContent") {
+    if (c.req.query("alt") !== "sse") {
+      return geminiErrorResponse(400, "invalid_request", "streamGenerateContent requires ?alt=sse on this gateway", { param: "alt" });
+    }
+    chat = { ...chat, stream: true };
+  }
+  return routeChat(c.env, chat, c.req.raw.signal, c.var.requestId, { ...routingMeta(c), output: geminiOutput });
+}
+
+app.post("/v1/models/:modelAction", (c) => handleGemini(c, c.req.param("modelAction")));
+app.post("/v1beta/models/:modelAction", (c) => handleGemini(c, c.req.param("modelAction")));
+
+async function geminiModelList(c: Context<GatewayEnv>) {
+  const scope = c.var.routerKeyScope;
+  const all = await listModels(c.env, c.var.routerHop);
+  const models = scope ? all.filter((m) => scope.includes(m.id)) : all;
+  return c.json({
+    models: models.map((m) => ({
+      name: `models/${m.id}`,
+      displayName: m.id,
+      supportedGenerationMethods: ["generateContent", "streamGenerateContent", "countTokens"],
+    })),
+    nextPageToken: null,
+  });
+}
+
+async function geminiModelInfo(c: Context<GatewayEnv>) {
+  const modelId = (c.req.param("modelId") ?? "").replace(/^models\//, "");
+  const scope = c.var.routerKeyScope;
+  if (scope && !scope.includes(modelId)) return geminiErrorResponse(404, "not_found", `Model ${modelId} not found`);
+  const models = await listModels(c.env, c.var.routerHop);
+  const found = models.find((m) => m.id === modelId);
+  if (!found) return geminiErrorResponse(404, "not_found", `Model ${modelId} not found`);
+  return c.json({
+    name: `models/${found.id}`,
+    displayName: found.id,
+    supportedGenerationMethods: ["generateContent", "streamGenerateContent", "countTokens"],
+  });
+}
+
+app.get("/v1beta/models", geminiModelList);
+app.get("/v1/models/:modelId", geminiModelInfo);
+app.get("/v1beta/models/:modelId", geminiModelInfo);
+
+const embeddingsSchema = z.looseObject({
+  model: z.string().min(1).max(200),
+  input: z.union([z.string(), z.array(z.union([z.string(), z.array(z.int())]))]).optional(),
+});
+const imagesSchema = z.looseObject({
+  model: z.string().min(1).max(200),
+  prompt: z.string().min(1).optional(),
+});
+
+app.post("/v1/embeddings", async (c) => {
+  const input = await parseCodingRequest(c.req.raw, embeddingsSchema, errorResponse);
+  if (input instanceof Response) return input;
+  return routePassthrough(c.env, "embeddings", input.model, input, c.req.raw.signal, c.var.requestId, {
+    ...routingMeta(c), origin: new URL(c.req.url).origin,
+  });
+});
+
+app.post("/v1/images/generations", async (c) => {
+  const input = await parseCodingRequest(c.req.raw, imagesSchema, errorResponse);
+  if (input instanceof Response) return input;
+  return routePassthrough(c.env, "images", input.model, input, c.req.raw.signal, c.var.requestId, {
+    ...routingMeta(c), origin: new URL(c.req.url).origin,
+  });
 });
 
 app.post("/v1/webfetch", async (c) => {

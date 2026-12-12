@@ -1,4 +1,5 @@
 import type { ChatOutput } from "../api/chat-output";
+import type { ProxiedFetchInit } from "../net/proxy";
 import { routedProviderHeaders } from "../api/hop";
 import { readJson, readText } from "../api/json";
 import { redact, redactUpstreamError } from "../redact";
@@ -18,6 +19,8 @@ function upstreamError(error: unknown, signal: AbortSignal): UpstreamError {
 }
 
 interface ExecutionOptions {
+  /** Egress override (proxy dial + userspace TLS) when the account has a proxy configured. */
+  transport?: (url: string, init: ProxiedFetchInit) => Promise<Response>;
   output?: ChatOutput;
   onTtfb?: (ms: number) => void;
   onUsage?: (usage: UpstreamUsage | undefined) => void;
@@ -55,7 +58,8 @@ export async function executeProvider(
     if (!headers.has("Accept")) headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
     const body = JSON.stringify(upstream.body);
     options?.onSanitizedRequestBody?.(redact(body, secrets));
-    return fetch(upstream.url, { method: "POST", headers, signal, redirect: "error", body });
+    const init: ProxiedFetchInit = { method: "POST", headers, signal, body };
+    return options?.transport ? options.transport(upstream.url, init) : fetch(upstream.url, { ...init, redirect: "error" });
   };
   try {
     let upstream = adapter.request(call, apiKey);

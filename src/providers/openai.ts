@@ -46,15 +46,26 @@ export function createOpenAICompatibleAdapter(
   };
 }
 
-export const openai = createOpenAICompatibleAdapter("https://api.openai.com/v1/chat/completions");
+/** API roots of the OpenAI-compatible built-ins; passthrough endpoints derive from these. */
+export const OPENAI_COMPATIBLE_BASES: Record<string, string> = {
+  openai: "https://api.openai.com/v1",
+  openrouter: "https://openrouter.ai/api/v1",
+  opencode: "https://opencode.ai/zen/v1",
+  fortytwo: "https://api.fortytwo.network/v1",
+  megaseek: "https://api.megaseek.dev/v1",
+  nvidia: "https://integrate.api.nvidia.com/v1",
+  numes: "https://api.numes.ai/api/v1",
+};
+
+export const openai = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.openai}/chat/completions`);
 export const openrouter: ProviderAdapter = {
-  ...createOpenAICompatibleAdapter("https://openrouter.ai/api/v1/chat/completions"),
+  ...createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.openrouter}/chat/completions`),
   isRouter: true,
 };
 // agentrouter lives in ./agentrouter (CLI-shaped User-Agent + /v1/responses support).
-export const opencode = createOpenAICompatibleAdapter("https://opencode.ai/zen/v1/chat/completions");
+export const opencode = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.opencode}/chat/completions`);
 // freepi lives in ./freepi (dedicated adapter: CLI-shaped headers/session/turn).
-export const fortytwo = createOpenAICompatibleAdapter("https://api.fortytwo.network/v1/chat/completions");
-export const megaseek = createOpenAICompatibleAdapter("https://api.megaseek.dev/v1/chat/completions");
-export const nvidia = createOpenAICompatibleAdapter("https://integrate.api.nvidia.com/v1/chat/completions");
-export const numes = createOpenAICompatibleAdapter("https://api.numes.ai/api/v1/chat/completions");
+export const fortytwo = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.fortytwo}/chat/completions`);
+export const megaseek = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.megaseek}/chat/completions`);
+export const nvidia = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.nvidia}/chat/completions`);
+export const numes = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.numes}/chat/completions`);

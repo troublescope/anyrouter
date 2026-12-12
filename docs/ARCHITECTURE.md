@@ -200,7 +200,7 @@ Run from the repository root (build `admin/dist` first if it is missing):
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/anyrouter-routing.XXXXXX")
   trap 'rm -f "$scratch/test-local.mjs"; rmdir "$scratch"' EXIT
   ./node_modules/.bin/esbuild test-local.ts --bundle --platform=node --format=esm \
-    --alias:cloudflare:workers=./cloudflare-stub.ts --outfile="$scratch/test-local.mjs"
+    --alias:cloudflare:workers=./cloudflare-stub.ts --alias:cloudflare:sockets=./cloudflare-sockets-stub.ts --outfile="$scratch/test-local.mjs"
   node "$scratch/test-local.mjs"
 )
 ```

@@ -24,7 +24,7 @@ import {
   tokenSaverSettingsSchema, updateAccountSchema, updateComboSchema, updateCustomProviderSchema,
 } from "./schema";
 import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, createPkcePair, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
-import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, writeCombo } from "./store";
+import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, toRouterKey, writeCombo, type RouterKeyRow } from "./store";
 
 export const admin = new Hono<{ Bindings: Env; Variables: { routerHop: RouterHop } }>();
 const maxBodyBytes = 16 * 1024;
@@ -240,14 +240,14 @@ admin.delete("/api/combos/:id", async (c) => {
 });
 
 admin.post("/api/keys", async (c) => {
-  const { label, expiresInDays } = await parseBody(c.req.raw, createKeySchema);
+  const { label, expiresInDays, allowedModels } = await parseBody(c.req.raw, createKeySchema);
   const secret = generateRouterKey();
   const hash = await hashRouterKey(secret);
   const expiresAt = expiresInDays ? Math.floor(Date.now() / 1000) + expiresInDays * 86400 : null;
-  const key = await c.env.DB.prepare(`INSERT INTO router_keys (id, label, key_hash, expires_at) VALUES (?, ?, ?, ?)
-    RETURNING ${keyFields}`).bind(crypto.randomUUID(), label, hash, expiresAt).first<RouterKey>();
-  if (!key) throw new Error("Key insert returned no row");
-  return c.json({ key, secret }, 201);
+  const row = await c.env.DB.prepare(`INSERT INTO router_keys (id, label, key_hash, expires_at, allowed_models) VALUES (?, ?, ?, ?, ?)
+    RETURNING ${keyFields}`).bind(crypto.randomUUID(), label, hash, expiresAt, allowedModels ? JSON.stringify(allowedModels) : null).first<RouterKeyRow>();
+  if (!row) throw new Error("Key insert returned no row");
+  return c.json({ key: toRouterKey(row), secret }, 201);
 });
 
 admin.delete("/api/keys/:id", async (c) => {
