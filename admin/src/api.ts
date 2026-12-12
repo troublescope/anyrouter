@@ -83,6 +83,9 @@ export interface AntigravitySession {
 
 export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
 export const updateKeyScope = (id: string, body: { allowedModels: string[] | null }) => request<{ key: RouterKey }>(`/keys/${encodeURIComponent(id)}`, { method: "PATCH", body });
+// Hard-delete of an already-revoked key (server answers 409 for active keys).
+export const deleteKeyPermanently = (id: string) => request<void>(`/keys/${encodeURIComponent(id)}?permanent=true`, { method: "DELETE" });
+export const clearRevokedKeys = () => request<{ deleted: number }>("/keys/clear-revoked", { method: "POST", body: {} });
 export const startFreePiAuth = () => request<FreePiSession>("/freepi/connect", { method: "POST", body: {} });
 export const startFreePiDeviceAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST", body: {} });
 export const pollFreePiAuth = (body: object, signal?: AbortSignal) => request<FreePiPollResult>("/freepi/poll", { method: "POST", body, signal });

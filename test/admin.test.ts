@@ -264,6 +264,28 @@ describe("admin dashboard", () => {
     expect((await exports.default.fetch(`${origin}/v1/models`, { headers })).status).toBe(401);
     expect((await config()).keys[0]?.revokedAt).toBeGreaterThan(0);
   });
+  it("permanently deletes only revoked keys and can clear the revoked history", async () => {
+    const createKeyRow = async (label: string) => {
+      const response = await admin("/api/keys", { method: "POST", body: { label } });
+      expect(response.status).toBe(201);
+      return (await response.json<CreatedRouterKey>()).key;
+    };
+    const active = await createKeyRow("Active");
+    const revokedOne = await createKeyRow("Revoked one");
+    const revokedTwo = await createKeyRow("Revoked two");
+    // An active key cannot be hard-deleted; revoke first (two-step).
+    expect((await admin(`/api/keys/${active.id}?permanent=true`, { method: "DELETE" })).status).toBe(409);
+    expect((await admin(`/api/keys/${revokedOne.id}`, { method: "DELETE" })).status).toBe(204);
+    expect((await admin(`/api/keys/${revokedTwo.id}`, { method: "DELETE" })).status).toBe(204);
+    expect((await admin(`/api/keys/${revokedOne.id}?permanent=true`, { method: "DELETE" })).status).toBe(204);
+    expect((await config()).keys.map((k) => k.label)).toEqual(["Active", "Revoked two"]);
+    // Deleting again (or an unknown id) is a 404.
+    expect((await admin(`/api/keys/${revokedOne.id}?permanent=true`, { method: "DELETE" })).status).toBe(404);
+    const cleared = await admin("/api/keys/clear-revoked", { method: "POST", body: {} });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ deleted: 1 });
+    expect((await config()).keys.map((k) => k.label)).toEqual(["Active"]);
+  });
   it("lists, picks, and re-edits the active models of an account", async () => {
     const id = await addAccount("OpenAI padded", "fake-openai-key");
     fetchMock.mockImplementation(async (url) => {

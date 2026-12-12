@@ -302,6 +302,13 @@ admin.post("/api/keys", async (c) => {
   return c.json({ key: toRouterKey(row), secret }, 201);
 });
 
+admin.post("/api/keys/clear-revoked", async (c) => {
+  // Hard-deletes every revoked key. usage_logs.router_key_id is ON DELETE
+  // SET NULL, so historical usage rows survive with the reference cleared.
+  const cleared = await c.env.DB.prepare("DELETE FROM router_keys WHERE revoked_at IS NOT NULL").run();
+  return c.json({ deleted: cleared.meta.changes ?? 0 });
+});
+
 admin.patch("/api/keys/:id", async (c) => {
   const { allowedModels } = await parseBody(c.req.raw, updateKeySchema);
   const row = await c.env.DB.prepare(`UPDATE router_keys SET allowed_models = ? WHERE id = ? AND revoked_at IS NULL
@@ -311,6 +318,19 @@ admin.patch("/api/keys/:id", async (c) => {
 });
 
 admin.delete("/api/keys/:id", async (c) => {
+  // ?permanent=true hard-deletes a key, but only once it is already revoked:
+  // an active key must go through revoke first (two-step, so a stray delete
+  // cannot silently kill a live client key).
+  if (c.req.query("permanent") === "true") {
+    const deleted = await c.env.DB.prepare("DELETE FROM router_keys WHERE id = ? AND revoked_at IS NOT NULL")
+      .bind(c.req.param("id")).run();
+    if (deleted.meta.changes) return c.body(null, 204);
+    const existing = await c.env.DB.prepare("SELECT id FROM router_keys WHERE id = ?")
+      .bind(c.req.param("id")).first("id");
+    return existing
+      ? errorResponse(409, "key_not_revoked", "Revoke the key before deleting it permanently")
+      : notFound("Router key not found");
+  }
   const revoked = await c.env.DB.prepare("UPDATE router_keys SET revoked_at = COALESCE(revoked_at, unixepoch()) WHERE id = ?")
     .bind(c.req.param("id")).run();
   return revoked.meta.changes ? c.body(null, 204) : notFound("Router key not found");

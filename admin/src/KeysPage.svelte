@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Copy, Plus } from "lucide-svelte";
   import type { AdminConfig, CreatedRouterKey, RouterKey } from "../../src/admin/contracts";
-  import { createKey, remove, updateKeyScope } from "./api";
+  import { clearRevokedKeys, createKey, deleteKeyPermanently, remove, updateKeyScope } from "./api";
   import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
@@ -20,6 +20,8 @@
     | { type: "create" }
     | { type: "issued"; created: CreatedRouterKey }
     | { type: "revoke"; key: RouterKey }
+    | { type: "delete"; key: RouterKey }
+    | { type: "clearRevoked" }
     | { type: "scope"; key: RouterKey };
 
   let panel = $state<Panel | null>(null);
@@ -117,6 +119,8 @@
     }
   }
 
+  const revokedCount = $derived(config.keys.filter((k) => k.revokedAt !== null).length);
+
   async function confirmRevoke(k: RouterKey) {
     if (busy) return;
     busy = true;
@@ -131,6 +135,36 @@
       busy = false;
     }
   }
+
+  async function confirmDelete(k: RouterKey) {
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      await deleteKeyPermanently(k.id);
+      panel = null;
+      await onReload(m.keys_deleted_notice({ label: k.label }));
+    } catch (err) {
+      error = err instanceof Error ? err.message : m.keys_delete_failed();
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function confirmClearRevoked() {
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      const { deleted } = await clearRevokedKeys();
+      panel = null;
+      await onReload(m.keys_cleared_revoked_notice({ count: deleted }));
+    } catch (err) {
+      error = err instanceof Error ? err.message : m.keys_clear_revoked_failed();
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 <PageHeader
@@ -139,6 +173,15 @@
   {...header}
 >
   {#snippet actions()}
+    {#if revokedCount > 0}
+      <button
+        type="button"
+        class="button quiet-danger"
+        onclick={() => { error = ""; panel = { type: "clearRevoked" }; }}
+      >
+        {m.keys_clear_revoked({ count: revokedCount })}
+      </button>
+    {/if}
     <button
       type="button"
       class="button primary"
@@ -190,6 +233,14 @@
                 onclick={() => { error = ""; panel = { type: "revoke", key: k }; }}
               >
                 {m.keys_revoke()}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="button quiet-danger"
+                onclick={() => { error = ""; panel = { type: "delete", key: k }; }}
+              >
+                {m.keys_delete()}
               </button>
             {/if}
           </div>
@@ -300,6 +351,37 @@
       <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
       <button type="button" class="button danger" disabled={busy} onclick={() => void confirmRevoke(target)}>
         {busy ? m.keys_revoking() : m.keys_revoke_key()}
+      </button>
+    </div>
+  </Modal>
+{:else if panel?.type === "delete"}
+  {@const target = panel.key}
+  <Modal
+    title={m.keys_delete_title()}
+    description={m.keys_delete_description({ label: target.label })}
+    {busy}
+    {error}
+    onClose={() => { panel = null; }}
+  >
+    <div class="form-actions">
+      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
+      <button type="button" class="button danger" disabled={busy} onclick={() => void confirmDelete(target)}>
+        {busy ? m.keys_deleting() : m.keys_delete_key()}
+      </button>
+    </div>
+  </Modal>
+{:else if panel?.type === "clearRevoked"}
+  <Modal
+    title={m.keys_clear_revoked_title()}
+    description={m.keys_clear_revoked_description({ count: revokedCount })}
+    {busy}
+    {error}
+    onClose={() => { panel = null; }}
+  >
+    <div class="form-actions">
+      <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
+      <button type="button" class="button danger" disabled={busy} onclick={() => void confirmClearRevoked()}>
+        {busy ? m.keys_clearing_revoked() : m.keys_clear_revoked_confirm()}
       </button>
     </div>
   </Modal>

@@ -1865,6 +1865,38 @@ await scenario("admin keys: PATCH scope updates enforcement live; invalid body r
   }
 });
 
+await scenario("admin keys: permanent delete requires prior revoke; clear-revoked removes revoked history", async () => {
+  const adminH = { Authorization: basic, Origin: "https://local.test", "Content-Type": "application/json" };
+  const createLabel = async (label: string) => {
+    const r = await ctx.fetch("/admin/api/keys", { method: "POST", headers: adminH, body: JSON.stringify({ label }) });
+    assert(r.status === 201, `key create failed: ${r.status}`);
+    return (await r.json()).key;
+  };
+  const active = await createLabel("perm-active");
+  const gone = await createLabel("perm-gone");
+  const cleared = await createLabel("perm-cleared");
+  try {
+    const permanent = (id: string) => ctx.fetch(`/admin/api/keys/${id}?permanent=true`, { method: "DELETE", headers: adminH });
+    assert((await permanent(active.id)).status === 409, "active key must refuse permanent delete (409)");
+    const revoke = (id: string) => ctx.fetch(`/admin/api/keys/${id}`, { method: "DELETE", headers: adminH });
+    assert((await revoke(gone.id)).status === 204, "revoke gone failed");
+    assert((await revoke(cleared.id)).status === 204, "revoke cleared failed");
+    assert((await permanent(gone.id)).status === 204, "revoked key must permanently delete");
+    assert((await permanent(gone.id)).status === 404, "second permanent delete must be 404");
+    const clearRes = await ctx.fetch("/admin/api/keys/clear-revoked", { method: "POST", headers: adminH, body: JSON.stringify({}) });
+    assert(clearRes.status === 200, `clear-revoked failed: ${clearRes.status}`);
+    const clearBody = await clearRes.json();
+    assert(clearBody.deleted >= 1, `clear-revoked must delete at least the seeded revoked key, got ${clearBody.deleted}`);
+    const remaining = ctx.sqlite.prepare("SELECT id FROM router_keys").all() as Array<{ id: string }>;
+    assert(!remaining.some((r) => r.id === cleared.id), "cleared key must be gone from router_keys");
+    assert(remaining.some((r) => r.id === active.id), "active key must survive clear-revoked");
+    assert((await permanent(active.id)).status === 409, "active key must still refuse permanent delete after clear");
+  } finally {
+    await ctx.fetch(`/admin/api/keys/${active.id}`, { method: "DELETE", headers: adminH });
+    await ctx.fetch(`/admin/api/keys/${active.id}?permanent=true`, { method: "DELETE", headers: adminH });
+  }
+});
+
 await scenario("proxy: stored per-account proxy dial failure falls back to direct; corrupt value ignored", async () => {
   const envelope = await encryptCredential(ctx.env.ADMIN_CREDENTIALS_KEY, `${OPENAI_ACCOUNT}:proxy`, "http://127.0.0.1:1");
   ctx.sqlite.prepare("UPDATE provider_accounts SET proxy_url = ? WHERE id = ?").run(JSON.stringify(envelope), OPENAI_ACCOUNT);

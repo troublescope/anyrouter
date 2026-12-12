@@ -151,7 +151,10 @@ Export `ROUTER_KEY` before running `codex`. Responses is stateless here:
   (comma-separated aliases) or the `allowed_models` column in D1 (migration
   `0017`): a scoped key can only use those aliases and `/v1/models` is
   filtered accordingly; anything outside scope returns
-  `404 model_not_found`, indistinguishable from an unknown model.
+  `404 model_not_found`, indistinguishable from an unknown model. Revoked
+  keys can be permanently deleted from the dashboard history (per-key
+  **Delete**, or **Clear revoked** for all of them); past usage rows are kept
+  with the key reference cleared.
 - **Proxy egress** — per-account **Proxy URL** field in the dashboard (stored
   encrypted, takes precedence), or the optional `PROVIDER_PROXIES` secret
   (`{"<secret_ref>":"socks5://user:pass@host:port"}`) / `DEFAULT_PROXY_URL`
