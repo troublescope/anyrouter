@@ -3,7 +3,7 @@ import { applyD1Migrations, createExecutionContext, runInDurableObject, waitOnEx
 import type { D1Migration } from "cloudflare:test";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ROUTING_OBJECT, type RoutingKey } from "../src/account-cooldown";
-import app from "../src/index";
+import { app } from "../src/index";
 import { largeSlotInFlight } from "../src/large-request";
 import { cleanedToolOutput, noisyToolOutput, toolRound, toolStack } from "./token-saver-fixtures";
 

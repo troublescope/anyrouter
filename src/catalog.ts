@@ -7,7 +7,28 @@ import { noteFreePiClientVersion } from "./providers/freepi";
 import { isRecord, type ProviderName } from "./providers/types";
 import { readProviderKeys } from "./storage";
 import { redactUpstreamError } from "./redact";
+import { classifyOffering, defaultFilterSettings, type CatalogFilterSettings } from "./model-caps";
 import type { RouteTarget } from "./storage";
+
+/** Re-fetch and re-classify one account's catalog outside the request path
+ * (cron). Returns whether a fresh catalog was stored. */
+export async function refreshCatalogBatch(env: Env, accountId: string, provider: string): Promise<boolean> {
+  const row = await env.DB.prepare(
+    "SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ? AND a.enabled = 1",
+  ).bind(accountId).first<AccountCredentialRow>();
+  if (!row) return false;
+  let apiKey: string | undefined;
+  try {
+    apiKey = row.iv && row.ciphertext
+      ? await decryptCredential(env.ADMIN_CREDENTIALS_KEY, row.account_id, { iv: row.iv, ciphertext: row.ciphertext })
+      : readProviderKeys(env.PROVIDER_API_KEYS).get(row.secret_ref);
+  } catch {
+    return false;
+  }
+  if (!apiKey || isCustomProviderType(provider)) return false; // custom models come from config, not discovery
+  await fetchAccountModels(env, row, apiKey, undefined, true);
+  return true;
+}
 
 const CATALOG_FRESH_TTL_MS = 60 * 60 * 1000; // 1 hour fresh cache
 const CATALOG_KV_TTL_SECONDS = 7 * 24 * 60 * 60; // Keep stale fallback in KV for 7 days
@@ -154,6 +175,30 @@ export async function invalidateAccountModelCache(env: Env, provider: string, ac
   ]);
 }
 
+/** Parse + enrich + keep/discard a freshly fetched upstream catalog, then
+ * cache the surviving entries. Cache stores only kept offerings so stale
+ * filter config never resurrects discarded models. */
+async function filterAndCache(
+  env: Env, provider: string, cacheKey: string, ids: string[], meta: CatalogMetadata,
+  settings: CatalogFilterSettings,
+): Promise<{ ids: string[]; meta: CatalogMetadata }> {
+  const keptIds: string[] = [];
+  const keptMeta: CatalogMetadata = Object.create(null);
+  for (const id of ids) {
+    const fullId = `${provider}/${id}`;
+    const enriched = classifyOffering(fullId, provider, meta[id], settings);
+    if (!enriched) continue;
+    keptIds.push(id);
+    keptMeta[id] = enriched;
+  }
+  // Always cache when upstream returned models — even if filtering kept none —
+  // otherwise every request re-fetches the catalog until the KV entry expires.
+  const entry: CachedCatalogEntry = { ids: keptIds, meta: keptMeta, fetchedAt: Date.now() };
+  await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(entry), { expirationTtl: CATALOG_KV_TTL_SECONDS }).catch(() => {});
+  routingMetadata.delete(env.SEARCH_CACHE);
+  return { ids: keptIds, meta: keptMeta };
+}
+
 async function fetchAccountModels(
   env: Env,
   row: AccountCredentialRow,
@@ -207,12 +252,9 @@ async function fetchAccountModels(
     // /client-version also carries the current CLI version and cost arm FreePi requests must echo.
     if (row.provider === "freepi") noteFreePiClientVersion(payload, apiKey);
     const { ids, meta } = parseProviderModelMeta(payload);
-    if (ids.length) {
-      const entry: CachedCatalogEntry = { ids, meta, fetchedAt: Date.now() };
-      await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(entry), { expirationTtl: CATALOG_KV_TTL_SECONDS }).catch(() => {});
-      routingMetadata.delete(env.SEARCH_CACHE);
-    }
-    return { ids: await filterSelectedModels(env.DB, row.account_id, ids), meta, stale: false };
+    const settings = defaultFilterSettings(env);
+    const filtered = await filterAndCache(env, row.provider, cacheKey, ids, meta, settings);
+    return { ids: await filterSelectedModels(env.DB, row.account_id, filtered.ids), meta: filtered.meta, stale: false };
   } catch {
     if (cached && Array.isArray(cached.ids)) {
       return {
@@ -250,13 +292,18 @@ export async function discoverPrefixedModelsWithMeta(
     if (isCustomProviderType(row.provider)) {
       const models = readCustomProvider(row.custom_config)?.models;
       if (!row.iv || !row.ciphertext || !models?.length) return [];
+      const settings = defaultFilterSettings(env);
       const meta: CatalogMetadata = Object.create(null);
-      for (const model of models) meta[model.alias ?? model.id] = meta[model.id] = customModelMetadata(model);
+      for (const model of models) {
+        const enriched = classifyOffering(`${row.provider}/${model.alias ?? model.id}`, row.provider, customModelMetadata(model), settings);
+        if (enriched) meta[model.alias ?? model.id] = meta[model.id] = enriched;
+      }
       accountMetadata.set(row.account_id, meta);
-      return models.map(({ id, alias }) => {
+      return models.flatMap(({ id, alias }) => {
         const prefixed = `${row.provider}/${alias ?? id}`;
-        modelMetadata[prefixed] ??= meta[id]!;
-        return { provider: row.provider, id: prefixed };
+        if (!meta[alias ?? id]) return [];
+        modelMetadata[prefixed] ??= meta[alias ?? id]!;
+        return [{ provider: row.provider, id: prefixed }];
       });
     }
     let apiKey: string | undefined;
@@ -276,7 +323,6 @@ export async function discoverPrefixedModelsWithMeta(
     }
     return ids.map((id) => ({ provider: row.provider, id: `${row.provider}/${id}` }));
   }));
-
   const seen = new Set<string>();
   const created = Math.floor(Date.now() / 1000);
   const models: ListedModel[] = [];

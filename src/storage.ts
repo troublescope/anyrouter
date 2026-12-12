@@ -81,7 +81,11 @@ export interface ModelListEntry extends ListedModel {
   };
   top_provider?: { context_length?: number; max_completion_tokens?: number; is_moderated: boolean };
   supported_parameters?: string[];
-  capabilities?: Partial<Record<"tools" | "vision" | "reasoning", boolean>>;
+  capabilities?: Partial<Record<"tools" | "vision" | "reasoning" | "image_gen", boolean>>;
+  /** "free" | "paid" classification; omitted when unknown. */
+  tier?: "free" | "paid";
+  /** chat | image | embedding; omitted when unknown. */
+  kind?: "chat" | "image" | "embedding";
 }
 
 function perTokenPrice(perM: number): string {
@@ -99,6 +103,9 @@ export function toModelOutput(base: ListedModel, meta?: ModelMetadata): ModelLis
   if (meta?.supportsVision !== undefined) capabilities.vision = meta.supportsVision;
   if (meta?.supportsReasoning !== undefined) capabilities.reasoning = meta.supportsReasoning;
   if (Object.keys(capabilities).length) out.capabilities = capabilities;
+  if (meta?.tier) out.tier = meta.tier;
+  if (meta?.kind) out.kind = meta.kind;
+  if (meta?.supportsImageGen) (out.capabilities ??= {}).image_gen = true;
   if (meta?.supportsTools !== undefined || meta?.supportsVision !== undefined) {
     const input = ["text", ...(meta.supportsVision ? ["image"] : [])];
     out.architecture = { modality: `${input.join("+")}->text`, input_modalities: input, output_modalities: ["text"] };

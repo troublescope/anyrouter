@@ -17,11 +17,28 @@
   let filter = $state("");
   let limit = $state(50);
   let copiedId = $state("");
+  let capFilter = $state<"all" | "free" | "vision" | "tools" | "image" | "embedding">("all");
+
+  const chips = [
+    { id: "all", label: "All" },
+    { id: "free", label: "Free" },
+    { id: "vision", label: "Vision" },
+    { id: "tools", label: "Tools" },
+    { id: "image", label: "Image" },
+    { id: "embedding", label: "Embedding" },
+  ] as const;
 
   let filtered = $derived(
-    config.discoveredModels.filter(
-      (id) => !filter.trim() || id.toLowerCase().includes(filter.trim().toLowerCase()),
-    ),
+    config.discoveredModels.filter((id) => {
+      if (filter.trim() && !id.toLowerCase().includes(filter.trim().toLowerCase())) return false;
+      const meta = config.modelMetadata?.[id];
+      if (capFilter === "free") return meta?.tier === "free";
+      if (capFilter === "vision") return meta?.supportsVision === true;
+      if (capFilter === "tools") return meta?.supportsTools === true;
+      if (capFilter === "image") return meta?.kind === "image" || meta?.supportsImageGen === true;
+      if (capFilter === "embedding") return meta?.kind === "embedding";
+      return true;
+    }),
   );
 
   function copy(id: string) {
@@ -38,6 +55,9 @@
 
   function metaSegments(meta: ModelMetadata): string[] {
     const segments: string[] = [];
+    if (meta.tier === "free") segments.push("Free");
+    else if (meta.tier === "paid") segments.push("Paid");
+    if (meta.kind && meta.kind !== "chat") segments.push(meta.kind);
     if (meta.contextLength !== undefined) segments.push(`${m.models_ctx()} ${formatContext(meta.contextLength)}`);
     if (meta.promptPricePerM !== undefined || meta.completionPricePerM !== undefined) {
       const prompt = meta.promptPricePerM !== undefined ? `$${meta.promptPricePerM}` : "—";
@@ -46,6 +66,7 @@
     }
     if (meta.supportsTools) segments.push(m.models_cap_tools());
     if (meta.supportsVision) segments.push(m.models_cap_vision());
+    if (meta.supportsImageGen) segments.push("Image");
     if (meta.supportsReasoning) segments.push(m.models_cap_reasoning());
     return segments;
   }
@@ -64,6 +85,17 @@
     {/if}
   {/snippet}
   {#snippet actions()}
+    <div class="model-filters" role="group" aria-label="Capability filters" style="display: flex; flex-wrap: wrap; gap: 6px;">
+      {#each chips as chip (chip.id)}
+        <button
+          type="button"
+          class="chip"
+          class:active={capFilter === chip.id}
+          aria-pressed={capFilter === chip.id}
+          onclick={() => { capFilter = capFilter === chip.id ? "all" : chip.id; limit = 50; }}
+        >{chip.label}</button>
+      {/each}
+    </div>
     <input
       type="search"
       class="model-search"

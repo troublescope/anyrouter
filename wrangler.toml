@@ -19,6 +19,12 @@ LARGE_REQ_SLOTS = "2"
 # Optional default proxy for provider egress when PROVIDER_PROXIES has no
 # entry for an account's secret_ref: http(s)://, socks5://, or trojan:// URL.
 DEFAULT_PROXY_URL = ""
+# Catalog keep/discard (src/model-caps.ts): providers to drop, regex patterns
+# matched against "provider/model" ids, and embedding/free-only toggles.
+BLOCK_PROVIDERS = ""
+BLOCK_PATTERNS = ""
+KEEP_EMBEDDINGS = "0"
+ONLY_FREE = "0"
 
 [secrets]
 required = ["PROVIDER_API_KEYS", "ADMIN_CREDENTIALS_KEY", "ADMIN_PASSWORD"]
@@ -58,6 +64,11 @@ new_sqlite_classes = ["AccountCooldown"]
 
 [observability]
 enabled = true
+
+# Catalog refresh: one provider account per tick (rotated), see
+# scheduledCatalogRefresh in src/index.ts.
+[triggers]
+crons = ["*/5 * * * *"]
 
 [observability.logs]
 enabled = true

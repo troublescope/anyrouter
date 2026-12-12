@@ -121,6 +121,11 @@ export interface ModelMetadata {
   supportsTools?: boolean;
   supportsVision?: boolean;
   supportsReasoning?: boolean;
+  /** Image generation (upstream output_modalities or static table). */
+  supportsImageGen?: boolean;
+  /** Client-facing class for /v1/models filters and dashboard badges. */
+  tier?: "free" | "paid";
+  kind?: "chat" | "image" | "embedding";
   /** Display name / description as published by the upstream catalog. */
   name?: string;
   description?: string;

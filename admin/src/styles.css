@@ -529,6 +529,16 @@
   .status-chip.warn { background: var(--warn-pale); color: var(--warn); }
   .status-chip.dead { background: var(--danger-bg); color: var(--danger-text); }
 
+  .model-filters .chip {
+    font-family: var(--font-mono); font-size: 12px; font-weight: 500;
+    padding: 3px 10px; border-radius: 999px; cursor: pointer;
+    background: var(--surface-raised); color: var(--secondary);
+    border: 1px solid transparent;
+  }
+  .model-filters .chip.active {
+    background: var(--ok-pale); color: var(--ok); border-color: var(--ok);
+  }
+
   .topo-trace-meta { font-family: var(--font-mono); font-size: 13px; color: var(--muted); }
   .log-empty { flex: 1; display: grid; place-items: center; padding: 32px 20px; text-align: center; font-size: 14px; }
   .log-chip-inline { margin-inline-start: 8px; }

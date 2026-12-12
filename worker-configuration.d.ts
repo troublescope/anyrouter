@@ -17,6 +17,10 @@ interface __BaseEnv_Env {
 	LARGE_REQ_SLOTS?: string;
 	PROVIDER_PROXIES?: string;
 	DEFAULT_PROXY_URL?: string;
+	BLOCK_PROVIDERS?: string;
+	BLOCK_PATTERNS?: string;
+	KEEP_EMBEDDINGS?: string;
+	ONLY_FREE?: string;
 	ACCOUNT_COOLDOWN: DurableObjectNamespace<import("./src/index").AccountCooldown>;
 }
 declare namespace Cloudflare {

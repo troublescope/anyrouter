@@ -5,7 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import type { AdminConfig, CreatedRouterKey } from "../src/admin/contracts";
 import { decryptCredential, hashRouterKey } from "../src/credentials";
 import type { EncryptedCredential } from "../src/credentials";
-import app from "../src/index";
+import { app } from "../src/index";
 import { DEFAULT_TOKEN_SAVER_SETTINGS } from "../src/token-saver";
 
 const origin = "https://router.test";

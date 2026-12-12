@@ -21,9 +21,23 @@ import { mcp } from "./mcp";
 import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
 import { routeChat, type RouteChatMeta } from "./router";
 import { findRouterKey, listModels } from "./storage";
+import { refreshCatalogBatch } from "./catalog";
 import { bumpCounter, bumpSizeBucket } from "./usage";
 
 export { AccountCooldown } from "./account-cooldown";
+
+// Cron: refresh one enabled provider account's catalog per invocation
+// (rotation by stable per-account random phase) — small batches stay well
+// inside free-plan CPU/subrequest limits; KV serves everything between runs.
+async function scheduledCatalogRefresh(env: Env, ctx: ExecutionContext): Promise<void> {
+  const { results } = await env.DB.prepare("SELECT id, provider FROM provider_accounts WHERE enabled = 1 ORDER BY id")
+    .all<{ id: string; provider: string }>().catch(() => ({ results: [] }));
+  if (!results.length) return;
+  // Rotate one account per cron tick so all accounts refresh every N ticks.
+  const epoch = Math.floor(Date.now() / (5 * 60 * 1000)); // matches the 5-minute cron
+  const account = results[epoch % results.length]!;
+  ctx.waitUntil(refreshCatalogBatch(env, account.id, account.provider));
+}
 
 const MAX_CHAT_BYTES = 1024 * 1024;
 type GatewayEnv = { Bindings: Env; Variables: { requestId: string; routerKeyId: string | null; routerKeyScope: string[] | null; routerHop: RouterHop } };
@@ -150,7 +164,17 @@ app.use("/v1beta/*", v1LargeSlot);
 
 app.get("/v1/models", async (c) => {
   const scope = c.var.routerKeyScope;
-  const models = await listModels(c.env, c.var.routerHop);
+  let models = await listModels(c.env, c.var.routerHop);
+  const { tier, vision, tools, kind, sort } = c.req.query();
+  if (tier) models = models.filter((m) => m.tier === tier);
+  if (vision === "true") models = models.filter((m) => m.capabilities?.vision === true);
+  if (tools === "true") models = models.filter((m) => m.capabilities?.tools === true);
+  if (kind) models = models.filter((m) => m.kind === kind);
+  if (sort === "context") models = [...models].sort((a, b) => (b.context_length ?? 0) - (a.context_length ?? 0) || a.id.localeCompare(b.id));
+  else if (sort === "name") models = [...models].sort((a, b) => a.id.localeCompare(b.id));
+  else models = [...models].sort((a, b) =>
+    (a.tier === "free" ? 0 : 1) - (b.tier === "free" ? 0 : 1) ||
+    (b.context_length ?? 0) - (a.context_length ?? 0) || a.id.localeCompare(b.id));
   return c.json({ object: "list", data: scope ? models.filter((m) => scope.includes(m.id)) : models });
 });
 
@@ -333,4 +357,9 @@ app.onError((_error, c) => {
   return errorForPath(c.req.path)(500, "internal_error", "Unexpected router error");
 });
 
-export default app;
+// Named export: tests call app.request directly; default serves fetch + cron.
+export { app };
+export default {
+  fetch: (request, env, ctx) => app.fetch(request, env, ctx),
+  scheduled: (_controller, env, ctx) => scheduledCatalogRefresh(env, ctx),
+} satisfies ExportedHandler<Env>;
