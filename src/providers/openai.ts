@@ -55,6 +55,7 @@ export const OPENAI_COMPATIBLE_BASES: Record<string, string> = {
   megaseek: "https://api.megaseek.dev/v1",
   nvidia: "https://integrate.api.nvidia.com/v1",
   numes: "https://api.numes.ai/api/v1",
+  pirouter: "https://api.pirouter.ai/v1",
 };
 
 export const openai = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.openai}/chat/completions`);
@@ -69,3 +70,9 @@ export const fortytwo = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES
 export const megaseek = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.megaseek}/chat/completions`);
 export const nvidia = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.nvidia}/chat/completions`);
 export const numes = createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.numes}/chat/completions`);
+// PiRouter is a router aggregator (vendor/model ids, sk-pi- Bearer keys) on
+// the stock OpenAI chat/models shapes — same treatment as OpenRouter.
+export const pirouter: ProviderAdapter = {
+  ...createOpenAICompatibleAdapter(`${OPENAI_COMPATIBLE_BASES.pirouter}/chat/completions`),
+  isRouter: true,
+};

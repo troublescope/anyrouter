@@ -568,6 +568,38 @@ await scenario("hop guard: caps ingress, forwards on router calls and retry, rej
   }
 });
 
+await scenario("pirouter: sk-pi key chats via vendor/model ids and discovers the catalog", async () => {
+  const savedKeys = ctx.env.PROVIDER_API_KEYS;
+  ctx.sqlite.exec(`INSERT INTO provider_accounts (id, label, provider, secret_ref)
+    VALUES ('local-pirouter', 'PiRouter local', 'pirouter', 'test-pirouter')`);
+  ctx.env.PROVIDER_API_KEYS = JSON.stringify({ ...JSON.parse(savedKeys), "test-pirouter": "sk-pi-test-key" });
+  mockProvider.catalogs.set("pirouter", { data: [{ id: "openai/gpt-6.2-astra-free", context_length: 128000 }] });
+  try {
+    const res = await chat("pirouter/openai/gpt-6.2-astra-free", { messages: [{ role: "user", content: "Hello!" }] });
+    assert(res.status === 200, `pirouter chat failed: ${res.status}`);
+    const body = await res.json();
+    assert(body.model === "pirouter/openai/gpt-6.2-astra-free", `client model must be rewritten to the alias, got ${body.model}`);
+    assert(body.choices?.[0]?.message?.content === "mock hello", "pirouter chat must return the upstream reply");
+    const call = mockProvider.calls.find((c) => c.provider === "pirouter");
+    assert(call?.url === "https://api.pirouter.ai/v1/chat/completions", `unexpected pirouter url: ${call?.url}`);
+    assert(call?.headers["authorization"] === "Bearer sk-pi-test-key", "pirouter must receive the sk-pi Bearer key");
+    assert(call?.body?.model === "openai/gpt-6.2-astra-free", `upstream model must be the vendor/model id, got ${call?.body?.model}`);
+    assert(call?.headers["x-anyrouter-hop"] === "1", "pirouter is a router provider: hop header must be incremented");
+
+    mockProvider.reset();
+    mockProvider.catalogs.set("pirouter", { data: [{ id: "openai/gpt-6.2-astra-free", context_length: 128000 }] });
+    const adminModels = await ctx.fetch("/admin/api/accounts/local-pirouter/models", {
+      headers: { Authorization: basic },
+    });
+    assert(adminModels.status === 200 && (await adminModels.json()).catalogOk, "pirouter catalog probe must succeed");
+    assert(mockProvider.calls.some((c) => c.provider === "pirouter" && c.url === "https://api.pirouter.ai/v1/models"), "catalog must be fetched from pirouter /v1/models");
+  } finally {
+    ctx.sqlite.exec("DELETE FROM provider_accounts WHERE id = 'local-pirouter'");
+    ctx.env.PROVIDER_API_KEYS = savedKeys;
+    mockProvider.catalogs.delete("pirouter");
+  }
+});
+
 await scenario("upstream status: 413 and 422 retained; 408 mapped to sanitized 504", async () => {
   for (const [upstream, status, code, type] of [
     ["413", 413, "provider_rejected_request", "invalid_request_error"],

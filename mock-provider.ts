@@ -77,6 +77,7 @@ function providerOf(url: string): string {
   if (url.includes("api.firecrawl.dev")) return "firecrawl";
   if (url.includes("api.openai.com")) return "openai";
   if (url.includes("openrouter.ai")) return "openrouter";
+  if (url.includes("api.pirouter.ai")) return "pirouter";
   return "unknown";
 }
 

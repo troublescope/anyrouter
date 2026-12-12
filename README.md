@@ -33,9 +33,12 @@ More: [Quick start](#quick-start) · [Deploy](#deploy-to-workers) ·
   one internal routing engine. Embeddings and images pass through to an
   OpenAI-compatible upstream. Stateless MCP endpoint at `POST /mcp`.
 - **Providers**: built-in `openai`, `anthropic`, `openrouter`, `agentrouter`,
-  `opencode`, `freepi`, `fortytwo`, `megaseek`, `nvidia`, `numes`,
+  `opencode`, `freepi`, `fortytwo`, `megaseek`, `nvidia`, `numes`, `pirouter`,
   `antigravity`, plus per-account custom `openai-compatible` /
-  `anthropic-compatible` providers configured in the dashboard.
+  `anthropic-compatible` providers configured in the dashboard. PiRouter
+  accounts take a plain `sk-pi-…` API key (created in the PiRouter console —
+  no OAuth/connect flow) and its `vendor/model` catalog is discovered from
+  `/v1/models` like any OpenAI-compatible upstream.
 - **Combos**: alias → ordered targets, capability/context filtering, strategies
   `priority` (default), `round_robin`, `weighted`, `fastest` (TTFB EWMA),
   `cheapest`.

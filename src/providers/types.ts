@@ -5,7 +5,7 @@ import type { NativeMessagesRequest } from "../api/messages-input";
 
 /** Built-in provider ids shipped with this codebase. The DB column is free-form (migration 0011);
  * built-ins live in providers/index.ts; custom accounts carry per-account settings. */
-export type BuiltInProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "antigravity";
+export type BuiltInProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "pirouter" | "antigravity";
 export type ProviderName = string;
 
 export interface ProviderCall {

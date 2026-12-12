@@ -286,6 +286,13 @@ describe("admin dashboard", () => {
     expect(await cleared.json()).toEqual({ deleted: 1 });
     expect((await config()).keys.map((k) => k.label)).toEqual(["Active"]);
   });
+  it("registers pirouter as a built-in provider account type", async () => {
+    expect((await config()).providers).toContain("pirouter");
+    const response = await admin("/api/accounts", { method: "POST", body: { label: "PiRouter", provider: "pirouter", apiKey: "sk-pi-test" } });
+    expect(response.status).toBe(201);
+    const { id } = await response.json<{ id: string }>();
+    expect((await config()).accounts.find((a) => a.id === id)?.provider).toBe("pirouter");
+  });
   it("lists, picks, and re-edits the active models of an account", async () => {
     const id = await addAccount("OpenAI padded", "fake-openai-key");
     fetchMock.mockImplementation(async (url) => {

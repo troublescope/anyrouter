@@ -18,6 +18,7 @@ export const providerLabels: Record<string, string> = {
   megaseek: "MegaSeek",
   nvidia: "NVIDIA Build",
   numes: "Numes",
+  pirouter: "PiRouter",
   antigravity: "Antigravity",
 };
 

@@ -3,7 +3,7 @@ import { agentrouter } from "./agentrouter";
 import { anthropic } from "./anthropic";
 import { antigravity } from "./antigravity";
 import { freepi } from "./freepi";
-import { fortytwo, megaseek, numes, nvidia, openai, opencode, openrouter } from "./openai";
+import { fortytwo, megaseek, numes, nvidia, openai, opencode, openrouter, pirouter } from "./openai";
 import type { ProviderAdapter } from "./types";
 
 /** Registry of provider adapters by id. Add a provider: implement ProviderAdapter
@@ -20,6 +20,7 @@ export const adapters: Record<string, ProviderAdapter> = {
   megaseek,
   nvidia,
   numes,
+  pirouter,
   antigravity,
 };
 
