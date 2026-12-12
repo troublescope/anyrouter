@@ -110,6 +110,10 @@
               {providerLabels[account.provider] ?? account.provider}
               <span class="meta-divider"></span>
               {credentialLabel[account.credentialSource]}
+              {#if account.hasProxy}
+                <span class="meta-divider"></span>
+                {m.providers_proxy_badge()}
+              {/if}
               {#if probe}
                 <span class="meta-divider"></span>
                 {m.providers_probe_http({ status: formatNumber(probe.status), latency: formatNumber(probe.latencyMs) })}

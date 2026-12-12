@@ -30,6 +30,8 @@
   let provider = $state(untrack(() => account?.provider ?? (providers[0] || "openai")));
   let label = $state(untrack(() => account?.label ?? ""));
   let apiKey = $state("");
+  let proxyUrl = $state("");
+  let clearProxy = $state(false);
   let enabled = $state(untrack(() => account?.enabled ?? true));
   const customType = $derived(isCustomProviderType(provider) ? provider : null);
   let busy = $state(false);
@@ -132,6 +134,9 @@
       return;
     }
 
+    const trimmedProxy = proxyUrl.trim();
+    const proxyPayload = clearProxy ? { proxyUrl: "" } : trimmedProxy ? { proxyUrl: trimmedProxy } : {};
+
     busy = true;
     error = "";
     try {
@@ -140,10 +145,11 @@
           label: trimmedLabel,
           enabled,
           ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+          ...proxyPayload,
         });
         onSaved(account ? m.account_modal_saved_updated() : m.account_modal_saved_added());
       } else {
-        await saveAccount(undefined, { label: trimmedLabel, provider, enabled, apiKey: trimmedKey });
+        await saveAccount(undefined, { label: trimmedLabel, provider, enabled, apiKey: trimmedKey, ...proxyPayload });
         onSaved(m.account_modal_saved_added());
       }
     } catch (err) {
@@ -457,6 +463,24 @@
         />
       </div>
     {/if}
+
+    <div class="field">
+      <label for="acc-proxy">{m.account_modal_proxy_label()}</label>
+      <input
+        id="acc-proxy"
+        type="password"
+        bind:value={proxyUrl}
+        placeholder={account?.hasProxy ? m.account_modal_proxy_saved() : "socks5://user:pass@host:1080"}
+        autocomplete="off"
+        spellcheck="false"
+      />
+      {#if account?.hasProxy}
+        <div class="choice">
+          <input id="acc-proxy-clear" type="checkbox" bind:checked={clearProxy} />
+          <label for="acc-proxy-clear">{m.account_modal_proxy_clear()}</label>
+        </div>
+      {/if}
+    </div>
 
     <div class="choice">
       <input id="acc-enabled" type="checkbox" bind:checked={enabled} />

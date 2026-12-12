@@ -3,7 +3,9 @@ import { geminiToChat, geminiSchema, estimateGeminiTokens } from "../src/api/gem
 import { geminiOutput } from "../src/api/gemini-output";
 import { buildSocks5ConnectRequest } from "../src/net/proxy";
 import { parseProxyUrl, proxyLabel, readProxyConfig, resolveProxy } from "../src/net/proxy-config";
-import { parseAllowedModels } from "../src/storage";
+import { parseAllowedModels, toModelOutput } from "../src/storage";
+import { parseProxyEnvelope, resolveTargetProxy } from "../src/net/target-proxy";
+import { encryptCredential } from "../src/credentials";
 
 describe("proxy URL parsing", () => {
   it("parses http, https, socks5 and trojan URLs with defaults", () => {
@@ -40,6 +42,75 @@ describe("proxy URL parsing", () => {
     expect(domain[4]).toBe("api.example.com".length);
     expect(domain.at(-2)).toBe(8443 >> 8);
     expect(domain.at(-1)).toBe(8443 & 0xff);
+  });
+});
+
+describe("OpenRouter-shaped model output", () => {
+  const base = { id: "openai/gpt-x", object: "model" as const, created: 123, owned_by: "openai" };
+
+  it("falls back to the id as name and omits unknown fields", () => {
+    expect(toModelOutput(base)).toEqual({ ...base, name: "openai/gpt-x" });
+  });
+
+  it("emits pricing per token, architecture, top_provider, and raw supported parameters", () => {
+    const out = toModelOutput(base, {
+      name: "OpenAI: GPT-X", description: "A model", contextLength: 128000,
+      promptPricePerM: 0.15, completionPricePerM: 0.6, maxCompletionTokens: 16384,
+      supportsTools: true, supportsVision: true, supportsReasoning: false,
+      supportedParameters: ["tools", "temperature"],
+    });
+    expect(out.name).toBe("OpenAI: GPT-X");
+    expect(out.description).toBe("A model");
+    expect(out.context_length).toBe(128000);
+    expect(out.pricing?.prompt).toBe("0.00000015");
+    expect(out.pricing?.completion).toBe("0.0000006");
+    expect(out.pricing?.request).toBe("0");
+    expect(out.architecture).toEqual({ modality: "text+image->text", input_modalities: ["text", "image"], output_modalities: ["text"] });
+    expect(out.top_provider).toEqual({ context_length: 128000, max_completion_tokens: 16384, is_moderated: false });
+    expect(out.supported_parameters).toEqual(["tools", "temperature"]);
+    expect(out.capabilities).toEqual({ tools: true, vision: true, reasoning: false });
+  });
+
+  it("synthesizes supported_parameters from known capabilities when the catalog lists none", () => {
+    const out = toModelOutput(base, { contextLength: 32000, supportsTools: true, supportsReasoning: true });
+    expect(out.supported_parameters).toContain("tools");
+    expect(out.supported_parameters).toContain("reasoning");
+    expect(out.supported_parameters).toContain("max_tokens");
+    expect(out.pricing).toBeUndefined();
+    expect(out.architecture?.input_modalities).toEqual(["text"]);
+  });
+
+  it("formats zero prices as 0", () => {
+    expect(toModelOutput(base, { promptPricePerM: 0, completionPricePerM: 0 }).pricing?.prompt).toBe("0");
+  });
+});
+
+describe("per-account proxy resolution", () => {
+  const master = "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY=";
+  const envArg = { ADMIN_CREDENTIALS_KEY: master } as unknown as Env;
+
+  it("parses stored envelopes and rejects corrupt ones", () => {
+    expect(parseProxyEnvelope('{"iv":"a","ciphertext":"b"}')).toEqual({ iv: "a", ciphertext: "b" });
+    expect(parseProxyEnvelope("not json")).toBeNull();
+    expect(parseProxyEnvelope('{"iv":1}')).toBeNull();
+    expect(parseProxyEnvelope(null)).toBeNull();
+  });
+
+  it("prefers the stored per-account proxy over env layers", async () => {
+    const proxy = await encryptCredential(master, "acct-1:proxy", "socks5://u:p@127.0.0.1:1080");
+    const set = readProxyConfig({ PROVIDER_PROXIES: JSON.stringify({ ref: "http://127.0.0.1:3128" }) });
+    const resolved = await resolveTargetProxy(envArg, { account_id: "acct-1", secret_ref: "ref", proxy: JSON.stringify(proxy) }, set);
+    expect(resolved).toMatchObject({ kind: "socks5", host: "127.0.0.1", port: 1080 });
+  });
+
+  it("falls back to the env secret map when nothing is stored, and ignores corrupt stored values", async () => {
+    const set = readProxyConfig({ PROVIDER_PROXIES: JSON.stringify({ ref: "http://127.0.0.1:3128" }) });
+    expect(await resolveTargetProxy(envArg, { account_id: "a", secret_ref: "ref", proxy: null }, set)).toMatchObject({ kind: "http", port: 3128 });
+    expect(await resolveTargetProxy(envArg, { account_id: "a", secret_ref: "ref" }, set)).toMatchObject({ kind: "http" });
+    const corrupt = await resolveTargetProxy(envArg, { account_id: "a", secret_ref: "ref", proxy: '{"iv":"bad","ciphertext":"bad"}' }, set);
+    expect(corrupt).toMatchObject({ kind: "http", port: 3128 });
+    const notJson = await resolveTargetProxy(envArg, { account_id: "a", secret_ref: "ref", proxy: "not-json" }, set);
+    expect(notJson).toMatchObject({ kind: "http", port: 3128 });
   });
 });
 

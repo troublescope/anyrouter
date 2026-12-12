@@ -1,4 +1,4 @@
-import type { AdminConfig, CreatedRouterKey, CustomProviderModel, TokenSaverSettings } from "../../src/admin/contracts";
+import type { AdminConfig, CreatedRouterKey, CustomProviderModel, RouterKey, TokenSaverSettings } from "../../src/admin/contracts";
 import { clearAdminCache } from "./cache";
 import * as m from "./paraglide/messages.js";
 
@@ -82,6 +82,7 @@ export interface AntigravitySession {
 }
 
 export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
+export const updateKeyScope = (id: string, body: { allowedModels: string[] | null }) => request<{ key: RouterKey }>(`/keys/${encodeURIComponent(id)}`, { method: "PATCH", body });
 export const startFreePiAuth = () => request<FreePiSession>("/freepi/connect", { method: "POST", body: {} });
 export const startFreePiDeviceAuth = () => request<FreePiDeviceSession>("/freepi/device", { method: "POST", body: {} });
 export const pollFreePiAuth = (body: object, signal?: AbortSignal) => request<FreePiPollResult>("/freepi/poll", { method: "POST", body, signal });

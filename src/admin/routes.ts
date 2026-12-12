@@ -12,6 +12,10 @@ import { FREEPI_CLI_VERSION } from "../providers/freepi";
 import { customProviderAdapter, decryptCustomHeaders, publicCustomProvider, readCustomProvider, validateCustomBaseUrl, type StoredCustomProvider } from "../providers/custom";
 import { executeProvider } from "../providers/execute";
 import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from "../providers/types";
+import { createProxyTransport } from "../net/proxy";
+import { parseProxyUrl, readProxyConfig, type ProxyConfig } from "../net/proxy-config";
+import { cloudflareSocketDial } from "../net/socket-dial";
+import { resolveTargetProxy } from "../net/target-proxy";
 import { invalidateProviderCredentialCaches, readProviderKeys } from "../storage";
 import { redact, redactUpstreamError } from "../redact";
 import { invalidateRoutingHealth } from "../routing-health";
@@ -21,7 +25,7 @@ import { DEFAULT_ANTHROPIC_VERSION, DEFAULT_CUSTOM_TIMEOUT_MS, isCustomProviderT
 import {
   antigravityPollSchema, createAccountSchema, createComboSchema, createCustomProviderSchema, createKeySchema,
   customModelSchema, fetchCustomModelsSchema, firecrawlKeySchema, freepiPollSchema, providerModelsSchema,
-  tokenSaverSettingsSchema, updateAccountSchema, updateComboSchema, updateCustomProviderSchema,
+  tokenSaverSettingsSchema, updateAccountSchema, updateComboSchema, updateCustomProviderSchema, updateKeySchema,
 } from "./schema";
 import { discoverAntigravityAccount, exchangeAntigravityCode, buildAntigravityAuthUrl, createPkcePair, ANTIGRAVITY_REDIRECT_URI } from "../antigravity-oauth";
 import { GATEWAY_FIRECRAWL_KEY, keyFields, listAdminConfig, replaceCredential, replaceGatewaySetting, toRouterKey, writeCombo, type RouterKeyRow } from "./store";
@@ -57,6 +61,49 @@ async function parseBody<T>(request: Request, schema: ZodType<T>, limitBytes = m
     throw new AdminError(400, "invalid_request", "Check the submitted fields and try again", issue?.path.join(".") || null);
   }
   return result.data;
+}
+
+/**
+ * Persist (or clear) an account's proxy URL. `undefined` leaves the stored
+ * value untouched; "" clears it. The URL is validated against the proxy
+ * parser and stored as an AES-GCM envelope — it is never returned by any
+ * admin read, mirroring provider API keys.
+ */
+function assertValidProxyUrl(proxyUrl: string | undefined): void {
+  if (proxyUrl === undefined || proxyUrl === "") return;
+  try {
+    parseProxyUrl(proxyUrl);
+  } catch (error) {
+    throw new AdminError(400, "invalid_proxy_url", error instanceof Error ? error.message : "Invalid proxy URL");
+  }
+}
+
+async function applyProxyUpdate(env: Env, accountId: string, proxyUrl: string | undefined): Promise<void> {
+  if (proxyUrl === undefined) return;
+  if (proxyUrl === "") {
+    await env.DB.prepare("UPDATE provider_accounts SET proxy_url = NULL WHERE id = ?").bind(accountId).run();
+    return;
+  }
+  assertValidProxyUrl(proxyUrl);
+  let encrypted: Awaited<ReturnType<typeof encryptCredential>>;
+  try {
+    encrypted = await encryptCredential(env.ADMIN_CREDENTIALS_KEY, `${accountId}:proxy`, proxyUrl);
+  } catch {
+    throw new AdminError(503, "encryption_not_configured", "The Worker needs a valid ADMIN_CREDENTIALS_KEY secret to store proxy URLs");
+  }
+  await env.DB.prepare("UPDATE provider_accounts SET proxy_url = ? WHERE id = ?")
+    .bind(JSON.stringify(encrypted), accountId).run();
+}
+
+/** The account's effective proxy (stored value over env layers), for test requests. */
+async function resolveAccountProxy(env: Env, row: { id: string; secret_ref: string; proxy_url: string | null }): Promise<ProxyConfig | null> {
+  let proxies: ReturnType<typeof readProxyConfig> | null = null;
+  try {
+    proxies = readProxyConfig(env);
+  } catch {
+    proxies = null;
+  }
+  return resolveTargetProxy(env, { account_id: row.id, secret_ref: row.secret_ref, proxy: row.proxy_url }, proxies);
 }
 
 async function secureCredential(env: Env, id: string, apiKey: string) {
@@ -144,7 +191,8 @@ admin.post("/api/accounts", async (c) => {
   const body = await parseBody(c.req.raw, accountCreateSchema, maxModelsBodyBytes, (value) =>
     isRecord(value) && typeof value.type === "string" && isCustomProviderType(value.type));
   const id = crypto.randomUUID();
-  const { enabled = true, apiKey } = body;
+  const { enabled = true, apiKey, proxyUrl } = body;
+  assertValidProxyUrl(proxyUrl);
   let provider: ProviderName, label: string, config: string | null = null;
   if ("type" in body) {
     provider = body.type;
@@ -162,6 +210,7 @@ admin.post("/api/accounts", async (c) => {
       .bind(id, label, provider, id, Number(enabled), config),
     replaceCredential(db, id, credential),
   ]);
+  await applyProxyUpdate(c.env, id, proxyUrl);
   invalidateProviderCredentialCaches();
   return c.json({ id }, 201);
 });
@@ -171,6 +220,7 @@ admin.get("/api/accounts/:id", async (c) => {
   if (!row) return notFound("Provider account not found");
   const custom = readCustomProvider(row.custom_config);
   return c.json({ id: row.id, name: row.label ?? row.id, type: row.provider, enabled: row.enabled === 1,
+    hasProxy: row.proxy_url !== null,
     ...(custom ? publicCustomProvider(custom) : {}) });
 });
 
@@ -182,7 +232,7 @@ admin.patch("/api/accounts/:id", async (c) => {
   if (!existing) return notFound("Provider account not found");
   const { provider } = existing;
   const custom = isCustomProviderType(provider);
-  let changes: { label?: string; enabled?: boolean; apiKey?: string };
+  let changes: { label?: string; enabled?: boolean; apiKey?: string; proxyUrl?: string };
   let config: string | null = null;
   if (custom) {
     const body = await parseBody(c.req.raw, updateCustomProviderSchema, maxModelsBodyBytes);
@@ -193,12 +243,14 @@ admin.patch("/api/accounts/:id", async (c) => {
   } else {
     changes = await parseBody(c.req.raw, updateAccountSchema);
   }
-  const { label, enabled, apiKey } = changes;
+  const { label, enabled, apiKey, proxyUrl } = changes;
+  assertValidProxyUrl(proxyUrl);
   const statements = [db.prepare(`UPDATE provider_accounts SET label = COALESCE(?, label), enabled = COALESCE(?, enabled),
     custom_config = COALESCE(?, custom_config) WHERE id = ?`).bind(label ?? null, enabled === undefined ? null : Number(enabled), config, id)];
   if (apiKey) statements.push(replaceCredential(db, id, await secureCredential(c.env, id, apiKey)));
   const [updated] = await db.batch(statements);
   if (updated?.meta.changes) {
+    await applyProxyUpdate(c.env, id, proxyUrl);
     await invalidateProviderAccountConfig(c.env, existing.provider, id);
     if (apiKey || custom) await afterCredentialUpdate(c.env, id);
     return c.json({ id });
@@ -248,6 +300,14 @@ admin.post("/api/keys", async (c) => {
     RETURNING ${keyFields}`).bind(crypto.randomUUID(), label, hash, expiresAt, allowedModels ? JSON.stringify(allowedModels) : null).first<RouterKeyRow>();
   if (!row) throw new Error("Key insert returned no row");
   return c.json({ key: toRouterKey(row), secret }, 201);
+});
+
+admin.patch("/api/keys/:id", async (c) => {
+  const { allowedModels } = await parseBody(c.req.raw, updateKeySchema);
+  const row = await c.env.DB.prepare(`UPDATE router_keys SET allowed_models = ? WHERE id = ? AND revoked_at IS NULL
+    RETURNING ${keyFields}`).bind(allowedModels === null ? null : JSON.stringify(allowedModels), c.req.param("id")).first<RouterKeyRow>();
+  if (!row) return notFound("Router key not found");
+  return c.json({ key: toRouterKey(row) });
 });
 
 admin.delete("/api/keys/:id", async (c) => {
@@ -523,10 +583,10 @@ async function loadAccountRow({ env, req }: { env: Env; req: { param: (name: str
 }
 
 function findAccountRow(env: Env, id: string) {
-  return env.DB.prepare(`SELECT a.id, a.label, a.provider, a.enabled, a.secret_ref, a.custom_config, k.iv, k.ciphertext
+  return env.DB.prepare(`SELECT a.id, a.label, a.provider, a.enabled, a.secret_ref, a.custom_config, a.proxy_url, k.iv, k.ciphertext
     FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
     .bind(id).first<{ id: string; label: string | null; provider: ProviderName; enabled: number; secret_ref: string;
-      custom_config: string | null; iv: string | null; ciphertext: string | null }>();
+      custom_config: string | null; proxy_url: string | null; iv: string | null; ciphertext: string | null }>();
 }
 
 async function loadAccountKey(env: Env, id: string, row: { provider: ProviderName; secret_ref: string; iv: string | null; ciphertext: string | null }): Promise<string | undefined> {
@@ -722,6 +782,10 @@ admin.post("/api/accounts/:id/test", async (c) => {
   if (!row) return notFound("Provider account not found");
   const apiKey = await loadAccountKey(c.env, id, row);
   if (!apiKey) return errorResponse(400, "missing_key", "No API key is configured for this account");
+  // Test through the same egress the chat path uses, so a broken proxy
+  // fails the test instead of passing on a direct connection.
+  const proxy = await resolveAccountProxy(c.env, row);
+  const transport = proxy ? createProxyTransport(proxy, cloudflareSocketDial) : undefined;
 
   if (isCustomProviderType(row.provider)) {
     const config = readCustomProvider(row.custom_config);
@@ -741,6 +805,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
           input: { model, messages: [{ role: "user", content: "hi" }], [field]: 16, stream: false },
           upstreamModel: model, created: Math.floor(startedAt / 1000), accountId: id, routerHop,
         }, apiKey, c.req.raw.signal, {
+          transport,
           onSanitizedRequestBody(body) { details.requestBodies.push(body); },
           onUpstreamResponse(code, detail) { status = code; upstreamError = detail; },
         });
@@ -767,13 +832,13 @@ admin.post("/api/accounts/:id/test", async (c) => {
   const { url, headers, method = "GET", body: reqBody } = await adapter.models(apiKey, c.env);
   const startedAt = Date.now();
   try {
-    const res = await fetch(url, {
+    const init = {
       method,
       headers: routedProviderHeaders({ url, headers }, adapter.isRouter, c.var.routerHop),
-      ...(reqBody !== undefined ? { body: reqBody } : {}),
+      body: reqBody === undefined ? undefined : typeof reqBody === "string" ? reqBody : JSON.stringify(reqBody),
       signal: AbortSignal.timeout(10_000),
-      redirect: "error",
-    });
+    };
+    const res = transport ? await transport(url, init) : await fetch(url, { ...init, redirect: "error" });
     const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
       const rawBody = await res.text().catch(() => "");

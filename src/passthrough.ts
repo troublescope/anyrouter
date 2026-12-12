@@ -12,7 +12,8 @@ import { errorResponse } from "./api/errors";
 import { findPrefixedTargets } from "./catalog";
 import { decryptCredential } from "./credentials";
 import { createFailoverProxyTransport } from "./net/proxy";
-import { proxyLabel, readProxyConfig, resolveProxy } from "./net/proxy-config";
+import { proxyLabel, readProxyConfig } from "./net/proxy-config";
+import { resolveTargetProxy } from "./net/target-proxy";
 import { cloudflareSocketDial } from "./net/socket-dial";
 import { decryptCustomHeaders, readCustomProvider, validateCustomBaseUrl } from "./providers/custom";
 import { OPENAI_COMPATIBLE_BASES } from "./providers/openai";
@@ -147,7 +148,7 @@ export async function routePassthrough(
     attempted = true;
     const headers = await passthroughHeaders(env, target, apiKey).catch(() => null);
     if (!headers) continue;
-    const proxy = resolveProxy(proxies, target.secret_ref);
+    const proxy = await resolveTargetProxy(env, target, proxies);
     const transport = proxy
       ? createFailoverProxyTransport(proxy, cloudflareSocketDial, (stage) => {
         console.warn(JSON.stringify({

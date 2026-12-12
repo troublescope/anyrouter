@@ -35,6 +35,8 @@ export interface ProviderAccount {
   provider: ProviderName;
   enabled: boolean;
   credentialSource: "encrypted" | "worker-secret" | "missing";
+  /** A per-account proxy URL is stored (encrypted; the URL itself is never exposed). */
+  hasProxy: boolean;
   cooldownUntilMs: number | null;
   cooldownStatus: number | null;
   needsReauth: boolean;
@@ -119,6 +121,11 @@ export interface ModelMetadata {
   supportsTools?: boolean;
   supportsVision?: boolean;
   supportsReasoning?: boolean;
+  /** Display name / description as published by the upstream catalog. */
+  name?: string;
+  description?: string;
+  maxCompletionTokens?: number;
+  supportedParameters?: string[];
 }
 
 export interface ProviderMetric {

@@ -29,6 +29,8 @@
   let version = $state(saved?.anthropic_version ?? DEFAULT_ANTHROPIC_VERSION);
   let timeout = $state<number | undefined>(saved?.request_timeout_ms ?? DEFAULT_CUSTOM_TIMEOUT_MS);
   let extraHeaders = $state("");
+  let proxyUrl = $state("");
+  let clearProxy = $state(false);
   let source = $state<CustomProviderSettings["models_source"]>(saved?.models_source ?? "manual");
   let fetching = $state(false);
   let notice = $state("");
@@ -97,8 +99,10 @@
     busy = true;
     error = "";
     try {
+      const trimmedProxy = proxyUrl.trim();
       await saveAccount(initial?.id, {
         ...connection(), ...(initial ? {} : { type }), name, enabled, models_source: source,
+        ...(clearProxy ? { proxyUrl: "" } : trimmedProxy ? { proxyUrl: trimmedProxy } : {}),
         models: models.map(({ row: _row, open: _open, alias, ...model }) => ({ ...model, alias: alias.trim() || undefined })),
       });
       apiKey = "";
@@ -155,6 +159,17 @@
     <span class="hint" id="{prefix}-headers-hint">
       {saved?.has_extra_headers ? m.custom_provider_headers_saved_hint() : m.custom_provider_headers_hint()}
     </span>
+  </div>
+  <div class="field">
+    <label for="{prefix}-proxy">{m.account_modal_proxy_label()}</label>
+    <input id="{prefix}-proxy" name="proxyUrl" type="password" autocomplete="off" spellcheck="false"
+      bind:value={proxyUrl} placeholder={initial?.hasProxy ? m.account_modal_proxy_saved() : "socks5://user:pass@host:1080"} />
+    {#if initial?.hasProxy}
+      <div class="choice">
+        <input id="{prefix}-proxy-clear" type="checkbox" bind:checked={clearProxy} />
+        <label for="{prefix}-proxy-clear">{m.account_modal_proxy_clear()}</label>
+      </div>
+    {/if}
   </div>
   <div class="choice">
     <input id="{prefix}-enabled" name="enabled" type="checkbox" bind:checked={enabled} />

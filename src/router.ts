@@ -10,7 +10,8 @@ import { decryptCredential, sha256Hex } from "./credentials";
 import { FIRECRAWL_TOOLS, runFirecrawlTool } from "./firecrawl";
 import type { FirecrawlEnv } from "./firecrawl";
 import { createFailoverProxyTransport } from "./net/proxy";
-import { proxyLabel, readProxyConfig, resolveProxy, type ProxyConfig } from "./net/proxy-config";
+import { proxyLabel, readProxyConfig, type ProxyConfig } from "./net/proxy-config";
+import { resolveTargetProxy } from "./net/target-proxy";
 import { cloudflareSocketDial } from "./net/socket-dial";
 import { adapters } from "./providers";
 import { customProviderAdapter, decryptCustomHeaders, readCustomProvider } from "./providers/custom";
@@ -404,7 +405,7 @@ export async function routeChat(
         routerHop: meta.routerHop, nativeMessages: adapter.nativeMessages ? meta.nativeMessages : undefined,
         supportsReasoning: target.metadata?.supportsReasoning,
       };
-      const transport = transportFor(resolveProxy(proxies, target.secret_ref));
+      const transport = transportFor(await resolveTargetProxy(env, target, proxies));
       if (input.stream) {
         return withSavedHeader(await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, {
           transport,

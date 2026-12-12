@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Copy, Plus } from "lucide-svelte";
   import type { AdminConfig, CreatedRouterKey, RouterKey } from "../../src/admin/contracts";
-  import { createKey, remove } from "./api";
+  import { createKey, remove, updateKeyScope } from "./api";
   import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
@@ -19,12 +19,47 @@
   type Panel =
     | { type: "create" }
     | { type: "issued"; created: CreatedRouterKey }
-    | { type: "revoke"; key: RouterKey };
+    | { type: "revoke"; key: RouterKey }
+    | { type: "scope"; key: RouterKey };
 
   let panel = $state<Panel | null>(null);
   let label = $state("");
   let expiresInDays = $state("");
-  let allowedModelsInput = $state("");
+  let scopeFilter = $state("");
+  let selectedScope = $state<string[]>([]);
+  const availableScopeModels = $derived.by(() => {
+    const all = [...new Set([...config.combos.map((c) => c.id), ...config.discoveredModels])];
+    const q = scopeFilter.trim().toLowerCase();
+    return (q ? all.filter((id) => id.toLowerCase().includes(q)) : all).slice(0, 80);
+  });
+
+  function toggleScope(id: string) {
+    selectedScope = selectedScope.includes(id)
+      ? selectedScope.filter((s) => s !== id)
+      : [...selectedScope, id];
+  }
+
+  function openScopeEditor(key: RouterKey) {
+    selectedScope = [...(key.allowedModels ?? [])];
+    scopeFilter = "";
+    error = "";
+    panel = { type: "scope", key };
+  }
+
+  async function saveScope(key: RouterKey) {
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      await updateKeyScope(key.id, { allowedModels: selectedScope.length ? [...selectedScope] : null });
+      panel = null;
+      await onReload(m.keys_scope_saved_notice({ label: key.label }));
+    } catch (err) {
+      error = err instanceof Error ? err.message : m.keys_create_failed();
+    } finally {
+      busy = false;
+    }
+  }
   let busy = $state(false);
   let error = $state("");
   let copiedSecret = $state(false);
@@ -58,7 +93,7 @@
       return;
     }
 
-    const allowedModels = [...new Set(allowedModelsInput.split(",").map((s) => s.trim()).filter(Boolean))];
+    const allowedModels = [...selectedScope];
     if (allowedModels.length > 256) {
       error = m.keys_create_failed();
       return;
@@ -110,7 +145,8 @@
       onclick={() => {
         label = "";
         expiresInDays = "";
-        allowedModelsInput = "";
+        selectedScope = [];
+        scopeFilter = "";
         error = "";
         panel = { type: "create" };
       }}
@@ -143,6 +179,13 @@
             {#if !isRevoked(k)}
               <button
                 type="button"
+                class="button"
+                onclick={() => openScopeEditor(k)}
+              >
+                {m.keys_scope_edit()}
+              </button>
+              <button
+                type="button"
                 class="button quiet-danger"
                 onclick={() => { error = ""; panel = { type: "revoke", key: k }; }}
               >
@@ -158,6 +201,36 @@
   {/if}
 </section>
 
+{#snippet scopePicker(prefix: string)}
+  <div class="field">
+    <span class="field-label">{m.keys_scope_label()}</span>
+    {#if selectedScope.length}
+      <div>
+        {#each selectedScope as id (id)}
+          <span class="badge mono">{id} <button type="button" class="button quiet" onclick={() => toggleScope(id)} aria-label={m.keys_scope_edit()}>×</button></span>
+        {/each}
+      </div>
+    {/if}
+    <input
+      type="search"
+      bind:value={scopeFilter}
+      placeholder={m.keys_scope_filter_placeholder()}
+      aria-label={m.keys_scope_filter_placeholder()}
+    />
+    <div style="max-height:180px;overflow:auto">
+      {#each availableScopeModels as id (id)}
+        <div class="choice">
+          <input id="{prefix}-{id}" type="checkbox" checked={selectedScope.includes(id)} onchange={() => toggleScope(id)} />
+          <label for="{prefix}-{id}" class="mono">{id}</label>
+        </div>
+      {/each}
+    </div>
+    {#if !selectedScope.length}
+      <span class="hint">{m.keys_scope_empty_hint()}</span>
+    {/if}
+  </div>
+{/snippet}
+
 {#if panel?.type === "create"}
   <Modal
     title={m.keys_create_title()}
@@ -171,10 +244,7 @@
         <label for="key-label">{m.keys_label()}</label>
         <input id="key-label" type="text" bind:value={label} placeholder={m.keys_label_placeholder()} required />
       </div>
-      <div class="field">
-        <label for="key-scope">{m.keys_scope_label()}</label>
-        <input id="key-scope" type="text" bind:value={allowedModelsInput} placeholder={m.keys_scope_placeholder()} />
-      </div>
+      {scopePicker("create")}
       <div class="field">
         <label for="key-exp">{m.keys_exp_label()}</label>
         <input id="key-exp" type="number" min="1" max="3650" bind:value={expiresInDays} placeholder={m.keys_exp_placeholder()} />
@@ -232,5 +302,22 @@
         {busy ? m.keys_revoking() : m.keys_revoke_key()}
       </button>
     </div>
+  </Modal>
+{:else if panel?.type === "scope"}
+  {@const target = panel.key}
+  <Modal
+    title={m.keys_scope_edit()}
+    description={target.label}
+    {busy}
+    {error}
+    onClose={() => { panel = null; }}
+  >
+    <form class="editor" onsubmit={(event) => { event.preventDefault(); void saveScope(target); }}>
+      {scopePicker("scope-edit")}
+      <div class="form-actions">
+        <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
+        <button type="submit" class="button primary" disabled={busy}>{m.keys_scope_save()}</button>
+      </div>
+    </form>
   </Modal>
 {/if}

@@ -9,8 +9,11 @@ const apiKey = z.string().trim().min(1).max(4096).regex(/^[\x21-\x7e]+$/);
 const provider = z.string().trim().regex(/^[a-z][a-z0-9_-]{0,31}$/, "Unknown provider");
 export const alias = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
 
-export const createAccountSchema = z.strictObject({ label, provider, apiKey, enabled: z.boolean().default(true) });
-export const updateAccountSchema = z.strictObject({ label, apiKey, enabled: z.boolean() }).partial()
+/** Proxy URL for provider egress; "" clears a stored per-account proxy on update. */
+const proxyUrl = z.string().trim().max(2048);
+
+export const createAccountSchema = z.strictObject({ label, provider, apiKey, enabled: z.boolean().default(true), proxyUrl: proxyUrl.optional() });
+export const updateAccountSchema = z.strictObject({ label, apiKey, enabled: z.boolean(), proxyUrl }).partial()
   .refine((value) => Object.keys(value).length > 0);
 
 export const customModelSchema = z.strictObject({
@@ -39,6 +42,7 @@ export const createCustomProviderSchema = customConnectionSchema.extend({
   enabled: z.boolean().optional(),
   models: customModels.optional(),
   models_source: z.enum(["manual", "fetch"]).optional(),
+  proxyUrl: proxyUrl.optional(),
 });
 export const updateCustomProviderSchema = createCustomProviderSchema.omit({ type: true }).partial()
   .refine((value) => Object.keys(value).length > 0);
@@ -60,6 +64,9 @@ export const createKeySchema = z.strictObject({
   label, expiresInDays: z.int().min(1).max(3650).optional(),
   allowedModels: z.array(z.string().trim().min(1).max(200)).max(256).optional(),
 });
+export const updateKeySchema = z.strictObject({
+  allowedModels: z.array(z.string().trim().min(1).max(200)).max(256).nullable(),
+}).refine((value) => Object.keys(value).length > 0);
 export const freepiPollSchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   pollSecret: z.string().min(1).max(256).optional(),

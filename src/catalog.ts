@@ -31,12 +31,13 @@ interface AccountCredentialRow {
   iv: string | null;
   ciphertext: string | null;
   custom_config: string | null;
+  proxy_url: string | null;
 }
 
 function accountTarget(row: AccountCredentialRow, upstreamModel: string, metadata?: ModelMetadata): RouteTarget {
-  const { account_id, provider, secret_ref, iv, ciphertext, custom_config } = row;
+  const { account_id, provider, secret_ref, iv, ciphertext, custom_config, proxy_url } = row;
   return { account_id, provider, secret_ref, custom_config, upstream_model: upstreamModel, priority: 0, weight: 1,
-    credential: iv && ciphertext ? { iv, ciphertext } : null, metadata };
+    credential: iv && ciphertext ? { iv, ciphertext } : null, metadata, proxy: proxy_url };
 }
 
 export interface ListedModel {
@@ -93,6 +94,12 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
     const supportsVision = capability(entry.supports_vision) ?? capability(capabilities?.image_input ?? capabilities?.vision) ?? inputMods?.includes("image");
     const reasoningParam = supportedParams?.some((param) => param === "reasoning" || param === "include_reasoning" || param === "reasoning_effort");
     const supportsReasoning = capability(entry.supports_reasoning) ?? capability(capabilities?.thinking ?? capabilities?.reasoning) ?? (reasoningParam || undefined);
+    const name = typeof entry.name === "string" && entry.name ? entry.name : undefined;
+    const description = typeof entry.description === "string" && entry.description ? entry.description : undefined;
+    const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
+    const maxCompletion = [topProvider?.max_completion_tokens, entry.max_completion_tokens]
+      .find((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+    const supportedParameters = supportedParams?.filter((param): param is string => typeof param === "string");
 
     if (
       ctx !== undefined ||
@@ -100,7 +107,11 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
       completionPricePerM !== undefined ||
       supportsTools !== undefined ||
       supportsVision !== undefined ||
-      supportsReasoning !== undefined
+      supportsReasoning !== undefined ||
+      name !== undefined ||
+      description !== undefined ||
+      maxCompletion !== undefined ||
+      supportedParameters !== undefined
     ) {
       meta[id] = {
         ...(ctx !== undefined ? { contextLength: ctx } : {}),
@@ -109,6 +120,10 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
         ...(supportsTools !== undefined ? { supportsTools } : {}),
         ...(supportsVision !== undefined ? { supportsVision } : {}),
         ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
+        ...(name !== undefined ? { name } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(maxCompletion !== undefined ? { maxCompletionTokens: maxCompletion } : {}),
+        ...(supportedParameters !== undefined ? { supportedParameters } : {}),
       };
     }
   }
@@ -219,7 +234,7 @@ export async function discoverPrefixedModelsWithMeta(
   modelMetadata: CatalogMetadata;
   accountMetadata: Map<string, CatalogMetadata>;
 }> {
-  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config
+  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();
@@ -282,7 +297,7 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
   if (!Object.hasOwn(adapters, prefix) && !isCustomProviderType(prefix)) return null;
   const upstreamModel = model.slice(slash + 1);
 
-  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config
+  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.provider = ? AND a.enabled = 1 ORDER BY a.created_at, a.id`).bind(prefix).all<AccountCredentialRow>();
@@ -365,7 +380,7 @@ function pickAutoModelForAccount(provider: ProviderName, ids: string[]): string 
  * or an unprefixed model name matched across all enabled accounts' catalogs.
  */
 export async function findAutoTargets(env: Env, model: string, routerHop?: RouterHop): Promise<RouteTarget[] | null> {
-  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config
+  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();

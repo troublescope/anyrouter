@@ -28,6 +28,7 @@ import { usageCounters } from "./src/usage";
 import { ROUTING_OBJECT, type RoutingKey } from "./src/account-cooldown";
 import type { AdminConfig, ComboStrategy } from "./src/admin/contracts";
 import { invalidateRoutingHealth } from "./src/routing-health";
+import { encryptCredential } from "./src/credentials";
 import { redact } from "./src/redact";
 import { exchangeAntigravityCode, resolveAntigravityClientSecret } from "./src/antigravity-oauth";
 import { DEFAULT_TOKEN_SAVER_SETTINGS } from "./src/token-saver";
@@ -1810,6 +1811,77 @@ await scenario("passthrough: embeddings and image generations relay upstream mod
   await img.text();
   const imgCall = mockProvider.calls.slice(before).find((c) => c.url.includes("/images/generations"));
   assert(imgCall?.body.model === "upstream-openai" && imgCall.body.prompt === "a cat", "images must substitute model and keep the client body");
+});
+
+await scenario("models: OpenRouter-shaped enrichment from catalog metadata", async () => {
+  mockProvider.catalogs.set("openai", { data: [{
+    id: openaiKey[1], name: "OpenAI: Upstream OpenAI", description: "Seeded upstream model", context_length: 128000,
+    pricing: { prompt: "0.00000015", completion: "0.0000006" },
+    supported_parameters: ["tools", "temperature", "max_tokens"],
+    architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+    top_provider: { max_completion_tokens: 16384 },
+  }] });
+  const res = await ctx.fetch("/v1/models", { headers: authHeaders });
+  assert(res.status === 200, "models list failed");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const body = await res.json() as any;
+  const byId = new Map(body.data.map((m: { id: string }) => [m.id, m]));
+  const combo = byId.get("openai-only") as Record<string, any> | undefined;
+  assert(combo?.name === "OpenAI: Upstream OpenAI", `combo name enrichment missing: ${JSON.stringify(combo)}`);
+  assert(combo?.context_length === 128000, "combo context_length missing");
+  assert(combo?.pricing?.prompt === "0.00000015" && combo?.pricing?.completion === "0.0000006", `combo pricing mismatch: ${JSON.stringify(combo?.pricing)}`);
+  assert(combo?.architecture?.input_modalities?.includes("image"), "combo architecture must carry the image modality");
+  assert(combo?.supported_parameters?.includes("tools"), "combo supported_parameters must pass through");
+  assert(combo?.top_provider?.max_completion_tokens === 16384, "combo top_provider missing");
+  const discovered = byId.get(`openai/${openaiKey[1]}`) as Record<string, any> | undefined;
+  assert(discovered?.context_length === 128000, "discovered built-in models must carry context_length too");
+});
+
+await scenario("admin keys: PATCH scope updates enforcement live; invalid body rejected", async () => {
+  const adminH = { Authorization: basic, Origin: "https://local.test", "Content-Type": "application/json" };
+  const statusOf = async (p: Promise<Response>) => { const r = await p; await r.text(); return r.status; };
+  const created = await ctx.fetch("/admin/api/keys", {
+    method: "POST", headers: adminH, body: JSON.stringify({ label: "scope-patch", allowedModels: ["openai-only"] }),
+  });
+  assert(created.status === 201, `key create failed: ${created.status}`);
+  const { key, secret } = await created.json();
+  const scoped = { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" };
+  const chatWith = (model: string) => statusOf(postProtocol("/v1/chat/completions", { model, messages: [{ role: "user", content: "Hello" }] }, scoped));
+  try {
+    assert(await chatWith("openai-only") === 200, "created scope must allow openai-only");
+    assert(await chatWith("combo") === 404, "created scope must deny combo");
+    const patch = (patchBody: object) => ctx.fetch(`/admin/api/keys/${key.id}`, { method: "PATCH", headers: adminH, body: JSON.stringify(patchBody) });
+    assert((await patch({ allowedModels: "openai-only" })).status === 400, "non-array scope must be rejected");
+    const widened = await patch({ allowedModels: ["combo"] });
+    assert(widened.status === 200, `scope patch failed: ${widened.status}`);
+    const widenedBody = await widened.json();
+    assert(JSON.stringify(widenedBody.key?.allowedModels) === '["combo"]', "patched scope must round-trip in response");
+    assert(await chatWith("combo") === 200, "patched scope must allow combo");
+    assert(await chatWith("openai-only") === 404, "patched scope must now deny openai-only");
+    assert((await patch({ allowedModels: null })).status === 200, "clearing scope must succeed");
+    assert(await chatWith("openai-only") === 200, "cleared scope must allow everything again");
+  } finally {
+    await ctx.fetch(`/admin/api/keys/${key.id}`, { method: "DELETE", headers: adminH });
+  }
+});
+
+await scenario("proxy: stored per-account proxy dial failure falls back to direct; corrupt value ignored", async () => {
+  const envelope = await encryptCredential(ctx.env.ADMIN_CREDENTIALS_KEY, `${OPENAI_ACCOUNT}:proxy`, "http://127.0.0.1:1");
+  ctx.sqlite.prepare("UPDATE provider_accounts SET proxy_url = ? WHERE id = ?").run(JSON.stringify(envelope), OPENAI_ACCOUNT);
+  try {
+    const res = await chat("openai-only");
+    assert(res.status === 200, `unreachable stored proxy must fall back to direct fetch, got ${res.status}`);
+    await res.text();
+    assert(captured.some((l) => l.includes("proxy_dial_failed_fallback_direct")), "dial fallback must be logged");
+    captured.length = 0;
+    ctx.sqlite.prepare("UPDATE provider_accounts SET proxy_url = 'not-json' WHERE id = ?").run(OPENAI_ACCOUNT);
+    const res2 = await chat("openai-only");
+    assert(res2.status === 200, "corrupt stored proxy must be ignored");
+    await res2.text();
+    assert(captured.some((l) => l.includes("account_proxy_unavailable")), "corrupt proxy must log unavailable");
+  } finally {
+    ctx.sqlite.prepare("UPDATE provider_accounts SET proxy_url = NULL WHERE id = ?").run(OPENAI_ACCOUNT);
+  }
 });
 
 const failed = results.filter((r) => !r.ok);

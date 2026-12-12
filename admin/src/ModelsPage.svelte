@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Copy } from "lucide-svelte";
-  import type { AdminConfig } from "../../src/admin/contracts";
+  import type { AdminConfig, ModelMetadata } from "../../src/admin/contracts";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import * as m from "./paraglide/messages.js";
 
@@ -27,6 +27,27 @@
   function copy(id: string) {
     copiedId = id;
     onCopyModel(id);
+  }
+
+  function formatContext(n: number): string {
+    const scaled = (v: number) => String(Math.round(v * 10) / 10);
+    if (n >= 1_000_000) return `${scaled(n / 1_000_000)}M`;
+    if (n >= 1_000) return `${scaled(n / 1_000)}k`;
+    return String(n);
+  }
+
+  function metaSegments(meta: ModelMetadata): string[] {
+    const segments: string[] = [];
+    if (meta.contextLength !== undefined) segments.push(`${m.models_ctx()} ${formatContext(meta.contextLength)}`);
+    if (meta.promptPricePerM !== undefined || meta.completionPricePerM !== undefined) {
+      const prompt = meta.promptPricePerM !== undefined ? `$${meta.promptPricePerM}` : "—";
+      const completion = meta.completionPricePerM !== undefined ? `$${meta.completionPricePerM}` : "—";
+      segments.push(`${prompt}/${completion} ${m.models_price_per_m()}`);
+    }
+    if (meta.supportsTools) segments.push(m.models_cap_tools());
+    if (meta.supportsVision) segments.push(m.models_cap_vision());
+    if (meta.supportsReasoning) segments.push(m.models_cap_reasoning());
+    return segments;
   }
 </script>
 
@@ -59,7 +80,15 @@
     <ul class="rows model-list">
       {#each filtered.slice(0, limit) as modelId (modelId)}
         <li class="row model-row">
-          <div class="row-content"><code>{modelId}</code></div>
+          <div class="row-content">
+            <code>{modelId}</code>
+            {#if config.modelMetadata?.[modelId]}
+              {@const segments = metaSegments(config.modelMetadata[modelId])}
+              {#if segments.length}
+                <p class="hint mono">{segments.join(" · ")}</p>
+              {/if}
+            {/if}
+          </div>
           <div class="row-actions">
             <button type="button" class="button" onclick={() => copy(modelId)}>
               <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedId === modelId ? m.common_copied() : m.common_copy()}

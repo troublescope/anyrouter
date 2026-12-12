@@ -27,7 +27,7 @@ export function readAdminCache(): CachedAdminData | null {
     }
     return {
       savedAt: parsed.savedAt,
-      accounts: parsed.accounts.map((account) => ({ ...account, needsReauth: account.needsReauth === true })),
+      accounts: parsed.accounts.map((account) => ({ ...account, needsReauth: account.needsReauth === true, hasProxy: account.hasProxy === true })),
       providers: parsed.providers,
       combos: parsed.combos.map((combo) => ({ ...combo, strategy: combo.strategy ?? "priority" })),
       discoveredModels: parsed.discoveredModels,
@@ -43,7 +43,7 @@ export function writeAdminCache(config: AdminConfig): void {
     // Store only safe display fields; never store API keys, OAuth tokens, or router keys.
     const payload: CachedAdminData = {
       savedAt: Date.now(),
-      accounts: config.accounts.map(({ id, label, provider, enabled, credentialSource, cooldownUntilMs, cooldownStatus, needsReauth }) => ({
+      accounts: config.accounts.map(({ id, label, provider, enabled, credentialSource, cooldownUntilMs, cooldownStatus, needsReauth, hasProxy }) => ({
         id,
         label,
         provider,
@@ -52,6 +52,7 @@ export function writeAdminCache(config: AdminConfig): void {
         cooldownUntilMs,
         cooldownStatus,
         needsReauth,
+        hasProxy,
       })),
       providers: [...config.providers],
       combos: config.combos.map((c) => ({

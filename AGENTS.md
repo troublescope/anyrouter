@@ -100,8 +100,11 @@ src/net/                Proxy egress stack ported from Floway: duplex/SocketDial
                         post-handshake sockets), HTTP/1.1-over-stream, CF dialer
                         (cloudflare:sockets) + Node dialer for the harness, and
                         HTTP CONNECT / SOCKS5 / trojan dialers. Configured per
-                        account via the PROVIDER_PROXIES secret (secret_ref →
-                        proxy URL) or DEFAULT_PROXY_URL; executeProvider takes a
+                        account via the dashboard Proxy URL field (encrypted
+                        in provider_accounts.proxy_url, migration 0018),
+                        falling back to the PROVIDER_PROXIES secret
+                        (secret_ref → proxy URL) or DEFAULT_PROXY_URL;
+                        executeProvider takes a
                         transport and falls back to direct fetch when a dial
                         fails before any bytes are sent. src/passthrough.ts
                         relays embeddings/images through the same transports.
@@ -110,7 +113,7 @@ src/admin/              access.ts (Basic auth), routes.ts (CRUD API, ~750 lines)
                         contracts.ts (types shared with the SPA).
 admin/src/              Svelte 5 SPA: App.svelte + one component per page/modal,
                         api.ts (typed fetch wrapper), cache.ts, auto-combo*.ts.
-migrations/             D1 schema 0001-0017. 0011 made provider_accounts.provider
+migrations/             D1 schema 0001-0018. 0011 made provider_accounts.provider
                         free-form text — new built-in providers need NO migration.
 test/                   Vitest (Cloudflare pool): gateway, admin, custom-providers,
                         freepi, rate-limit, redact, ported-features (proxy
