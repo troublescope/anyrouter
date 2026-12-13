@@ -275,6 +275,8 @@ token bundle `{accessToken, refreshToken?, projectId?, email?}`.
   support = write an input translator + output renderer, reuse `routeChat`.
 - Shared cross-layer types live in `src/admin/contracts.ts` and are imported by
   the SPA — keep them framework-free.
+- Svelte files import paraglide as `import * as m`. Never bind a local `m`
+  (loop var, prop) in a Svelte component — it silently shadows the messages.
 - Loops prevented by `x-anyrouter-hop` (max 3): Anyrouter-to-Anyrouter calls
   must use `routedProviderHeaders` (adds the header for `isRouter` adapters,
   throws 508 on same-origin). Custom-provider URLs pointing at this Worker are
