@@ -30,6 +30,7 @@
 
   let panel = $state<Panel | null>(null);
   let testingId = $state<string | null>(null);
+  let testingAll = $state(false);
   let busy = $state(false);
   let deleteError = $state("");
 
@@ -55,6 +56,18 @@
       });
     } finally {
       testingId = null;
+    }
+  }
+
+  async function runTestAll() {
+    if (testingAll || testingId) return;
+    testingAll = true;
+    try {
+      for (const account of config.accounts) {
+        await runTest(account.id);
+      }
+    } finally {
+      testingAll = false;
     }
   }
 
@@ -85,6 +98,9 @@
   {...header}
 >
   {#snippet actions()}
+    <button type="button" class="button" disabled={testingAll || !config.accounts.length} onclick={() => void runTestAll()}>
+      <span>{testingAll ? m.providers_testing() : m.providers_test_all()}</span>
+    </button>
     <button type="button" class="button" disabled={refreshingModels} onclick={() => void onRefreshModels()}>
       <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />
       <span>{refreshingModels ? m.providers_refreshing() : m.providers_refresh_models()}</span>

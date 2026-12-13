@@ -1,20 +1,23 @@
 <script lang="ts">
-  import { GripVertical, Plus } from "lucide-svelte";
+  import { ArrowDown, ArrowUp, ChevronDown, GripVertical, Plus } from "lucide-svelte";
   import type { AdminConfig, Combo } from "../../src/admin/contracts";
   import { remove, saveCombo, type AccountTestResult } from "./api";
   import ComboModal from "./ComboModal.svelte";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import TopologyHero from "./TopologyHero.svelte";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
     header: HeaderProps;
+    /** Bare model id passed from Models "Route" action; opens the create modal prefilled. */
+    routeModel?: string;
     onReload: (notice?: string) => Promise<void>;
   }
 
-  let { config, testResults, header, onReload }: Props = $props();
+  let { config, testResults, header, routeModel = "", onReload }: Props = $props();
 
   type Panel =
     | { type: "add" }
@@ -24,6 +27,15 @@
   let panel = $state<Panel | null>(null);
   let busy = $state(false);
   let deleteError = $state("");
+  let topologyOpen = $state(false);
+  let handledRouteModel = $state("");
+
+  $effect(() => {
+    if (routeModel && routeModel !== handledRouteModel && config.accounts.length > 0) {
+      handledRouteModel = routeModel;
+      panel = { type: "add" };
+    }
+  });
 
   let dragState = $state<{ comboId: string; fromIndex: number } | null>(null);
   let dragOver = $state<{ comboId: string; index: number } | null>(null);
@@ -44,6 +56,10 @@
     } finally {
       busy = false;
     }
+  }
+
+  function moveComboRoute(combo: Combo, index: number, delta: -1 | 1) {
+    void reorderComboRoute(combo, index, index + delta);
   }
 
   async function confirmDelete(combo: Combo) {
@@ -80,6 +96,18 @@
 </PageHeader>
 
 <section class="workspace-section">
+
+  {#if config.combos.length > 0 && (config.topology?.tokens.length ?? 0) > 0}
+    <details class="topology-toggle" bind:open={topologyOpen}>
+      <summary>
+        <ChevronDown size={16} strokeWidth={1.5} class="topology-chevron" aria-hidden="true" />
+        {m.combos_topology_toggle()}
+      </summary>
+      <div class="topology-body">
+        <TopologyHero {config} />
+      </div>
+    </details>
+  {/if}
 
   {#if config.combos.length > 0}
     <ul class="rows">
@@ -119,7 +147,7 @@
                     }}
                   >
                     {#if combo.routes.length > 1}
-                      <GripVertical size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />
+                      <GripVertical size={16} strokeWidth={1.5} class="muted route-grip" aria-hidden="true" />
                     {/if}
                     <span class="priority">{index + 1}</span>
                     <span>
@@ -127,6 +155,28 @@
                       <span class="meta-divider"></span>
                       <code>{target.upstreamModel}</code>
                     </span>
+                    {#if combo.routes.length > 1}
+                      <span class="route-reorder-btns">
+                        <button
+                          type="button"
+                          class="button quiet route-move-btn"
+                          disabled={busy || index === 0}
+                          aria-label={m.combos_move_up()}
+                          onclick={() => moveComboRoute(combo, index, -1)}
+                        >
+                          <ArrowUp size={14} strokeWidth={1.5} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          class="button quiet route-move-btn"
+                          disabled={busy || index === combo.routes.length - 1}
+                          aria-label={m.combos_move_down()}
+                          onclick={() => moveComboRoute(combo, index, 1)}
+                        >
+                          <ArrowDown size={14} strokeWidth={1.5} aria-hidden="true" />
+                        </button>
+                      </span>
+                    {/if}
                   </li>
                 {/each}
               </ol>
@@ -159,6 +209,7 @@
   <ComboModal
     {config}
     {testResults}
+    prefillModel={routeModel}
     onClose={() => { panel = null; }}
     onSaved={(msg) => { panel = null; void onReload(msg); }}
   />
@@ -187,3 +238,36 @@
     </div>
   </Modal>
 {/if}
+
+<style>
+  .topology-toggle {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    margin-block-end: 16px;
+    overflow: hidden;
+  }
+  .topology-toggle summary {
+    display: flex; align-items: center; gap: 8px;
+    padding: 12px 16px;
+    font-size: 14px; font-weight: 500;
+    cursor: pointer;
+    list-style: none;
+    min-block-size: 44px;
+    box-sizing: border-box;
+  }
+  .topology-toggle summary::-webkit-details-marker { display: none; }
+  .topology-chevron { transition: transform 140ms var(--ease); color: var(--muted); }
+  .topology-toggle[open] summary .topology-chevron { transform: rotate(180deg); }
+  .topology-body { border-block-start: 1px solid var(--line); padding: 8px; }
+
+  .route-reorder-btns { display: inline-flex; gap: 2px; margin-inline-start: auto; }
+  .route-move-btn { min-inline-size: 32px; min-block-size: 32px; padding: 0; }
+  @media (hover: hover) {
+    .route-reorder-btns { visibility: hidden; }
+    .route-drag-item:hover .route-reorder-btns,
+    .route-reorder-btns:focus-within { visibility: visible; }
+  }
+  .route-grip { display: none; }
+  @media (hover: hover) { .route-grip { display: inline-block; } }
+</style>

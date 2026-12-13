@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { ArrowRight, Copy, KeyRound, Play } from "lucide-svelte";
+  import { Copy, Download, KeyRound, Play } from "lucide-svelte";
+  import {
+    ANYROUTER_WEBFETCH_SKILL_DESCRIPTION,
+    ANYROUTER_WEBFETCH_SKILL_NAME,
+    renderWebFetchSkill,
+  } from "../../src/skills/webfetch";
   import type { AdminConfig, CreatedRouterKey } from "../../src/admin/contracts";
   import { createKey } from "./api";
   import { copyText } from "./clipboard";
@@ -11,11 +16,10 @@
     config: AdminConfig;
     header: HeaderProps;
     onReload: (notice?: string) => Promise<void>;
-    onNavigateSkills: () => void;
     onNotify: (message: string) => void;
   }
 
-  let { config, header, onReload, onNavigateSkills, onNotify }: Props = $props();
+  let { config, header, onReload, onNotify }: Props = $props();
 
   type ToolId = "opencode" | "cline" | "roocode" | "continue" | "aider" | "codex" | "claude";
 
@@ -298,6 +302,41 @@
       setTimeout(() => { copiedSnippet = false; }, 2000);
     }).catch(() => {});
   }
+
+  const skillPath = "/skills/anyrouter-webfetch/SKILL.md";
+  const skillUrl = `${window.location.origin}${skillPath}`;
+  const skillContent = renderWebFetchSkill(window.location.origin);
+
+  let shellTab = $state<"bash" | "powershell">("bash");
+  let copiedSkill = $state<"" | "link" | "install" | "prompt">("");
+
+  const installCommands = {
+    bash: `mkdir -p .agents/skills/anyrouter-webfetch && curl -fsSL "${skillUrl}" -o .agents/skills/anyrouter-webfetch/SKILL.md`,
+    powershell: `New-Item -ItemType Directory -Force -Path .agents/skills/anyrouter-webfetch | Out-Null; Invoke-WebRequest -Uri "${skillUrl}" -OutFile .agents/skills/anyrouter-webfetch/SKILL.md`,
+  };
+
+  const agentPrompt = `Read ${skillUrl} and install it as a skill.`;
+
+  function copySkillText(text: string, label: string) {
+    void navigator.clipboard?.writeText(text).then(() => {
+      copiedSkill = text === agentPrompt ? "prompt" : "install";
+      onNotify(m.skills_copied_notice({ label }));
+      setTimeout(() => { copiedSkill = ""; }, 2000);
+    }).catch(() => {});
+  }
+
+  function downloadSkill() {
+    const blob = new Blob([skillContent], { type: "text/markdown;charset=utf-8" });
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = "SKILL.md";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+    onNotify(m.skills_downloaded_notice());
+  }
 </script>
 
 <PageHeader
@@ -306,10 +345,6 @@
   {...header}
 >
   {#snippet actions()}
-    <button type="button" class="button quiet" onclick={onNavigateSkills}>
-      <span>{m.setup_webfetch_skill()}</span>
-      <ArrowRight size={16} strokeWidth={1.5} aria-hidden="true" />
-    </button>
     <button
       type="button"
       class="button primary"
@@ -379,7 +414,7 @@
     {/each}
   </div>
 
-  <article class="skill-card">
+  <article class="skill-card" style="margin-block-start: 16px;">
     <div class="skill-card-head">
       <div>
         <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
@@ -422,6 +457,63 @@
         {/each}
       </ol>
     </div>
+  </article>
+
+  <article class="skill-card" style="margin-block-start: 16px;" aria-labelledby="skills-card-title">
+    <div class="skill-card-head">
+      <div>
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <h3 id="skills-card-title">{m.skills_title()}</h3>
+          <span class="badge active">{m.skills_public_badge()}</span>
+        </div>
+        <p class="skill-desc">{m.skills_description()}</p>
+      </div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <button type="button" class="button" onclick={() => copySkillText("prompt", m.skills_label_prompt())}>
+          <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
+          <span>{copiedSkill === "prompt" ? m.common_copied() : m.skills_copy_agent_prompt()}</span>
+        </button>
+        <button type="button" class="button" onclick={downloadSkill}>
+          <Download size={16} strokeWidth={1.5} aria-hidden="true" />
+          <span>{m.skills_download()}</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="skill-install-box">
+      <div class="skill-install-head">
+        <div class="preset-pills" role="tablist" aria-label={m.skills_shell_aria()}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={shellTab === "bash"}
+            class={`preset-btn${shellTab === "bash" ? " active" : ""}`}
+            onclick={() => { shellTab = "bash"; }}
+          >
+            Bash
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={shellTab === "powershell"}
+            class={`preset-btn${shellTab === "powershell" ? " active" : ""}`}
+            onclick={() => { shellTab = "powershell"; }}
+          >
+            PowerShell
+          </button>
+        </div>
+        <button type="button" class="button primary" onclick={() => copySkillText("install", m.skills_label_install())}>
+          <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
+          <span>{copiedSkill === "install" ? m.common_copied() : m.skills_copy_install()}</span>
+        </button>
+      </div>
+      <pre class="skill-code"><code>{installCommands[shellTab]}</code></pre>
+    </div>
+
+    <details class="skill-preview-wrap">
+      <summary class="skill-preview-label">{m.skills_preview_label()} (<code class="mono">{skillPath}</code>)</summary>
+      <pre class="skill-preview"><code>{skillContent}</code></pre>
+    </details>
   </article>
 </section>
 

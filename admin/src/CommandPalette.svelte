@@ -4,7 +4,7 @@
   import type { AdminConfig } from "../../src/admin/contracts";
   import * as m from "./paraglide/messages.js";
 
-  export type PageId = "dashboard" | "accounts" | "models" | "combos" | "keys" | "webfetch" | "skills" | "setup";
+  export type PageId = "dashboard" | "accounts" | "models" | "combos" | "keys" | "webfetch" | "tokensaver" | "setup";
 
   interface CommandItem {
     id: string;
@@ -40,13 +40,13 @@
   let allItems = $derived.by<CommandItem[]>(() => {
     const pages: CommandItem[] = [
       { id: "page-dashboard", group: m.command_palette_group_pages(), title: m.sidebar_dashboard(), meta: m.command_palette_page_dashboard_meta(), icon: "page", action: () => onNavigate("dashboard") },
+      { id: "page-setup", group: m.command_palette_group_pages(), title: m.sidebar_agent_setup(), meta: m.command_palette_page_setup_meta(), icon: "page", action: () => onNavigate("setup") },
       { id: "page-accounts", group: m.command_palette_group_pages(), title: m.sidebar_providers(), meta: m.command_palette_page_accounts_meta({ count: config?.accounts.length ?? 0 }), icon: "page", action: () => onNavigate("accounts") },
       { id: "page-models", group: m.command_palette_group_pages(), title: m.sidebar_models(), meta: m.command_palette_page_models_meta({ count: config?.discoveredModels.length ?? 0 }), icon: "page", action: () => onNavigate("models") },
       { id: "page-combos", group: m.command_palette_group_pages(), title: m.combos_title(), meta: m.command_palette_page_combos_meta({ count: config?.combos.length ?? 0 }), icon: "page", action: () => onNavigate("combos") },
       { id: "page-keys", group: m.command_palette_group_pages(), title: m.sidebar_router_keys(), meta: m.command_palette_page_keys_meta({ count: config?.keys.length ?? 0 }), icon: "page", action: () => onNavigate("keys") },
       { id: "page-webfetch", group: m.command_palette_group_pages(), title: m.sidebar_webfetch(), meta: config?.firecrawlConfigured ? m.command_palette_webfetch_configured() : m.command_palette_webfetch_unconfigured(), icon: "page", action: () => onNavigate("webfetch") },
-      { id: "page-skills", group: m.command_palette_group_pages(), title: m.sidebar_skills(), meta: m.command_palette_page_skills_meta(), icon: "page", action: () => onNavigate("skills") },
-      { id: "page-setup", group: m.command_palette_group_pages(), title: m.sidebar_agent_setup(), meta: m.command_palette_page_setup_meta(), icon: "page", action: () => onNavigate("setup") },
+      { id: "page-tokensaver", group: m.command_palette_group_pages(), title: m.token_saver_title(), meta: config?.tokenSaver.enabled ? m.command_palette_webfetch_configured() : m.command_palette_webfetch_unconfigured(), icon: "page", action: () => onNavigate("tokensaver") },
     ];
 
     const combos: CommandItem[] = (config?.combos ?? []).map((c) => ({

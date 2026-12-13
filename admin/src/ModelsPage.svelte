@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { Copy } from "lucide-svelte";
+  import { Copy, Layers3 } from "lucide-svelte";
   import type { AdminConfig, ModelMetadata } from "../../src/admin/contracts";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import { providerLabels } from "./health";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
@@ -10,9 +11,10 @@
     refreshing?: boolean;
     onRefresh: () => Promise<void>;
     onCopyModel: (modelId: string) => void;
+    onRouteModel: (modelId: string) => void;
   }
 
-  let { config, header, refreshing = false, onRefresh, onCopyModel }: Props = $props();
+  let { config, header, refreshing = false, onRefresh, onCopyModel, onRouteModel }: Props = $props();
 
   let filter = $state("");
   let limit = $state(50);
@@ -44,6 +46,18 @@
   function copy(id: string) {
     copiedId = id;
     onCopyModel(id);
+  }
+
+  function servedBy(modelId: string): string[] {
+    const providers = new Set<string>();
+    for (const account of config.accounts) {
+      if (account.custom) {
+        if (account.custom.models.some((cm) => cm.id === modelId)) providers.add(account.provider);
+      } else if (modelId.startsWith(`${account.provider}/`)) {
+        providers.add(account.provider);
+      }
+    }
+    return [...providers];
   }
 
   function formatContext(n: number): string {
@@ -120,8 +134,14 @@
                 <p class="hint mono">{segments.join(" · ")}</p>
               {/if}
             {/if}
+            {#if servedBy(modelId).length > 0}
+              <p class="hint">{m.models_served_by()} {servedBy(modelId).map((p) => providerLabels[p] ?? p).join(", ")}</p>
+            {/if}
           </div>
           <div class="row-actions">
+            <button type="button" class="button" onclick={() => onRouteModel(modelId)} aria-label={`${m.models_route_this()}: ${modelId}`}>
+              <Layers3 size={16} strokeWidth={1.5} aria-hidden="true" /> {m.models_route_this()}
+            </button>
             <button type="button" class="button" onclick={() => copy(modelId)}>
               <Copy size={16} strokeWidth={1.5} aria-hidden="true" /> {copiedId === modelId ? m.common_copied() : m.common_copy()}
             </button>

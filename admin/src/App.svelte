@@ -2,7 +2,6 @@
   import { onDestroy, onMount } from "svelte";
   import {
     Activity,
-    BookOpen,
     Contrast,
     Globe,
     KeyRound,
@@ -21,10 +20,10 @@
   import CombosPage from "./CombosPage.svelte";
   import Dashboard from "./Dashboard.svelte";
   import KeysPage from "./KeysPage.svelte";
+  import TokenSaverPage from "./TokenSaverPage.svelte";
   import ModelsPage from "./ModelsPage.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
   import ProvidersPage from "./ProvidersPage.svelte";
-  import SkillsPage from "./SkillsPage.svelte";
   import WebFetchPage from "./WebFetchPage.svelte";
   import { currentLocale } from "./locale";
   import * as m from "./paraglide/messages.js";
@@ -43,6 +42,7 @@
   let liveEnabled = $state(true);
   let livePulse = $state(false);
   let refreshing = $state(false);
+  let routeToModel = $state("");
   let testResults = $state<Record<string, AccountTestResult>>({});
   let locale = $state(currentLocale());
 
@@ -168,6 +168,24 @@
     onToggleLive: () => { liveEnabled = !liveEnabled; },
     onRefresh: () => void reload(),
   });
+
+  type NavItem = { id: PageId; label: string; icon: typeof Activity };
+  const navSections: { labelKey: string; label: string; items: NavItem[] }[] = $derived([
+    { labelKey: "monitor", label: m.nav_section_monitor(), items: [
+      { id: "dashboard", label: m.sidebar_dashboard(), icon: Activity },
+    ] },
+    { labelKey: "setup", label: m.nav_section_setup(), items: [
+      { id: "setup", label: m.sidebar_agent_setup(), icon: Wrench },
+      { id: "accounts", label: m.sidebar_providers(), icon: Server },
+      { id: "models", label: m.sidebar_models(), icon: Search },
+      { id: "combos", label: m.sidebar_combos(), icon: Layers3 },
+      { id: "keys", label: m.sidebar_router_keys(), icon: KeyRound },
+    ] },
+    { labelKey: "features", label: m.nav_section_features(), items: [
+      { id: "webfetch", label: m.sidebar_webfetch(), icon: Globe },
+      { id: "tokensaver", label: m.token_saver_title(), icon: ShieldCheck },
+    ] },
+  ]);
 </script>
 
 <div class="shell">
@@ -200,56 +218,25 @@
     </button>
 
     <nav aria-label={m.common_nav_label()}>
-      <ul>
-        <li>
-          <button type="button" class={activePage === "dashboard" ? "active" : ""} onclick={() => { activePage = "dashboard"; }}>
-            <span class="nav-left"><Activity size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_dashboard()}</span>
-            <span class="nav-count">{loading || !config ? "…" : config.recentLogs.length}</span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class={activePage === "accounts" ? "active" : ""} onclick={() => { activePage = "accounts"; }}>
-            <span class="nav-left"><Server size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_providers()}</span>
-            <span class="nav-count">{config?.accounts.length ?? 0}</span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class={activePage === "models" ? "active" : ""} onclick={() => { activePage = "models"; }}>
-            <span class="nav-left"><Search size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_models()}</span>
-            <span class="nav-count">{config?.discoveredModels.length ?? 0}</span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class={activePage === "combos" ? "active" : ""} onclick={() => { activePage = "combos"; }}>
-            <span class="nav-left"><Layers3 size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_combos()}</span>
-            <span class="nav-count">{config?.combos.length ?? 0}</span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class={activePage === "keys" ? "active" : ""} onclick={() => { activePage = "keys"; }}>
-            <span class="nav-left"><KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_router_keys()}</span>
-            <span class="nav-count">{config?.keys.length ?? 0}</span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class={activePage === "webfetch" ? "active" : ""} onclick={() => { activePage = "webfetch"; }}>
-            <span class="nav-left"><Globe size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_webfetch()}</span>
-            <span class="nav-count">{config?.firecrawlConfigured ? m.sidebar_webfetch_on() : m.sidebar_webfetch_off()}</span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class={activePage === "skills" ? "active" : ""} onclick={() => { activePage = "skills"; }}>
-            <span class="nav-left"><BookOpen size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_skills()}</span>
-            <span class="nav-count">1</span>
-          </button>
-        </li>
-        <li>
-          <button type="button" class={activePage === "setup" ? "active" : ""} onclick={() => { activePage = "setup"; }}>
-            <span class="nav-left"><Wrench size={16} strokeWidth={1.5} aria-hidden="true" /> {m.sidebar_agent_setup()}</span>
-            <span class="nav-count">7</span>
-          </button>
-        </li>
-      </ul>
+      {#each navSections as section (section.labelKey)}
+        <div class="nav-section">
+          <div class="nav-section-label">{section.label}</div>
+          <ul>
+            {#each section.items as item (item.id)}
+              <li>
+                <button
+                  type="button"
+                  class={activePage === item.id ? "active" : ""}
+                  aria-current={activePage === item.id ? "page" : undefined}
+                  onclick={() => { activePage = item.id; }}
+                >
+                  <span class="nav-left"><item.icon size={16} strokeWidth={1.5} aria-hidden="true" /> {item.label}</span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/each}
     </nav>
 
     <div class="rail-footer-group">
@@ -301,7 +288,10 @@
       {/if}
       {#if activePage === "dashboard"}
         <Dashboard {config} {testResults} {livePulse} header={headerProps}
-          onTokenSaverSaved={(settings) => { if (config) config.tokenSaver = settings; }} />
+          onNavigate={(page) => { activePage = page; }} />
+      {:else if activePage === "tokensaver"}
+        <TokenSaverPage {config} header={headerProps}
+          onSaved={(settings) => { if (config) config.tokenSaver = settings; }} />
       {:else if activePage === "accounts"}
         <ProvidersPage
           {config}
@@ -319,21 +309,19 @@
           refreshing={refreshing}
           onRefresh={async () => { await reload(false, { refresh: true }); showNotice(m.models_catalog_refreshed()); }}
           onCopyModel={copyModel}
+          onRouteModel={(modelId) => { routeToModel = modelId; activePage = "combos"; }}
         />
       {:else if activePage === "combos"}
-        <CombosPage {config} {testResults} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        <CombosPage {config} {testResults} header={headerProps} routeModel={routeToModel} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "keys"}
         <KeysPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "webfetch"}
         <WebFetchPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
-      {:else if activePage === "skills"}
-        <SkillsPage header={headerProps} onNotify={showNotice} />
       {:else if activePage === "setup"}
         <AgentSetupPage
           {config}
           header={headerProps}
           onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }}
-          onNavigateSkills={() => { activePage = "skills"; }}
           onNotify={showNotice}
         />
       {/if}

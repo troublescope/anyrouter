@@ -10,13 +10,15 @@
 
   interface Props {
     combo?: Combo;
+    /** Bare catalog model id to prefill as a single route in create mode (Models → Route action). */
+    prefillModel?: string;
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
     onClose: () => void;
     onSaved: (message: string) => void;
   }
 
-  let { combo, config, testResults, onClose, onSaved }: Props = $props();
+  let { combo, prefillModel, config, testResults, onClose, onSaved }: Props = $props();
   let accounts = $derived(config.accounts);
 
   // The modal owns a draft initialized when it opens, not on a config refresh.
@@ -26,9 +28,11 @@
   let routes = $state<(ComboTarget & { reason?: string })[]>(untrack(() =>
     combo?.routes.length
       ? combo.routes.map((r) => ({ ...r, weight: r.weight ?? 1 }))
-      : config.accounts[0]
-        ? [{ accountId: config.accounts[0].id, upstreamModel: "", weight: 1 }]
-        : [],
+      : prefillModel && config.accounts[0]
+        ? [{ accountId: config.accounts[0].id, upstreamModel: prefillModel, weight: 1 }]
+        : config.accounts[0]
+          ? [{ accountId: config.accounts[0].id, upstreamModel: "", weight: 1 }]
+          : [],
   ));
   let busy = $state(false);
   let error = $state("");
