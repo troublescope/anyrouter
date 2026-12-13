@@ -207,7 +207,7 @@ describe("admin dashboard", () => {
     expect(await decryptCredential(env.ADMIN_CREDENTIALS_KEY, id, latest!)).toBe("fake-replacement-key");
     expect((await config()).accounts).toEqual([{
       id, label: "OpenAI primary", provider: "openai", enabled: false, credentialSource: "encrypted",
-      cooldownUntilMs: null, cooldownStatus: null, needsReauth: false,
+      cooldownUntilMs: null, cooldownStatus: null, needsReauth: false, hasProxy: false,
     }]);
     expect((await admin(`/api/accounts/${id}`, { method: "DELETE" })).status).toBe(204);
     expect(await query.first()).toBeNull();
@@ -287,7 +287,7 @@ describe("admin dashboard", () => {
     expect((await admin(`/api/keys/${revokedOne.id}`, { method: "DELETE" })).status).toBe(204);
     expect((await admin(`/api/keys/${revokedTwo.id}`, { method: "DELETE" })).status).toBe(204);
     expect((await admin(`/api/keys/${revokedOne.id}?permanent=true`, { method: "DELETE" })).status).toBe(204);
-    expect((await config()).keys.map((k) => k.label)).toEqual(["Active", "Revoked two"]);
+    expect((await config()).keys.map((k) => k.label)).toEqual(["Revoked two", "Active"]);
     // Deleting again (or an unknown id) is a 404.
     expect((await admin(`/api/keys/${revokedOne.id}?permanent=true`, { method: "DELETE" })).status).toBe(404);
     const cleared = await admin("/api/keys/clear-revoked", { method: "POST", body: {} });

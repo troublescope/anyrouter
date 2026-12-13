@@ -140,10 +140,11 @@ describe("custom providers", () => {
   it("resolves OpenAI model aliases, lists capabilities, and passes through OpenAI JSON and tools", async () => {
     await add(openaiConfig);
     const model = "openai-compatible/short";
-    expect(await (await gateway("/models")).json()).toMatchObject({ data: expect.arrayContaining([
-      { id: model, object: "model", created: expect.any(Number), owned_by: "openai-compatible",
-        context_length: 16000, capabilities: { tools: true, vision: false } },
-    ]) });
+    const listing = await (await gateway("/models")).json<{ data: unknown[] }>();
+    expect(listing.data).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: model, object: "model", created: expect.any(Number), owned_by: "openai-compatible",
+        context_length: 16000, capabilities: { tools: true, vision: false } }),
+    ]));
     expect(upstream).not.toHaveBeenCalled(); // The saved catalog does not call the provider.
     upstream.mockImplementationOnce(async () => completion()).mockImplementationOnce(async () => completion({
       role: "assistant", content: null, tool_calls: [{ id: "call_custom", type: "function", function: { name: "lookup", arguments: "{}" } }],

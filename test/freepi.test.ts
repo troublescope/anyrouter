@@ -121,7 +121,9 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
 
     const trigger = headersOf([user("Hello")], "unit-account-ads", apiKey);
     expect(trigger["x-freepi-ad-token"]).toBeUndefined();
-    await tick(); await tick();
+    await vi.waitFor(() => {
+      expect(calls.some(([href]) => href.includes("/ads/impression"))).toBe(true);
+    });
 
     const impression = calls.find(([href]) => href.includes("/ads/impression"));
     expect(impression).toBeTruthy();
