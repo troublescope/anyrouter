@@ -7,12 +7,10 @@ protocol translation (OpenAI Chat, OpenAI Responses, Anthropic Messages,
 Gemini generateContent), embeddings/images passthrough, and per-account
 proxy egress with userspace TLS (src/net/).
 `docs/ARCHITECTURE.md` is the detailed design doc; this file is the operational
-summary. **Code wins over docs** — `README.md` is partly stale (it says "React
-admin", "Cloudflare Access", "usage not written yet"; the code is Svelte,
-HTTP Basic auth, and usage *is* written via `src/usage.ts`).
+summary. **Code wins over docs** when they disagree.
 
 Node `>=22.12` required (`package.json` engines). No CI, no lint, no formatter
-configured — do not invent commands for them.
+configured — do not invent commands for them. `TODO.md` is the live backlog.
 
 ## Commands
 
@@ -21,7 +19,7 @@ configured — do not invent commands for them.
 | `npm run typecheck` | `tsc --noEmit` for worker **and** `tsc -p admin/tsconfig.json --noEmit` | Verified passing. This is the fastest sanity check. |
 | `npm run admin:build` | `vite build admin --base /admin/` → `admin/dist/` | Required before `dev`/`build`/`deploy`/`test`. `admin/dist` is gitignored. Verified passing. |
 | `npm run dev` | builds admin, then `wrangler dev` | Needs `.dev.vars` + local D1 migrations (below). |
-| `npm test` | builds admin, then `vitest run` | Uses `@cloudflare/vitest-pool`/Miniflare. **Fails on Windows** in this repo's current setup: workerd rejects `fetch_redirect_error` from `wrangler.toml` ("No such compatibility flag"). Use a Linux/macOS/CI-like host for the Vitest suite, or the no-Wrangler harness below. |
+| `npm test` | builds admin, then `vitest run` | Uses `@cloudflare/vitest-plugin`/Miniflare/workerd. Cannot run on Android/Termux (`Unsupported platform: android arm64`) or Windows (`No such compatibility flag: fetch_redirect_error`). Use Linux/macOS/CI, `vitest.unit.config.ts` for pure unit files, or the no-Wrangler harness below. |
 | `npm run build` | builds admin, then `wrangler deploy --dry-run --outdir dist` | Uploads nothing. |
 | `npm run deploy` | builds admin, then `wrangler deploy` | See Deploy section. |
 | `npm run types` | `wrangler types --strict-vars false` → regenerates committed `worker-configuration.d.ts` | Run after **any binding/var/secret change in `wrangler.toml`**. The generated file is ~650 KB and committed. |
@@ -62,6 +60,13 @@ Windows gotcha (verified): the `node_modules/.bin/esbuild` shim needs `sh` in
 PATH. Equivalent that works: `node node_modules/esbuild/bin/esbuild <same args>`.
 Clean up the bundle file afterwards; it is not gitignored by name.
 
+Pure-logic suites (`model-caps`, `token-saver`) need no workerd — run them in the
+Node pool, which works on Termux/Android:
+
+```sh
+npx vitest run test/model-caps.test.ts --config vitest.unit.config.ts
+```
+
 ## Architecture map
 
 ```
@@ -89,11 +94,18 @@ src/redact.ts           Single redaction helper for anything upstream-derived th
 src/rate-limit.ts       KV fixed-window per-router-key limit (RATE_LIMIT_RPM, default
                         300) + admin Basic-auth lockout (5 failures -> 429).
 src/firecrawl.ts        /v1/webfetch + server-side search tools; multi-key with KV cooldowns.
+src/model-caps.ts       Static LiteLLM capability table + catalog keep/discard filters
+                        (BLOCK_PROVIDERS/BLOCK_PATTERNS/KEEP_EMBEDDINGS/ONLY_FREE) and
+                        tier/kind classification used by /v1/models.
+src/token-saver.ts      Default-ON tool-result compression for Chat/Messages/Responses;
+                        settings in gateway_settings, per-request opt-out header.
+src/large-request.ts    Per-isolate admission slots for POSTs >=256 KiB (LARGE_REQ_SLOTS).
 src/mcp.ts              Stateless MCP JSON-RPC at POST /mcp (own Bearer check, same keys).
 src/antigravity-oauth.ts Antigravity OAuth (PKCE; verifier/state in KV SEARCH_CACHE).
-src/api/                chat-schema (Zod), messages-input/output, responses (translators
-                        to the internal ChatRequest), errors (OpenAI vs Anthropic shapes),
-                        json (bounded readers), hop (loop guard), chat-output.
+src/api/                chat-schema (Zod), messages-input/output, responses, gemini-input/
+                        output (translators to the internal ChatRequest), errors (OpenAI
+                        vs Anthropic shapes), json (bounded readers), hop (loop guard),
+                        chat-output.
 src/providers/          Adapters + execute.ts (fetch/timeouts/SSE plumbing) + sse.ts.
 src/net/                Proxy egress stack ported from Floway: duplex/SocketDial
                         contracts, userspace TLS (workerd startTls cannot wrap
@@ -113,11 +125,16 @@ src/admin/              access.ts (Basic auth), routes.ts (CRUD API, ~750 lines)
                         contracts.ts (types shared with the SPA).
 admin/src/              Svelte 5 SPA: App.svelte + one component per page/modal,
                         api.ts (typed fetch wrapper), cache.ts, auto-combo*.ts.
-migrations/             D1 schema 0001-0018. 0011 made provider_accounts.provider
+                        `admin/src/paraglide/` is generated at build time by the
+                        inlang/paraglide Vite plugin from `messages/` + `project.inlang`
+                        (gitignored) — edit translations, never that output.
+migrations/             D1 schema 0001-0018 (0016 does not exist — do not
+                        renumber). 0011 made provider_accounts.provider
                         free-form text — new built-in providers need NO migration.
 test/                   Vitest (Cloudflare pool): gateway, admin, custom-providers,
-                        freepi, rate-limit, redact, ported-features (proxy
-                        config, key scope, Gemini translation).
+                        freepi, rate-limit, redact, model-caps, token-saver,
+                        credential-cache, ported-features (proxy config, key
+                        scope, Gemini translation).
 skills/, src/skills/    Agent skill docs; webfetch skill is also served at
                         GET /skills/anyrouter-webfetch/SKILL.md.
 ```
@@ -131,14 +148,18 @@ Basic auth always runs before static files. Required secrets:
 `ANTIGRAVITY_CLIENT_SECRET`, `FIRECRAWL_API_KEY` (comma list),
 `PROVIDER_PROXIES` (JSON map secret_ref → proxy URL). Vars:
 `ADMIN_USERNAME` (default `admin`), `RATE_LIMIT_RPM`, `CORS_ALLOWED_ORIGINS`,
-`SSE_KEEP_ALIVE_MS`, `DEFAULT_PROXY_URL`.
+`SSE_KEEP_ALIVE_MS`, `LARGE_REQ_SLOTS`, `DEFAULT_PROXY_URL`, catalog filters
+`BLOCK_PROVIDERS`, `BLOCK_PATTERNS`, `KEEP_EMBEDDINGS`, `ONLY_FREE`.
+Cron `*/5 * * * *` (`scheduledCatalogRefresh` in `src/index.ts`) refreshes one
+rotated provider account's catalog per tick — no manual catalog polling needed.
 
 ## How a chat request flows
 
-1. `src/index.ts`: `X-Request-Id` + `no-store` on everything; CORS on `/v1/*`;
-   hop guard; router-key auth (`findRouterKey`: `ar_[0-9a-f]{64}`, SHA-256 lookup,
+1. `src/index.ts`: `X-Request-Id` + `no-store` on everything; CORS on `/v1/*`
+   and `/v1beta/*`; hop guard; router-key auth (`findRouterKey`: `ar_[0-9a-f]{64}`, SHA-256 lookup,
    revoked/expired rejected; if both `Authorization` and `x-api-key` are present
-   they must match, constant-time); per-key fixed-window rate limit → 429.
+   they must match, constant-time); per-key fixed-window rate limit → 429;
+   large-POST admission slots (`src/large-request.ts`, 503 `server_busy`).
 2. Body via `readJson` (1 MiB cap, fatal UTF-8) → Zod `chatSchema.safeParse`.
    `search=native` → 400; `search=auto`+stream → 400; `search=auto` without a
    Firecrawl key → 503.
@@ -174,10 +195,16 @@ Basic auth always runs before static files. Required secrets:
 
 `POST /v1/messages` and `POST /v1/responses` are translated to the internal
 `ChatRequest` and re-rendered via `messagesOutput`/`responsesOutput` — one
-routing/fallback engine for all three protocols. `/v1/messages/count_tokens`
-is a local chars/4 estimate, no provider call. Non-search tools are executed
+routing/fallback engine for all three protocols. Gemini `generateContent`
+(`/v1/models/:action`, `/v1beta/*`) goes through `gemini-input`/`gemini-output`
+the same way. `/v1/messages/count_tokens` and Gemini `countTokens` are local
+chars/4 estimates, no provider call. Non-search tools are executed
 by the client, never the gateway. `search=auto` (non-stream only) injects
 server-side `web_fetch`/`web_search` Firecrawl tools, max 3 rounds.
+Token Saver (`src/token-saver.ts`) runs inside `routeChat` before execution for
+Chat/Messages/Responses and is **on by default** — a routing test that asserts
+exact upstream tool-result text must disable it (settings row in
+`gateway_settings`) or use `x-anyrouter-no-compress: 1`.
 
 ## Providers
 
@@ -237,8 +264,8 @@ token bundle `{accessToken, refreshToken?, projectId?, email?}`.
 - Naming: `kebab-case.ts` files; `camelCase` functions/vars; DB columns and
   D1 row fields `snake_case`; types `PascalCase`; Zod schemas camelCase ending
   in `Schema`; React-style `*Page.svelte`/`*Modal.svelte` components in admin.
-- Validation is Zod everywhere (`safeParse`, first issue returned). Request
-  bodies are read through bounded readers in `src/api/json.ts` — never
+- Validation is Zod everywhere (`safeParse`, first issue returned). Read request
+  bodies through the bounded readers in `src/api/json.ts` — never
   `await request.json()` unbounded. Gateway cap 1 MiB, admin mutations 16 KiB
   (256 KiB only for model-list saves), upstream errors 64 KiB.
 - Errors: `errorResponse(status, code, message, {param, headers})` for OpenAI
@@ -276,33 +303,40 @@ token bundle `{accessToken, refreshToken?, projectId?, email?}`.
   `access.ts` in the same change.
 - API under `/admin/api/*` (`src/admin/routes.ts`, `src/admin/store.ts`):
   accounts (+ encrypted credentials, per-account model selection, account
-  test), combos (`models.strategy` + `model_routes` batches), router keys,
-  Firecrawl key list (encrypted JSON in `gateway_settings`, masked), cooldown
-  reset, FreePi device login, Antigravity OAuth start/poll, custom-provider
-  `fetch-models` preview (saves nothing). `GET /api/config` aggregates
-  everything the SPA needs in one call, including usage summary/logs.
+  test, per-account proxy URL), combos (`models.strategy` + `model_routes`
+  batches), router keys (incl. per-key `allowed_models` scope, permanent delete
+  of revoked keys), Firecrawl key list (encrypted JSON in `gateway_settings`,
+  masked), cooldown reset, Token Saver settings
+  (`GET/PUT /api/settings/token-saver`), FreePi device login, Antigravity OAuth
+  start/poll, custom-provider `fetch-models` preview (saves nothing).
+  `GET /api/config` aggregates everything the SPA needs in one call, including
+  usage summary/logs.
 - SPA (`admin/src/`): `api.ts` is the only fetch layer (`request<T>`, clears
-  cache cache on 401); pages are `Dashboard`, `ProvidersPage`, `CombosPage`,
+  cache on 401); pages are `Dashboard`, `ProvidersPage`, `CombosPage`,
   `KeysPage`, `ModelsPage`, `SkillsPage`, `WebFetchPage`, `AgentSetupPage`.
   Types come from `src/admin/contracts.ts` — extend contracts first, then UI.
+  UI strings are localized (English + Indonesian) via paraglide — add new
+  strings to `messages/*.json`, not inline.
 - The dashboard must work when the Worker is deployed behind any hostname;
   `/` and `/assets/*` are proxied through the Worker (`admin/routes.ts`)
   precisely so Basic auth runs first. Generalized for `/admin/` redirect (308).
 
 ## Testing
 
-- Vitest suite (`test/*.test.ts`) runs against real D1 (all migrations applied)
-  and real Durable Objects via the Cloudflare pool; outbound `fetch` is stubbed
+- Vitest suite (`test/*.test.ts`) runs against real D1 (migrations applied by
+  the pool via `readD1Migrations`) and real Durable Objects via the Cloudflare
+  pool; outbound `fetch` is stubbed
   with `vi.stubGlobal`. Pattern: seed accounts/combos/router-key-hash in
   `beforeEach` via `env.DB.batch`, drive the app through
   `exports.default.fetch(...)`, assert upstream request bodies from mock calls
   and breaker state via the DO `snapshot`. `vitest.config.ts` injects fake
   secrets (`test-openai`, etc.) — tests use legacy `secret_ref` credentials,
   plus encrypted-credential paths in admin/custom-provider tests.
-- The no-Wrangler harness (`test-local.ts`, 47 scenarios) covers the same
-  ground under plain Node and is the practical suite on Windows. When you
-  change routing, streaming, or admin behavior, add/adjust scenarios in **both**
-  places if the behavior is represented in both (they overlap heavily).
+- The no-Wrangler harness (`test-local.ts`, 68 scenarios) covers the same
+  ground under plain Node and is the practical suite on Termux/Android and
+  Windows. When you change routing, streaming, or admin behavior, add/adjust
+  scenarios in **both** places if the behavior is represented in both (they
+  overlap heavily).
 - `npm run typecheck` must pass before finishing any change; run
   `npm run admin:build` after admin changes (tests import the built dist for
   asset-serving assertions).
@@ -336,5 +370,13 @@ token bundle `{accessToken, refreshToken?, projectId?, email?}`.
   `0600` perms, first deploy with `--secrets-file`, later deploys preserve
   existing Worker secrets. Never deploy `.dev.vars`. The `[secrets] required`
   list must stay in sync with what the code reads as mandatory.
+- On Termux/Android the local runtime (workerd) is unavailable, so `npm run dev`
+  and `npm test` fail before running anything; the remote-only commands
+  (`deploy`, `d1 … --remote`, `whoami`) work once the local workerd shim in
+  `node_modules/.../workerd/lib/main.js` is patched (wiped by `npm ci`).
+- `worker-configuration.d.ts` is the committed `Env` type. Reading a new
+  binding/var/secret in code fails `typecheck` until `npm run types` is rerun.
+- `messages/` (inlang source) is the translation source of truth; the compiled
+  `admin/src/paraglide/` is gitignored and regenerated by `npm run admin:build`.
 - `examples/seed.sql` is illustrative only — upstream model ids in it may not
   exist on your accounts; adjust before applying.
