@@ -81,7 +81,7 @@ export const protectAdmin: MiddlewareHandler<{ Bindings: Env }> = async (c, next
 
   await next();
   // SHA-256 of the inline theme bootstrap in admin/index.html, including whitespace.
-  c.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'sha256-ASAuP7liK+zOo6UvNErxnwDvOd9Wx8kLpf0QDvwUWMo='; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  c.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'sha256-+wRbTD+ybV/bd0zt9Dx0ErlEtic7ogwj6yDvdibrdF4='; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
   c.header("Referrer-Policy", "no-referrer");
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Cache-Control", "no-store");
