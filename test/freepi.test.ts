@@ -98,7 +98,9 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
   });
 
   it("fulfills an ad in the background and spends its token once, without forwarding the creative", async () => {
-    const apiKey = "unit-freepi-ad-jwt";
+    // A JWT subject is required for the gravity context header; headersOf()
+    // would replace the recording fetch stub, so drive the adapter directly.
+    const apiKey = `x.${btoa(JSON.stringify({ sub: "unit-account-ads" }))}.y`;
     const calls: Array<[string, RequestInit]> = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const href = String(url);
@@ -119,7 +121,12 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
       throw new Error(`unexpected fetch ${href}`);
     }));
 
-    const trigger = headersOf([user("Hello")], "unit-account-ads", apiKey);
+    const requestHeaders = () => freepi.request(
+      { input: call([user("Hello")]), upstreamModel: "particle", created: 0, accountId: "unit-account-ads" },
+      apiKey,
+    ).headers as Record<string, string>;
+
+    const trigger = requestHeaders();
     expect(trigger["x-freepi-ad-token"]).toBeUndefined();
     await vi.waitFor(() => {
       expect(calls.some(([href]) => href.includes("/ads/impression"))).toBe(true);
@@ -129,9 +136,9 @@ describe("freepi adapter (free-pi CLI request shape)", () => {
     expect(impression).toBeTruthy();
     expect(JSON.parse(impression![1].body as string)).toEqual({ ad_id: "ad_123", click_token: "tok_ad_123" });
 
-    const spent = headersOf([user("Hello")], "unit-account-ads", apiKey);
+    const spent = requestHeaders();
     expect(spent["x-freepi-ad-token"]).toBe("tok_ad_123");
-    const again = headersOf([user("Hello")], "unit-account-ads", apiKey);
+    const again = requestHeaders();
     expect(again["x-freepi-ad-token"]).toBeUndefined();
 
     // The creative never reaches the client-visible completion path.
