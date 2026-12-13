@@ -45,5 +45,8 @@
     "vite": "8.4.1",
     "vitest": "4.1.12",
     "wrangler": "4.166.0"
+  },
+  "overrides": {
+    "workerd": "1.20261210.1"
   }
 }
