@@ -5,6 +5,7 @@
   import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
   import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import ScopePicker from "./ScopePicker.svelte";
   import { formatDate } from "./locale";
   import * as m from "./paraglide/messages.js";
 
@@ -26,7 +27,7 @@
 
   let panel = $state<Panel | null>(null);
   let label = $state("");
-  let expiresInDays = $state("");
+  let expiresInDays = $state<number | null>(null);
   let scopeFilter = $state("");
   let selectedScope = $state<string[]>([]);
   const availableScopeModels = $derived.by(() => {
@@ -88,8 +89,7 @@
       error = m.keys_label_required();
       return;
     }
-    const daysRaw = expiresInDays.trim();
-    const days = daysRaw ? Number(daysRaw) : undefined;
+    const days = expiresInDays ?? undefined;
     if (days !== undefined && (!Number.isInteger(days) || days < 1 || days > 3650)) {
       error = m.keys_exp_invalid();
       return;
@@ -187,7 +187,7 @@
       class="button primary"
       onclick={() => {
         label = "";
-        expiresInDays = "";
+        expiresInDays = null;
         selectedScope = [];
         scopeFilter = "";
         error = "";
@@ -252,36 +252,6 @@
   {/if}
 </section>
 
-{#snippet scopePicker(prefix: string)}
-  <div class="field">
-    <span class="field-label">{m.keys_scope_label()}</span>
-    {#if selectedScope.length}
-      <div>
-        {#each selectedScope as id (id)}
-          <span class="badge mono">{id} <button type="button" class="button quiet" onclick={() => toggleScope(id)} aria-label={m.keys_scope_edit()}>×</button></span>
-        {/each}
-      </div>
-    {/if}
-    <input
-      type="search"
-      bind:value={scopeFilter}
-      placeholder={m.keys_scope_filter_placeholder()}
-      aria-label={m.keys_scope_filter_placeholder()}
-    />
-    <div style="max-height:180px;overflow:auto">
-      {#each availableScopeModels as id (id)}
-        <div class="choice">
-          <input id="{prefix}-{id}" type="checkbox" checked={selectedScope.includes(id)} onchange={() => toggleScope(id)} />
-          <label for="{prefix}-{id}" class="mono">{id}</label>
-        </div>
-      {/each}
-    </div>
-    {#if !selectedScope.length}
-      <span class="hint">{m.keys_scope_empty_hint()}</span>
-    {/if}
-  </div>
-{/snippet}
-
 {#if panel?.type === "create"}
   <Modal
     title={m.keys_create_title()}
@@ -295,7 +265,7 @@
         <label for="key-label">{m.keys_label()}</label>
         <input id="key-label" type="text" bind:value={label} placeholder={m.keys_label_placeholder()} required />
       </div>
-      {scopePicker("create")}
+      <ScopePicker prefix="create" models={availableScopeModels} {selectedScope} bind:scopeFilter onToggle={toggleScope} />
       <div class="field">
         <label for="key-exp">{m.keys_exp_label()}</label>
         <input id="key-exp" type="number" min="1" max="3650" bind:value={expiresInDays} placeholder={m.keys_exp_placeholder()} />
@@ -395,7 +365,7 @@
     onClose={() => { panel = null; }}
   >
     <form class="editor" onsubmit={(event) => { event.preventDefault(); void saveScope(target); }}>
-      {scopePicker("scope-edit")}
+      <ScopePicker prefix="scope-edit" models={availableScopeModels} {selectedScope} bind:scopeFilter onToggle={toggleScope} />
       <div class="form-actions">
         <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
         <button type="submit" class="button primary" disabled={busy}>{m.keys_scope_save()}</button>

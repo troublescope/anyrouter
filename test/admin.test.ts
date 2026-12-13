@@ -264,6 +264,15 @@ describe("admin dashboard", () => {
     expect((await exports.default.fetch(`${origin}/v1/models`, { headers })).status).toBe(401);
     expect((await config()).keys[0]?.revokedAt).toBeGreaterThan(0);
   });
+  it("create key returns the plain secret once and it authenticates end to end", async () => {
+    const response = await admin("/api/keys", { method: "POST", body: { label: "E2E client", expiresInDays: 30 } });
+    expect(response.status).toBe(201);
+    const { key, secret } = await response.json<CreatedRouterKey>();
+    expect((await exports.default.fetch(`${origin}/v1/models`, { headers: { Authorization: `Bearer ${secret}` } })).status).toBe(200);
+    expect((await admin(`/api/keys/${key.id}`, { method: "DELETE" })).status).toBe(204);
+    expect((await admin(`/api/keys/${key.id}?permanent=true`, { method: "DELETE" })).status).toBe(204);
+    expect((await config()).keys).toEqual([]);
+  });
   it("permanently deletes only revoked keys and can clear the revoked history", async () => {
     const createKeyRow = async (label: string) => {
       const response = await admin("/api/keys", { method: "POST", body: { label } });

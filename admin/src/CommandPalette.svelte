@@ -76,13 +76,13 @@
       action: () => onNavigate("accounts"),
     }));
 
-    const models: CommandItem[] = (config?.discoveredModels ?? []).map((m) => ({
-      id: `model-${m}`,
+    const models: CommandItem[] = (config?.discoveredModels ?? []).map((modelId) => ({
+      id: `model-${modelId}`,
       group: m.command_palette_group_models(),
-      title: m,
+      title: modelId,
       meta: m.command_palette_model_meta(),
       icon: "model",
-      action: () => onCopyModel(m),
+      action: () => onCopyModel(modelId),
     }));
 
     return [...pages, ...combos, ...keys, ...accounts, ...models];
