@@ -7,10 +7,12 @@
     KeyRound,
     Layers3,
     LogOut,
+    Menu,
     Search,
     Server,
     ShieldCheck,
     Wrench,
+    X,
   } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
   import { loadConfig, ApiError, type AccountTestResult } from "./api";
@@ -40,14 +42,13 @@
   let activePage = $state<PageId>("dashboard");
   let cmdOpen = $state(false);
   let liveEnabled = $state(true);
-  let livePulse = $state(false);
+  let drawerOpen = $state(false);
   let refreshing = $state(false);
   let routeToModel = $state("");
   let testResults = $state<Record<string, AccountTestResult>>({});
   let locale = $state(currentLocale());
 
   let lastRequestId: string | null = null;
-  let pulseTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -57,11 +58,6 @@
     noticeTimer = setTimeout(() => { notice = ""; }, 3000);
   }
 
-  function triggerPulse() {
-    livePulse = true;
-    clearTimeout(pulseTimer);
-    pulseTimer = setTimeout(() => { livePulse = false; }, 2500);
-  }
 
   async function reload(silent = false, options?: { refresh?: boolean }) {
     if (!silent) refreshing = true;
@@ -69,11 +65,7 @@
     loadError = "";
     try {
       const next = await loadConfig(undefined, options);
-      const newestId = next.recentLogs[0]?.requestId ?? null;
-      if (newestId && lastRequestId && newestId !== lastRequestId) {
-        triggerPulse();
-      }
-      lastRequestId = newestId;
+      lastRequestId = next.recentLogs[0]?.requestId ?? null;
       config = next;
       writeAdminCache(next);
     } catch (error) {
@@ -130,6 +122,8 @@
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
       cmdOpen = !cmdOpen;
+    } else if (event.key === "Escape") {
+      drawerOpen = false;
     }
   }
 
@@ -157,7 +151,6 @@
   onDestroy(() => {
     window.removeEventListener("keydown", handleKeyDown);
     clearInterval(pollTimer);
-    clearTimeout(pulseTimer);
     clearTimeout(noticeTimer);
   });
 
@@ -190,8 +183,11 @@
 
 <div class="shell">
   <a class="skip-link" href="#content">{m.common_skip_to_content()}</a>
+  {#if drawerOpen}
+    <button type="button" class="drawer-backdrop" aria-label={m.common_close_dialog()} onclick={() => { drawerOpen = false; }}></button>
+  {/if}
 
-  <aside class="rail">
+  <aside class={drawerOpen ? "rail nav-open" : "rail"}>
     <div class="rail-top">
       <div class="brand">
         <span class="brand-mark">
@@ -208,6 +204,14 @@
       </div>
       <span class="brand-tag">v1</span>
     </div>
+
+    <button type="button" class="cmd-trigger rail-menu-btn" aria-label={m.common_nav_label()} aria-expanded={drawerOpen} onclick={() => { drawerOpen = !drawerOpen; }}>
+      {#if drawerOpen}
+        <X size={18} strokeWidth={1.5} aria-hidden="true" />
+      {:else}
+        <Menu size={18} strokeWidth={1.5} aria-hidden="true" />
+      {/if}
+    </button>
 
     <button type="button" class="cmd-trigger" onclick={() => { cmdOpen = true; }} aria-label={m.common_jump_or_search()}>
       <span class="cmd-trigger-left">
@@ -228,7 +232,7 @@
                   type="button"
                   class={activePage === item.id ? "active" : ""}
                   aria-current={activePage === item.id ? "page" : undefined}
-                  onclick={() => { activePage = item.id; }}
+                  onclick={() => { activePage = item.id; drawerOpen = false; }}
                 >
                   <span class="nav-left"><item.icon size={16} strokeWidth={1.5} aria-hidden="true" /> {item.label}</span>
                 </button>
@@ -287,7 +291,7 @@
         </div>
       {/if}
       {#if activePage === "dashboard"}
-        <Dashboard {config} {testResults} {livePulse} header={headerProps}
+        <Dashboard {config} {testResults} header={headerProps}
           onNavigate={(page) => { activePage = page; }} />
       {:else if activePage === "tokensaver"}
         <TokenSaverPage {config} header={headerProps}

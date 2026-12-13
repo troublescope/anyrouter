@@ -215,5 +215,5 @@
 <style>
   .probe-details { margin-block-start: 4px; font-size: 12px; }
   .probe-details summary { cursor: pointer; }
-  .probe-details pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .probe-details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 240px; overflow-y: auto; }
 </style>

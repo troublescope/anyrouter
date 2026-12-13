@@ -247,6 +247,25 @@
   }
 
   .rail nav { inline-size: 100%; order: 4; min-inline-size: 0; }
+  /* Mobile: nav lives in a collapsible drawer below the header row. */
+  .rail > nav { display: none; }
+  .rail.nav-open > nav {
+    display: grid; gap: 10px;
+    inline-size: 100%;
+    padding: 4px 0 12px;
+    border-block-start: 1px solid var(--line);
+    margin-block-start: 4px;
+  }
+  .rail-menu-btn { display: inline-flex; }
+  .drawer-backdrop { display: none; }
+  .rail.nav-open .drawer-backdrop {
+    display: block;
+    position: fixed; inset: 0; z-index: 15;
+    inline-size: 100dvw; block-size: 100dvh;
+    background: rgba(0, 0, 0, 0.45);
+    border: 0; padding: 0; cursor: pointer;
+  }
+  :root[data-theme="light"] .rail.nav-open .drawer-backdrop { background: rgba(0, 0, 0, 0.25); }
   .rail nav ul {
     list-style: none; padding: 0; margin: 0;
     display: flex; flex-wrap: nowrap; gap: 4px;
@@ -257,14 +276,14 @@
   .rail nav li { flex: 0 0 auto; }
   .rail nav button {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    inline-size: auto;
-    block-size: 36px;
+    inline-size: 100%;
+    block-size: 44px;
     padding: 0 12px;
     border: 1px solid transparent;
     border-radius: 8px;
     background: transparent;
     color: var(--secondary);
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 500;
     white-space: nowrap;
     cursor: pointer;
@@ -277,6 +296,7 @@
     border-color: var(--line);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   }
+  :root[data-theme="light"] .rail nav button.active { box-shadow: none; }
   .nav-left { display: flex; align-items: center; gap: 8px; }
   .nav-count { font-family: var(--font-mono); font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .nav-section + .nav-section { margin-block-start: 14px; }
@@ -330,36 +350,29 @@
 
   @media (min-width: 960px) {
     .shell { display: grid; grid-template-columns: 256px minmax(0, 1fr); overflow-x: visible; }
-    .rail {
-      position: sticky; inset-block-start: 0; block-size: 100dvh; box-sizing: border-box;
-      flex-direction: column; flex-wrap: nowrap; align-items: stretch;
-      border-block-end: 0; border-inline-end: 1px solid var(--line);
-      padding: 20px 16px;
-      gap: 16px;
-    }
     .rail-top { flex: 0 0 auto; justify-content: space-between; gap: 12px; }
     .brand { font-size: 16px; gap: 10px; }
     .cmd-trigger { inline-size: 100%; }
     .cmd-trigger-left { gap: 8px; }
     .cmd-trigger-text { display: inline; }
     .keycap { display: inline-block; }
-    .rail nav { order: 0; }
     .rail nav ul { display: grid; gap: 4px; overflow-x: visible; }
-    .rail nav button { inline-size: 100%; block-size: 40px; padding: 0 12px; font-size: 14px; }
+    .rail nav button { block-size: 40px; font-size: 14px; }
     .nav-left { gap: 8px; }
-    .nav-count { font-size: 13px; }
     .rail-footer-group { margin-block-start: auto; flex-direction: column; align-items: stretch; gap: 8px; padding-block-start: 12px; border-block-start: 1px solid var(--line); }
     .rail-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--muted); padding: 4px 4px 0; }
     .content { padding: 28px 32px 32px; min-block-size: 100dvh; }
     .topbar { gap: 12px 20px; padding-block-end: 16px; margin-block-end: 20px; }
     .topbar-sub { font-size: 14px; }
   }
+
 }
 
 @layer components {
   .button {
     display: inline-flex; justify-content: center; align-items: center; gap: 6px;
-    block-size: 32px;
+    block-size: 36px;
+    min-block-size: 36px;
     padding: 0 12px;
     box-sizing: border-box;
     border: 1px solid var(--control-border);

@@ -100,7 +100,7 @@
   {#if config.combos.length > 0 && (config.topology?.tokens.length ?? 0) > 0}
     <details class="topology-toggle" bind:open={topologyOpen}>
       <summary>
-        <ChevronDown size={16} strokeWidth={1.5} class="topology-chevron" aria-hidden="true" />
+        <ChevronDown size={16} strokeWidth={1.5} class={topologyOpen ? "topology-chevron topology-chevron-open" : "topology-chevron"} aria-hidden="true" />
         {m.combos_topology_toggle()}
       </summary>
       <div class="topology-body">
@@ -258,11 +258,11 @@
   }
   .topology-toggle summary::-webkit-details-marker { display: none; }
   .topology-chevron { transition: transform 140ms var(--ease); color: var(--muted); }
-  .topology-toggle[open] summary .topology-chevron { transform: rotate(180deg); }
+  .topology-chevron-open { transform: rotate(180deg); }
   .topology-body { border-block-start: 1px solid var(--line); padding: 8px; }
 
   .route-reorder-btns { display: inline-flex; gap: 2px; margin-inline-start: auto; }
-  .route-move-btn { min-inline-size: 32px; min-block-size: 32px; padding: 0; }
+  .route-move-btn { min-inline-size: 44px; min-block-size: 44px; padding: 0; }
   @media (hover: hover) {
     .route-reorder-btns { visibility: hidden; }
     .route-drag-item:hover .route-reorder-btns,

@@ -308,7 +308,7 @@
   const skillContent = renderWebFetchSkill(window.location.origin);
 
   let shellTab = $state<"bash" | "powershell">("bash");
-  let copiedSkill = $state<"" | "link" | "install" | "prompt">("");
+  let copiedSkill = $state<"" | "install" | "prompt">("");
 
   const installCommands = {
     bash: `mkdir -p .agents/skills/anyrouter-webfetch && curl -fsSL "${skillUrl}" -o .agents/skills/anyrouter-webfetch/SKILL.md`,
@@ -469,7 +469,7 @@
         <p class="skill-desc">{m.skills_description()}</p>
       </div>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-        <button type="button" class="button" onclick={() => copySkillText("prompt", m.skills_label_prompt())}>
+        <button type="button" class="button" onclick={() => copySkillText(agentPrompt, m.skills_label_prompt())}>
           <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
           <span>{copiedSkill === "prompt" ? m.common_copied() : m.skills_copy_agent_prompt()}</span>
         </button>

@@ -58,6 +58,8 @@
     }
   }
 
+  let clearOpen = $state(false);
+
   async function handleClearAll() {
     if (busy) return;
     busy = true;
@@ -80,7 +82,7 @@
 >
   {#snippet actions()}
     {#if firecrawlKeys.some((k) => k.source === "encrypted")}
-      <button type="button" class="button quiet-danger" disabled={busy} onclick={() => void handleClearAll()}>
+      <button type="button" class="button quiet-danger" disabled={busy} onclick={() => { error = ""; clearOpen = true; }}>
         {m.webfetch_clear_stored()}
       </button>
     {/if}
@@ -167,5 +169,22 @@
         <button type="submit" class="button primary" disabled={busy}>{busy ? m.common_saving() : m.webfetch_add_key_button()}</button>
       </div>
     </form>
+  </Modal>
+{/if}
+
+{#if clearOpen}
+  <Modal
+    title={m.webfetch_clear_stored()}
+    description={m.webfetch_clear_confirm_desc({ count: firecrawlKeys.length })}
+    {busy}
+    {error}
+    onClose={() => { clearOpen = false; }}
+  >
+    <div class="form-actions">
+      <button type="button" class="button quiet" disabled={busy} onclick={() => { clearOpen = false; }}>{m.common_cancel()}</button>
+      <button type="button" class="button danger" disabled={busy} onclick={() => { clearOpen = false; void handleClearAll(); }}>
+        {busy ? m.common_saving() : m.webfetch_clear_stored()}
+      </button>
+    </div>
   </Modal>
 {/if}

@@ -10,12 +10,11 @@
   interface Props {
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
-    livePulse: boolean;
     header: HeaderProps;
     onNavigate: (page: PageId) => void;
   }
 
-  let { config, testResults, livePulse, header, onNavigate }: Props = $props();
+  let { config, testResults, header, onNavigate }: Props = $props();
   let selectedLog = $state<UsageLogEntry | null>(null);
   let statusFilter = $state<"all" | "errors">("all");
   let modelFilter = $state("");
