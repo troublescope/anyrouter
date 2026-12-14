@@ -19,9 +19,9 @@ export async function traffic(db: D1Database, range: TrafficRange): Promise<Traf
   const now = Date.now();
   const entries = cache.get(db) ?? new Map<TrafficRange, { expires: number; data: TrafficData }>();
   const hit = entries.get(range);
-  if (hit && hit.expires > now) return hit.data;
   const [size, minutes] = windows[range];
   const start = Math.floor(now / 60000) + 1 - size * minutes;
+  if (hit && hit.expires > now && hit.data.start === start * 60) return hit.data;
   const [groups, latest] = await db.batch<TrafficRow | LogRow>([
     db.prepare(`SELECT CAST((minute - ?1) / ?2 AS INTEGER) AS bucket, key_id AS keyId, provider_id AS providerId, final,
       sum(requests) AS count, sum(errors) AS errors, sum(latency) AS latency, sum(provider_latency) AS providerLatency,

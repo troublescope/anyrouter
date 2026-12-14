@@ -70,14 +70,16 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
         * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%claude%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%haiku%' THEN 0.90 ELSE 0.75 END)
         * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%:free' THEN 0 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4.5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o1%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o3%' THEN 15 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4o%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%pro%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%5.4%' THEN 3 ELSE 0.15 END)
       ) ELSE 0 END), 0) AS cacheSavingsUsdMicros
-      FROM (SELECT * FROM usage_logs ORDER BY created_at DESC LIMIT 10000)`).first<Omit<UsageSummary, "successRequests" | "savedTokensTotal" | "savedTokensToday"> & { successRequests: number | null }>()),
+      FROM (SELECT http_status, latency_ms, prompt_tokens, completion_tokens, cached_tokens,
+        cost_usd_micros, upstream_model, requested_model FROM usage_logs ORDER BY created_at DESC LIMIT 10000)`).first<Omit<UsageSummary, "successRequests" | "savedTokensTotal" | "savedTokensToday"> & { successRequests: number | null }>()),
     env.DB.prepare(`${logQuery} ORDER BY created_at DESC, rowid DESC LIMIT 15`).all<LogRow>(),
     aggregate(env.DB, "topology", () => env.DB.prepare(`SELECT router_key_id AS keyId,
         COALESCE((SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id), 'tanpa nama') AS keyName,
         requested_model AS requestedModel, provider,
         COUNT(*) AS requestCount,
         SUM(CASE WHEN http_status < 400 THEN 1 ELSE 0 END) AS successCount
-      FROM (SELECT * FROM usage_logs WHERE created_at >= unixepoch() - 60 ORDER BY created_at DESC LIMIT 1000) AS usage_logs
+      FROM (SELECT router_key_id, requested_model, provider, http_status FROM usage_logs
+        WHERE created_at >= unixepoch() - 60 ORDER BY created_at DESC LIMIT 1000) AS usage_logs
       WHERE router_key_id IS NOT NULL
       GROUP BY router_key_id, requested_model, provider
       ORDER BY requestCount DESC`)
