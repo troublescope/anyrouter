@@ -26,6 +26,8 @@ interface ExecutionOptions {
   onUsage?: (usage: UpstreamUsage | undefined) => void;
   onSanitizedRequestBody?: (body: string) => void;
   onUpstreamResponse?: (status: number, errorBody?: string) => void;
+  onEndpointMismatch?: (detail: string) => void;
+  onSend?: () => void;
   stream?: {
     keepAliveMs: number;
     onFinish: (usage: UpstreamUsage | undefined, failure?: UpstreamError) => void;
@@ -59,6 +61,7 @@ export async function executeProvider(
     const body = JSON.stringify(upstream.body);
     options?.onSanitizedRequestBody?.(redact(body, secrets));
     const init: ProxiedFetchInit = { method: "POST", headers, signal, body };
+    options?.onSend?.();
     return options?.transport ? options.transport(upstream.url, init) : fetch(upstream.url, { ...init, redirect: "error" });
   };
   try {
@@ -80,13 +83,15 @@ export async function executeProvider(
       }));
       // A wrong AgentRouter endpoint is recoverable; client rejections are not replayed.
       // FreePi can release an obsolete session lease, but the 429 still counts and falls back.
-      const recoverable = response.status === 400
-        ? !code && errorBody?.includes("/v1/responses")
+      const endpointMismatch = (response.status === 400 || response.status === 404) && /\/v1\/responses|responses api/i.test(errorBody ?? "");
+      const recoverable = response.status === 400 || response.status === 404
+        ? endpointMismatch
         : (response.status === 409 || response.status === 429 && !response.headers.has("Retry-After")) && errorBody?.includes("concurrent_session");
       const recovered = attempt === 0 && recoverable && adapter.recover
         ? await adapter.recover(call, apiKey, response.status, errorBody).catch(() => false)
         : false;
-      if (response.status !== 400 || !recovered) throw new UpstreamError(response.status, response.headers.get("Retry-After"), code);
+      if (!endpointMismatch || !recovered) throw new UpstreamError(response.status, response.headers.get("Retry-After"), code);
+      options?.onEndpointMismatch?.(sanitized);
       upstream = adapter.request(call, apiKey);
       response = await send(upstream);
     }

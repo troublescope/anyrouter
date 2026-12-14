@@ -24,6 +24,7 @@
   let name = $state(initial?.label ?? "");
   let enabled = $state(initial?.enabled ?? true);
   let baseUrl = $state(saved?.base_url ?? "");
+  let upstreamApiType = $state(saved?.upstreamApiType ?? "chat_completions");
   let apiKey = $state("");
   let authStyle = $state<CustomProviderSettings["auth_style"]>(saved?.auth_style ?? untrack(() => isAnthropic ? "x-api-key" : "bearer"));
   let version = $state(saved?.anthropic_version ?? DEFAULT_ANTHROPIC_VERSION);
@@ -60,7 +61,7 @@
     }
     return {
       base_url: baseUrl.trim(), auth_style: authStyle, request_timeout_ms: timeout,
-      ...(isAnthropic ? { anthropic_version: version } : {}),
+      ...(isAnthropic ? { anthropic_version: version } : { upstreamApiType }),
       ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       ...(headers ? { extra_headers: headers } : {}),
     };
@@ -142,6 +143,16 @@
       <option value="x-api-key">{m.custom_provider_auth_x_api_key()}</option>
     </select>
   </div>
+  {#if !isAnthropic}
+    <div class="field">
+      <label for="{prefix}-api">{m.provider_api_type()}</label>
+      <select id="{prefix}-api" bind:value={upstreamApiType} aria-describedby="{prefix}-hint">
+        <option value="chat_completions">Chat Completions</option>
+        <option value="responses">Responses</option>
+      </select>
+      <p class="hint" id="{prefix}-hint">{m.provider_api_hint()}</p>
+    </div>
+  {/if}
   {#if isAnthropic}
     <div class="field">
       <label for="{prefix}-version">{m.custom_provider_anthropic_version()}</label>

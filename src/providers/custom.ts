@@ -2,6 +2,9 @@ import { DEFAULT_ANTHROPIC_VERSION, type CustomProviderModel, type CustomProvide
 import { decryptCredential, type EncryptedCredential } from "../credentials";
 import { anthropic, inspectAnthropicStream } from "./anthropic";
 import { openai } from "./openai";
+import { responsesStream, responsesToCompletion, toResponsesBody } from "./responses";
+import { invalidateRoutingHealth } from "../routing-health";
+import { invalidateAccountModelCache } from "../catalog";
 import { UpstreamError, type ProviderAdapter } from "./types";
 
 export type StoredCustomProvider = CustomProviderSettings & { extra_headers?: EncryptedCredential };
@@ -13,7 +16,7 @@ export function readCustomProvider(raw: string | null): StoredCustomProvider | n
 
 export function publicCustomProvider(config: StoredCustomProvider) {
   const { base_url, auth_style, anthropic_version, request_timeout_ms, models_source, models, extra_headers } = config;
-  return { base_url, auth_style, anthropic_version, request_timeout_ms, models_source, models, has_extra_headers: Boolean(extra_headers) };
+  return { base_url, auth_style, anthropic_version, request_timeout_ms, models_source, models, upstreamApiType: config.upstreamApiType, has_extra_headers: Boolean(extra_headers) };
 }
 
 export function customModelMetadata(model: CustomProviderModel): ModelMetadata {
@@ -81,13 +84,15 @@ export async function decryptCustomHeaders(env: Env, accountId: string, config: 
 }
 
 export function customProviderAdapter(
-  type: CustomProviderType, config: CustomProviderSettings | null, extraHeaders: Record<string, string>, ownOrigin?: string,
+  type: CustomProviderType, config: CustomProviderSettings | null, extraHeaders: Record<string, string>, ownOrigin?: string, env?: Env,
 ): ProviderAdapter {
   if (!config) throw new UpstreamError();
   const { auth_style, anthropic_version, request_timeout_ms } = config;
   const baseUrl = validateCustomBaseUrl(config.base_url, ownOrigin);
   const isAnthropic = type === "anthropic-compatible";
   const base = isAnthropic ? anthropic : openai;
+  let responses = !isAnthropic && config.upstreamApiType === "responses";
+  const responsesUrl = `${baseUrl}${baseUrl.endsWith("/v1") ? "" : "/v1"}/responses`;
   const url = `${baseUrl}${isAnthropic ? "/v1/messages" : "/chat/completions"}`;
   const modelsUrl = `${baseUrl}${baseUrl.endsWith("/v1") ? "/models" : "/v1/models"}`;
   function headers(apiKey: string, initial?: HeadersInit): Headers {
@@ -108,9 +113,27 @@ export function customProviderAdapter(
     errorSecrets: Object.values(extraHeaders).map((value) => value.trim()),
     ...(isAnthropic ? { inspectNativeStream: inspectAnthropicStream } : {}),
     request(call, apiKey) {
+      if (responses) return { url: responsesUrl, headers: headers(apiKey), body: toResponsesBody(call.input, call.upstreamModel) };
       const request = base.request(call, apiKey);
       return { url, headers: headers(apiKey, request.headers), body: request.body };
     },
+    async recover({ accountId }, _key, status, body) {
+      if (isAnthropic || responses || ![400, 404].includes(status) || !/\/v1\/responses|responses api/i.test(body ?? "")) return false;
+      responses = true;
+      if (env && accountId) {
+        try {
+          // Preserve concurrent model/header edits and never switch a replacement endpoint.
+          await env.DB.prepare(`UPDATE provider_accounts SET custom_config = json_set(custom_config, '$.upstreamApiType', 'responses')
+            WHERE id = ? AND provider = 'openai-compatible' AND json_extract(custom_config, '$.base_url') = ?`)
+            .bind(accountId, baseUrl).run();
+          invalidateRoutingHealth(env);
+          await invalidateAccountModelCache(env, type, accountId);
+        } catch { console.warn(JSON.stringify({ message: "responses_preference_update_failed" })); }
+      }
+      return true;
+    },
+    completion: (body, call) => responses ? responsesToCompletion(body, call) : base.completion(body, call),
+    stream: call => responses ? responsesStream(call) : base.stream(call),
     models(apiKey) { return { url: modelsUrl, headers: headers(apiKey) }; },
   };
 }

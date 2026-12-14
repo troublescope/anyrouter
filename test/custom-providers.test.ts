@@ -88,6 +88,48 @@ const claudeStream = claudeStart + frame("content_block_start", { index: 0, cont
   frame("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + frame("message_stop");
 const sse = (body: BodyInit) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 
+it.each([[400, "/v1/chat/completions is disabled upstream and /v1/responses (Responses API) must be used instead"],
+  [404, "Use Responses API"]] as const)("recovers Sewaan HTTP %i once and persists for Messages", async (status, message) => {
+  const id = await add({ ...openaiConfig, name: "Sewaan" });
+  const model = "openai-compatible/short";
+  upstream.mockImplementationOnce(async () => Response.json({ error: { message } }, { status }))
+    .mockImplementationOnce(async () => Response.json({ id: "resp_1", object: "response", output: [
+      { type: "message", content: [{ type: "output_text", text: "ok" }] }], usage: { input_tokens: 3, output_tokens: 2 } }))
+    .mockImplementationOnce(async () => sse(frame("response.output_text.delta", { delta: "hello" }) + frame("response.completed", { response: { usage: { input_tokens: 3, output_tokens: 1 } } })));
+  expect(await (await chat(model)).json()).toMatchObject({ model, usage: { prompt_tokens: 3, completion_tokens: 2 } });
+  expect(call(0).url).toBe(`${openaiBase}/chat/completions`);
+  expect(call(1).url).toBe(`${openaiBase}/responses`);
+  expect(call(1).body.input).toEqual(messages);
+  const stream = await gateway("/messages", { model, messages, stream: true, max_tokens: 32 });
+  expect(await stream.text()).toMatch(/hello[\s\S]*message_stop/);
+  expect(call(2).url).toBe(`${openaiBase}/responses`);
+  expect(call(2).body.max_output_tokens).toBe(32);
+  expect(upstream).toHaveBeenCalledTimes(3);
+  const health = await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).snapshot([[id, "vendor/real-model"]]);
+  expect(health.targets[0]?.consecutive_failures ?? 0).toBe(0);
+  expect(health.accounts).toEqual([]);
+});
+
+it("detects a disabled endpoint during an admin probe and exposes the preference", async () => {
+  const id = await add(openaiConfig);
+  upstream.mockImplementationOnce(async () => new Response("Use the Responses API", { status: 404 }))
+    .mockImplementationOnce(async () => Response.json({ id: "resp", object: "response", output: [] }));
+  const probe = await admin(`/accounts/${id}/test`, "POST", {});
+  expect(await probe.json()).toMatchObject({ ok: true, status: 200 });
+  expect(call(1).url).toBe(`${openaiBase}/responses`);
+  expect(await (await admin("/config")).json()).toMatchObject({ accounts: expect.arrayContaining([
+    expect.objectContaining({ id, custom: expect.objectContaining({ upstreamApiType: "responses" }) }),
+  ]) });
+});
+
+it("never replays an already translated Responses request", async () => {
+  await add({ ...openaiConfig, upstreamApiType: "responses", base_url: "https://openai-gateway.example" });
+  upstream.mockImplementationOnce(async () => new Response("use Responses API", { status: 400 }));
+  expect((await chat("short")).status).toBe(400);
+  expect(call(0).url).toBe(`${openaiBase}/responses`);
+  expect(upstream).toHaveBeenCalledTimes(1);
+});
+
 async function combo(first: string, second: string) {
   const response = await admin("/combos", "POST", { id: "failover", enabled: true,
     routes: [{ accountId: first, upstreamModel: "claude" }, { accountId: second, upstreamModel: "short" }] });

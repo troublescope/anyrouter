@@ -21,6 +21,7 @@ export interface CustomProviderModel {
 }
 
 export interface CustomProviderSettings {
+  upstreamApiType?: "chat_completions" | "responses";
   base_url: string;
   auth_style: "bearer" | "x-api-key";
   anthropic_version?: string;
@@ -87,12 +88,25 @@ export interface UsageSummary {
   cachedTokens: number;
   promptTokens: number;
   totalCostUsdMicros: number;
+  pricedRequests?: number;
   cacheSavingsUsdMicros: number;
   savedTokensToday: number;
   savedTokensTotal: number;
 }
 
+export interface TrafficAttempt { accountId: string; latencyMs: number; status: number }
+export type TrafficRange = "1h" | "24h" | "7d";
+export interface TrafficRow {
+  bucket: number; keyId: string; providerId: string; final: number;
+  count: number; errors: number; latency: number; providerLatency: number;
+}
+export interface TrafficData {
+  start: number; step: number; size: number; rows: TrafficRow[];
+  events: { requestId: string; keyId: string; attempts: TrafficAttempt[] }[];
+}
+
 export interface UsageLogEntry {
+  attempts?: TrafficAttempt[];
   requestId: string;
   accountId?: string | null;
   routerKeyId?: string | null;
@@ -102,6 +116,7 @@ export interface UsageLogEntry {
   upstreamModel: string | null;
   httpStatus: number;
   errorCode: string | null;
+  endpointDetail?: string | null;
   streamed: boolean;
   latencyMs: number;
   promptTokens: number | null;

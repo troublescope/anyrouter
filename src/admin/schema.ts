@@ -33,6 +33,7 @@ const customConnectionSchema = z.strictObject({
   base_url: z.string().trim().min(1).max(2048),
   apiKey,
   auth_style: z.enum(["bearer", "x-api-key"]).optional(),
+  upstreamApiType: z.enum(["chat_completions", "responses"]).optional(),
   anthropic_version: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   extra_headers: z.record(z.string(), z.string()).refine(validCustomHeaders).optional(),
   request_timeout_ms: z.int().min(1).max(300_000).optional(),

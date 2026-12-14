@@ -121,11 +121,15 @@ function resolveCustomSettings(type: CustomProviderType, input: Partial<CustomPr
     throw new AdminError(400, "invalid_base_url", error instanceof UpstreamError ? error.message : "Invalid provider URL", "base_url");
   }
   const anthropic = type === "anthropic-compatible";
+  if (anthropic && input.upstreamApiType !== undefined) {
+    throw new AdminError(400, "invalid_request", "Only OpenAI-compatible providers support API selection", "upstreamApiType");
+  }
   if (!anthropic && input.anthropic_version !== undefined) {
     throw new AdminError(400, "invalid_request", "anthropic_version is only supported for Anthropic-compatible providers", "anthropic_version");
   }
   return {
     base_url,
+    upstreamApiType: input.upstreamApiType ?? previous?.upstreamApiType,
     auth_style: input.auth_style ?? previous?.auth_style ?? (anthropic ? "x-api-key" : "bearer"),
     ...(anthropic ? { anthropic_version: input.anthropic_version ?? previous?.anthropic_version ?? DEFAULT_ANTHROPIC_VERSION } : {}),
     request_timeout_ms: input.request_timeout_ms ?? previous?.request_timeout_ms ?? DEFAULT_CUSTOM_TIMEOUT_MS,
@@ -818,7 +822,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
     let upstreamError: string | undefined;
     try {
       const extraHeaders = await decryptCustomHeaders(c.env, id, config);
-      const adapter = customProviderAdapter(row.provider, config, extraHeaders, routerHop.origin);
+      const adapter = customProviderAdapter(row.provider, config, extraHeaders, routerHop.origin, c.env);
       const probe = (field: "max_tokens" | "max_completion_tokens") => {
         upstreamError = undefined;
         return executeProvider(adapter, {
