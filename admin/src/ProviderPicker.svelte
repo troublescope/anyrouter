@@ -138,68 +138,68 @@
 
 {#snippet logo(id: string)}
   {#if id === "openai"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <circle cx="10" cy="10" r="3.2" />
       <path d="M10 2.5v4.3M16.5 6.25l-3.7 2.15M16.5 13.75l-3.7-2.15M10 17.5v-4.3M3.5 13.75l3.7-2.15M3.5 6.25l3.7 2.15" />
     </svg>
   {:else if id === "anthropic"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20" stroke-width="1.6">
       <path d="M4.5 15.5L8.7 4.5h2.6l4.2 11M6.4 11.5h7.2" />
     </svg>
   {:else if id === "openrouter"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <circle cx="4.5" cy="10" r="2" />
       <circle cx="15.5" cy="5.5" r="2" />
       <circle cx="15.5" cy="14.5" r="2" />
       <path d="M6.5 10h3l4-4.5M9.5 10l4 4.5" />
     </svg>
   {:else if id === "agentrouter"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <rect x="3.5" y="3.5" width="5" height="5" rx="1" />
       <rect x="11.5" y="11.5" width="5" height="5" rx="1" />
       <path d="M8.5 6h4a2 2 0 0 1 2 2v3.5M6 8.5V12a2 2 0 0 0 2 2h3.5" />
     </svg>
   {:else if id === "opencode"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <path d="M7 6L3.5 10 7 14M13 6l3.5 4-3.5 4M11 4.5l-2 11" />
     </svg>
   {:else if id === "freepi"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20" stroke-width="1.6">
       <path d="M4.5 6.5h11M7.5 6.5v9M12.5 6.5v7.5a1.5 1.5 0 0 0 2.5 1.1" />
     </svg>
   {:else if id === "fortytwo"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <path d="M4 5.5v5h5M8 5.5v9M12 7a2 2 0 0 1 4 0c0 2-4 3.5-4 7.5h4" />
     </svg>
   {:else if id === "megaseek"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <polygon points="10,3 16.5,14.5 3.5,14.5" />
       <circle cx="10" cy="11" r="1.5" />
     </svg>
   {:else if id === "nvidia"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <path d="M3.5 10c2.2-3.5 5.2-5 8.5-5 3 0 4.5 2 4.5 5s-1.5 5-4.5 5c-3.3 0-6.3-1.5-8.5-5z" />
       <circle cx="11.5" cy="10" r="2" />
     </svg>
   {:else if id === "numes"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <path d="M5 15V5l10 10V5" />
     </svg>
   {:else if id === "pirouter"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <path d="M4 5h12M8 5v10M12 5v10" />
     </svg>
   {:else if id === "xingchi"}
-    <svg viewBox="0 0 20 20" fill="currentColor">
+    <svg viewBox="0 0 20 20" fill="currentColor" stroke="none">
       <path d="M10 1l2.4 6.6L19 10l-6.6 2.4L10 19l-2.4-6.6L1 10l6.6-2.4Z" />
     </svg>
   {:else if id === "antigravity"}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <path d="M10 3.5L15.5 15.5M10 3.5L4.5 15.5" />
       <ellipse cx="10" cy="11.5" rx="6.5" ry="2.5" transform="rotate(-15 10 11.5)" />
     </svg>
   {:else}
-    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 20 20">
       <rect x="4" y="4" width="12" height="12" rx="2.5" />
       <circle cx="10" cy="10" r="2" />
     </svg>

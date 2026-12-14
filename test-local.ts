@@ -585,6 +585,9 @@ await scenario("pirouter: sk-pi key chats via vendor/model ids and discovers the
     assert(call?.headers["authorization"] === "Bearer sk-pi-test-key", "pirouter must receive the sk-pi Bearer key");
     assert(call?.body?.model === "openai/gpt-6.2-astra-free", `upstream model must be the vendor/model id, got ${call?.body?.model}`);
     assert(call?.headers["x-anyrouter-hop"] === "1", "pirouter is a router provider: hop header must be incremented");
+    ctx.sqlite.exec("UPDATE provider_accounts SET model_prefix='pi' WHERE id='local-pirouter'");
+    const renamed = await chat("pi/openai/gpt-6.2-astra-free", { messages: [{ role: "user", content: "Hello!" }] });
+    assert((await renamed.json()).model === "pi/openai/gpt-6.2-astra-free", "custom prefix must retain the nested model ID");
 
     mockProvider.reset();
     mockProvider.catalogs.set("pirouter", { data: [{ id: "openai/gpt-6.2-astra-free", context_length: 128000 }] });

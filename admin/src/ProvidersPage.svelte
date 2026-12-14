@@ -129,6 +129,7 @@
             <p aria-live="polite">
               {#if status.health === "off"}{status.label} · {/if}
               {providerLabels[account.provider] ?? account.provider}
+              {#if account.prefix}<code>{account.prefix}/</code>{/if}
               <span class="meta-divider"></span>
               {credentialLabel[account.credentialSource]}
               {#if account.hasProxy}

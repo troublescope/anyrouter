@@ -67,7 +67,7 @@ export function generateAutoCombo(
   const byProvider = new Map<string, ProviderAccount[]>();
   const names = namesByPrefix(config.accounts);
   for (const acc of healthyAccounts) {
-    const prefix = accountPrefix(acc.provider, acc.custom);
+    const prefix = acc.prefix ?? accountPrefix(acc.provider, acc.custom);
     const list = byProvider.get(prefix) ?? [];
     list.push(acc);
     byProvider.set(prefix, list);

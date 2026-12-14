@@ -29,7 +29,7 @@
   function prefill(id: string) {
     const names = namesByPrefix(config.accounts);
     for (const account of config.accounts) {
-      const prefix = accountPrefix(account.provider, account.custom);
+      const prefix = account.prefix ?? accountPrefix(account.provider, account.custom);
       if (!account.enabled || !id.startsWith(`${prefix}/`)) continue;
       const name = id.slice(prefix.length + 1);
       const upstreamModel = account.custom ? account.custom.models.find(model => names.get(prefix)?.get(model.alias ?? model.id) === name)?.id : name;
@@ -71,7 +71,7 @@
     const acc = accounts.find((a) => a.id === accountId);
     if (!acc) return [];
     if (acc.custom) return acc.custom.models.map(({ id }) => id);
-    const prefix = `${acc.provider}/`;
+    const prefix = `${acc.prefix ?? acc.provider}/`;
     return config.discoveredModels
       .filter((m) => m.startsWith(prefix))
       .map((m) => m.slice(prefix.length));

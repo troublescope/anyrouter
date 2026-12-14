@@ -154,6 +154,7 @@ async function storeCustomSettings(env: Env, id: string, settings: CustomProvide
 }
 
 function invalidateProviderAccountConfig(env: Env, provider: string, id: string): Promise<void> {
+  invalidateRoutingHealth(env);
   invalidateProviderCredentialCaches();
   return invalidateAccountModelCache(env, provider, id);
 }
@@ -210,6 +211,18 @@ admin.put("/api/settings/token-saver", async (c) => {
   return c.json(settings);
 });
 
+async function checkAccountPrefix(db: D1Database, provider: string, prefix?: string) {
+  if (!prefix || prefix === provider) return;
+  const custom = isCustomProviderType(provider);
+  if (!custom && (providerNames.includes(prefix) || ["auto", "oa", "cl"].includes(prefix))) {
+    throw new AdminError(400, "invalid_prefix", "This prefix is reserved. Choose another prefix.", "prefix");
+  }
+  const conflict = await db.prepare(`SELECT 1 FROM provider_accounts WHERE provider != ? AND
+    (model_prefix = ? OR (? = 0 AND json_extract(custom_config, '$.prefix') = ?)) LIMIT 1`)
+    .bind(provider, prefix, Number(custom), prefix).first();
+  if (conflict) throw new AdminError(409, "prefix_in_use", "Another provider uses this prefix.", "prefix");
+}
+
 const accountCreateSchema = z.union([createAccountSchema, createCustomProviderSchema]);
 admin.post("/api/accounts", async (c) => {
   const body = await parseBody(c.req.raw, accountCreateSchema, maxModelsBodyBytes, (value) =>
@@ -228,10 +241,11 @@ admin.post("/api/accounts", async (c) => {
     if (!Object.hasOwn(adapters, provider)) throw new AdminError(400, "unknown_provider", `No built-in adapter registered for '${provider}'`);
   }
   const db = c.env.DB;
+  await checkAccountPrefix(db, provider, body.prefix);
   const credential = await secureCredential(c.env, id, apiKey);
   await db.batch([
-    db.prepare("INSERT INTO provider_accounts (id, label, provider, secret_ref, enabled, custom_config) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(id, label, provider, id, Number(enabled), config),
+    db.prepare("INSERT INTO provider_accounts (id, label, provider, secret_ref, enabled, custom_config, model_prefix) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .bind(id, label, provider, id, Number(enabled), config, config ? null : body.prefix || null),
     replaceCredential(db, id, credential),
   ]);
   await applyProxyUpdate(c.env, id, proxyUrl);
@@ -245,7 +259,7 @@ admin.get("/api/accounts/:id", async (c) => {
   const custom = readCustomProvider(row.custom_config);
   return c.json({ id: row.id, name: row.label ?? row.id, type: row.provider, enabled: row.enabled === 1,
     hasProxy: row.proxy_url !== null,
-    ...(custom ? publicCustomProvider(custom) : {}) });
+    ...(custom ? publicCustomProvider(custom) : { prefix: row.model_prefix ?? undefined }) });
 });
 
 admin.patch("/api/accounts/:id", async (c) => {
@@ -256,7 +270,7 @@ admin.patch("/api/accounts/:id", async (c) => {
   if (!existing) return notFound("Provider account not found");
   const { provider } = existing;
   const custom = isCustomProviderType(provider);
-  let changes: { label?: string; enabled?: boolean; apiKey?: string; proxyUrl?: string };
+  let changes: { label?: string; enabled?: boolean; apiKey?: string; proxyUrl?: string; prefix?: string };
   let config: string | null = null;
   if (custom) {
     const body = await parseBody(c.req.raw, updateCustomProviderSchema, maxModelsBodyBytes);
@@ -268,9 +282,11 @@ admin.patch("/api/accounts/:id", async (c) => {
     changes = await parseBody(c.req.raw, updateAccountSchema);
   }
   const { label, enabled, apiKey, proxyUrl } = changes;
+  await checkAccountPrefix(db, provider, changes.prefix);
   assertValidProxyUrl(proxyUrl);
   const statements = [db.prepare(`UPDATE provider_accounts SET label = COALESCE(?, label), enabled = COALESCE(?, enabled),
-    custom_config = COALESCE(?, custom_config) WHERE id = ?`).bind(label ?? null, enabled === undefined ? null : Number(enabled), config, id)];
+    model_prefix = NULLIF(COALESCE(?, model_prefix), ''), custom_config = COALESCE(?, custom_config) WHERE id = ?`)
+    .bind(label ?? null, enabled === undefined ? null : Number(enabled), custom ? null : changes.prefix ?? null, config, id)];
   if (apiKey) statements.push(replaceCredential(db, id, await secureCredential(c.env, id, apiKey)));
   const [updated] = await db.batch(statements);
   if (updated?.meta.changes) {
@@ -627,10 +643,10 @@ async function loadAccountRow({ env, req }: { env: Env; req: { param: (name: str
 }
 
 function findAccountRow(env: Env, id: string) {
-  return env.DB.prepare(`SELECT a.id, a.label, a.provider, a.enabled, a.secret_ref, a.custom_config, a.proxy_url, k.iv, k.ciphertext
+  return env.DB.prepare(`SELECT a.id, a.label, a.provider, a.enabled, a.secret_ref, a.custom_config, a.model_prefix, a.proxy_url, k.iv, k.ciphertext
     FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
     .bind(id).first<{ id: string; label: string | null; provider: ProviderName; enabled: number; secret_ref: string;
-      custom_config: string | null; proxy_url: string | null; iv: string | null; ciphertext: string | null }>();
+      custom_config: string | null; model_prefix: string | null; proxy_url: string | null; iv: string | null; ciphertext: string | null }>();
 }
 
 async function loadAccountKey(env: Env, id: string, row: { provider: ProviderName; secret_ref: string; iv: string | null; ciphertext: string | null }): Promise<string | undefined> {

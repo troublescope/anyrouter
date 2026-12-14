@@ -88,6 +88,31 @@ const claudeStream = claudeStart + frame("content_block_start", { index: 0, cont
   frame("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + frame("message_stop");
 const sse = (body: BodyInit) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 
+it("edits and clears per-account prefixes while preserving canonical IDs and key scope", async () => {
+  const id = await add({ provider: "openai", label: "Main", apiKey, prefix: "Lab" });
+  const path = `/accounts/${id}`;
+  upstream.mockImplementation(async url => String(url).endsWith("/models")
+    ? Response.json({ data: [{ id: "vendor/text", context_length: 8192 }] }) : completion());
+  const ids = async () => (await (await gateway("/models")).json<{ data: {id:string}[] }>()).data.map(row => row.id);
+  expect(await ids()).toContain("lab/vendor/text");
+  expect(await (await admin(path)).json()).toMatchObject({ prefix: "lab" });
+  expect((await admin(path, "PATCH", { prefix: "openrouter" })).status).toBe(400);
+  expect((await admin(path, "PATCH", { prefix: "work" })).status).toBe(200);
+  expect(await ids()).toContain("work/vendor/text");
+  expect(await (await chat("work/vendor/text")).json()).toMatchObject({ model: "work/vendor/text" });
+  expect(call(upstream.mock.calls.length - 1).body.model).toBe("vendor/text");
+  const custom = await add(openaiConfig);
+  expect((await admin(`/accounts/${custom}`, "PATCH", { prefix: "work" })).status).toBe(409);
+  expect((await admin(`/accounts/${custom}`, "PATCH", { prefix: "team" })).status).toBe(200);
+  expect(await ids()).toContain("team/short");
+  await env.DB.prepare("UPDATE router_keys SET allowed_models = ?").bind(JSON.stringify(["openai/vendor/text"])).run();
+  expect(await ids()).toEqual(["openai/vendor/text"]);
+  expect((await chat("work/vendor/text")).status).toBe(404);
+  expect((await chat("openai/vendor/text")).status).toBe(200);
+  expect((await admin(path, "PATCH", { prefix: "" })).status).toBe(200);
+  expect(await (await admin(path)).json()).not.toHaveProperty("prefix");
+});
+
 it("discovers Xingchi models and uses Responses for both JSON and streaming chat", async () => {
   await add({ provider: "xingchi", label: "Xingchi", apiKey });
   const model = "xingchi/gpt-6.1-sol";

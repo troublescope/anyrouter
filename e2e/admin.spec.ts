@@ -169,6 +169,25 @@ test.describe("mobile workflows", () => {
     await page.locator(".trace").last().press("Enter");
     await expect(page.locator(".detail")).toContainText("rate_limited");
   });
+  test("edits a built-in prefix without replacing the saved API key", async ({ page }) => {
+    await page.route("**/admin/api/config*", route => route.fulfill({ json: { ...populated,
+      accounts: [{ ...populated.accounts[0], provider: "xingchi", prefix: "old" }] } }));
+    await page.route("**/admin/api/accounts/North", route => route.fulfill({ json: { id: "North" } }));
+    await page.reload();
+    await page.locator(".wires").waitFor();
+    await visit(page, "Providers");
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    const prefix = page.getByLabel("Model prefix (optional)");
+    await expect(prefix).toHaveValue("old");
+    await prefix.fill("");
+    await expect(page.getByText(/Example ID: xingchi\//)).toBeVisible();
+    await prefix.fill("xc");
+    const saved = page.waitForRequest(request => request.method() === "PATCH");
+    await page.getByRole("button", { name: "Save & close" }).click();
+    const body = (await saved).postDataJSON();
+    expect(body.prefix).toBe("xc");
+    expect(body).not.toHaveProperty("apiKey");
+  });
   test("scrolls providers under a fixed search and configures a custom Responses URL", async ({ page }) => {
     const providers = ["openai", "anthropic", "openrouter", "agentrouter", "opencode", "freepi", "fortytwo", "megaseek", "nvidia", "openai-compatible", "anthropic-compatible"];
     await page.route("**/admin/api/config*", route => route.fulfill({ json: { ...populated, providers } }));

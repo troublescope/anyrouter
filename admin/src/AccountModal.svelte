@@ -15,6 +15,7 @@
   import CustomProviderForm from "./CustomProviderForm.svelte";
   import Modal from "./Modal.svelte";
   import ProviderPicker from "./ProviderPicker.svelte";
+  import ModelPrefix from "./ModelPrefix.svelte";
   import { providerLabels } from "./health";
   import * as m from "./paraglide/messages.js";
 
@@ -29,6 +30,7 @@
 
   let provider = $state(untrack(() => account?.provider ?? (providers[0] || "openai")));
   let label = $state(untrack(() => account?.label ?? ""));
+  let prefix = $state(untrack(() => account?.prefix ?? ""));
   let apiKey = $state("");
   let proxyUrl = $state("");
   let clearProxy = $state(false);
@@ -143,13 +145,14 @@
       if (targetAccountId) {
         await saveAccount(targetAccountId, {
           label: trimmedLabel,
+          prefix,
           enabled,
           ...(trimmedKey ? { apiKey: trimmedKey } : {}),
           ...proxyPayload,
         });
         onSaved(account ? m.account_modal_saved_updated() : m.account_modal_saved_added());
       } else {
-        await saveAccount(undefined, { label: trimmedLabel, provider, enabled, apiKey: trimmedKey, ...proxyPayload });
+        await saveAccount(undefined, { label: trimmedLabel, provider, prefix, enabled, apiKey: trimmedKey, ...proxyPayload });
         onSaved(m.account_modal_saved_added());
       }
     } catch (err) {
@@ -308,6 +311,7 @@
       />
     </div>
 
+    <ModelPrefix bind:value={prefix} fallback={provider} />
     {#if provider === "freepi"}
       <div class="device-auth-box">
         <div class="device-auth-header">

@@ -32,6 +32,7 @@ export interface CustomProviderSettings {
 }
 
 export interface ProviderAccount {
+  prefix?: string;
   id: string;
   label: string;
   provider: ProviderName;

@@ -12,8 +12,9 @@ export const alias = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
 /** Proxy URL for provider egress; "" clears a stored per-account proxy on update. */
 const proxyUrl = z.string().trim().max(2048);
 
-export const createAccountSchema = z.strictObject({ label, provider, apiKey, enabled: z.boolean().default(true), proxyUrl: proxyUrl.optional() });
-export const updateAccountSchema = z.strictObject({ label, apiKey, enabled: z.boolean(), proxyUrl }).partial()
+const prefix = z.string().trim().toLowerCase().regex(/^(?:[a-z][a-z0-9_-]{0,31})?$/).optional();
+export const createAccountSchema = z.strictObject({ label, provider, prefix, apiKey, enabled: z.boolean().default(true), proxyUrl: proxyUrl.optional() });
+export const updateAccountSchema = z.strictObject({ label, prefix, apiKey, enabled: z.boolean(), proxyUrl }).partial()
   .refine((value) => Object.keys(value).length > 0);
 
 export const customModelSchema = z.strictObject({
@@ -29,7 +30,7 @@ const customModels = z.array(customModelSchema).max(MAX_CUSTOM_MODELS).refine((m
   return new Set(names).size === names.length;
 });
 const customConnectionSchema = z.strictObject({
-  prefix: z.string().trim().toLowerCase().regex(/^(?:[a-z][a-z0-9_-]{0,31})?$/).optional(),
+  prefix,
   type: z.enum(CUSTOM_PROVIDER_TYPES),
   base_url: z.string().trim().min(1).max(2048),
   apiKey,

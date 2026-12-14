@@ -277,10 +277,10 @@ export async function discoverPrefixedModelsWithMeta(
   modelMetadata: CatalogMetadata;
   accountMetadata: Map<string, CatalogMetadata>;
 }> {
-  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
+  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.model_prefix, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
-    WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();
+    WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow & { model_prefix: string | null }>();
   const accountMetadata = new Map<string, CatalogMetadata>();
   if (!results.length) return { models: [], staleProviders: [], modelMetadata: {}, accountMetadata };
 
@@ -326,10 +326,12 @@ export async function discoverPrefixedModelsWithMeta(
     const { ids, meta, stale } = await fetchAccountModels(env, row, apiKey, options.routerHop, Boolean(options.forceRefresh));
     accountMetadata.set(row.account_id, meta);
     if (stale) staleSet.add(row.provider);
-    for (const id of ids) {
-      if (Object.hasOwn(meta, id)) modelMetadata[`${row.provider}/${id}`] = meta[id]!;
-    }
-    return ids.map((id) => ({ provider: row.provider, id: `${row.provider}/${id}` }));
+    return ids.map(id => {
+      const legacy = `${row.provider}/${id}`;
+      const published = row.model_prefix && !options.scope?.includes(legacy) ? `${row.model_prefix}/${id}` : legacy;
+      if (Object.hasOwn(meta, id)) modelMetadata[published] = meta[id]!;
+      return { provider: row.provider, id: published };
+    });
   }));
   const seen = new Set<string>();
   const created = Math.floor(Date.now() / 1000);
@@ -355,11 +357,11 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
   const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
-    WHERE a.enabled = 1 AND ${short ? `a.custom_config IS NOT NULL AND
-      COALESCE(json_extract(a.custom_config,'$.prefix'), CASE a.provider WHEN 'openai-compatible' THEN 'oa' WHEN 'anthropic-compatible' THEN 'cl' END) = ?`
+    WHERE a.enabled = 1 AND ${short ? `(a.model_prefix = ?1 OR (a.custom_config IS NOT NULL AND
+      COALESCE(json_extract(a.custom_config,'$.prefix'), CASE a.provider WHEN 'openai-compatible' THEN 'oa' WHEN 'anthropic-compatible' THEN 'cl' END) = ?1))`
       : "a.provider = ?"} ORDER BY a.created_at, a.id`).bind(prefix).all<AccountCredentialRow>();
   if (!results.length) return null;
-  if (short || isCustomProviderType(prefix)) {
+  if (isCustomProviderType(results[0]!.provider)) {
     const entries = results.flatMap(row => row.iv && row.ciphertext ? [{ row, config: readCustomProvider(row.custom_config) }] : []);
     const names = short && customNames(entries.flatMap(({ config }) => config?.models ?? []));
     const targets = entries.flatMap(({ row, config }) => {

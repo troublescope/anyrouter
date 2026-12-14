@@ -55,7 +55,7 @@
       if (account.custom) {
         const prefix = accountPrefix(account.provider, account.custom);
         if (account.enabled && account.custom.models.some(({ id, alias }) => `${prefix}/${names.get(prefix)?.get(alias ?? id)}` === modelId)) providers.add(account.provider);
-      } else if (modelId.startsWith(`${account.provider}/`)) {
+      } else if (account.enabled && modelId.startsWith(`${account.prefix ?? account.provider}/`)) {
         providers.add(account.provider);
       }
     }

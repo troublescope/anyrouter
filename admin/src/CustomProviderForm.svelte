@@ -5,6 +5,7 @@
     type CustomProviderModel, type CustomProviderSettings, type CustomProviderType, type ProviderAccount,
   } from "../../src/admin/contracts";
   import { fetchCustomModels, saveAccount } from "./api";
+  import ModelPrefix from "./ModelPrefix.svelte";
   import { customNames, customPrefix, parseEndpoint } from "../../src/custom-models";
   import * as m from "./paraglide/messages.js";
 
@@ -48,7 +49,7 @@
   let example = $derived.by(() => {
     const first = models[0];
     const id = first?.alias.trim() || first?.id.trim() || "muse";
-    return `${modelPrefix.trim().toLowerCase() || customPrefix(type)}/${customNames(models.map(model => ({ id: model.id.trim(), alias: model.alias.trim() || undefined }))).get(id) ?? id}`;
+    return customNames(models.map(model => ({ id: model.id.trim(), alias: model.alias.trim() || undefined }))).get(id) ?? id;
   });
   function capabilitiesList() {
     return [
@@ -136,12 +137,7 @@
     <label for="{prefix}-name">{m.custom_provider_name()}</label>
     <input id="{prefix}-name" name="name" bind:value={name} maxlength="100" required />
   </div>
-  <div class="field">
-    <label for="{prefix}-prefix">{m.custom_prefix()}</label>
-    <input id="{prefix}-prefix" name="prefix" bind:value={modelPrefix} maxlength="32" placeholder={customPrefix(type)}
-      pattern="[a-zA-Z][a-zA-Z0-9_\-]*" autocapitalize="none" spellcheck="false" aria-describedby="{prefix}-example" />
-    <span class="hint" id="{prefix}-example">{m.custom_prefix_example({ id: example })}</span>
-  </div>
+  <ModelPrefix bind:value={modelPrefix} fallback={customPrefix(type)} model={example} />
   <div class="field">
     <label for="{prefix}-url">{m.custom_provider_url()}</label>
     <input id="{prefix}-url" name="base_url" type="url" bind:this={baseUrlInput} bind:value={baseUrl} required maxlength="2048"

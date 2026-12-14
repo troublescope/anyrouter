@@ -43,8 +43,9 @@ export function writeAdminCache(config: AdminConfig): void {
     // Store only safe display fields; never store API keys, OAuth tokens, or router keys.
     const payload: CachedAdminData = {
       savedAt: Date.now(),
-      accounts: config.accounts.map(({ id, label, provider, enabled, credentialSource, cooldownUntilMs, cooldownStatus, needsReauth, hasProxy }) => ({
+      accounts: config.accounts.map(({ id, prefix, label, provider, enabled, credentialSource, cooldownUntilMs, cooldownStatus, needsReauth, hasProxy }) => ({
         id,
+        prefix,
         label,
         provider,
         enabled,

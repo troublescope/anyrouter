@@ -7,7 +7,9 @@
 3. In **Models**, copy the published ID. Custom prefixes default to `oa` for OpenAI and `cl` for Anthropic. With prefix `lab`, `openrouter:deepsek` becomes `lab/deepsek`. A model alias overrides automatic shortening. If two names shorten to the same ID, the longer names stay visible. Use different prefixes to isolate accounts. Accounts sharing a prefix and model name can serve the same requests.
 4. Open **Agents** and select a coding tool and a model or route. Create a router key or use one that allows the exact ID. **Test connection** sends a small generation request that can incur provider charges. The test field is kept in memory and excluded from copied text.
 
-Existing `openai-compatible/…` and `anthropic-compatible/…` IDs still work. Keys scoped to those IDs keep the old listing. When changing a prefix, update clients and scopes that use the previous short ID.
+Every provider account supports **Providers → Edit → Model prefix**. Enter `xc` to publish `xingchi/gpt-6.1-sol` as `xc/gpt-6.1-sol`. Leave the field blank to restore the default. Use up to 32 letters, digits, underscores or hyphens, starting with a letter. Prefixes are saved in lowercase.
+
+Original provider IDs such as `xingchi/…`, `openai-compatible/…` and `anthropic-compatible/…` still work. Keys scoped to those IDs keep the old listing. When changing a prefix, update clients and scopes that use the previous short ID.
 
 ## Manual setup
 
