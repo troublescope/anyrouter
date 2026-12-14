@@ -622,7 +622,7 @@
   .drag-over { border-color: var(--accent-text) !important; background: var(--accent-pale) !important; }
 
   /* Provider Picker */
-  .provider-picker { display: grid; gap: 8px; }
+  .provider-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .provider-search-wrap {
     display: flex; align-items: center; gap: 8px;
     block-size: 36px; padding: 0 12px;
@@ -636,52 +636,48 @@
     color: var(--ink); font-size: 13px; outline: none; padding: 0; min-block-size: 0;
   }
   .provider-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
-    gap: 8px;
-  }
-  .provider-card {
-    display: flex; align-items: center; gap: 10px;
-    padding: 8px 10px;
+    max-block-size: min(32dvh, 224px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 3px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--paper);
+  }
+  .provider-card {
+    display: flex; align-items: center; gap: 7px;
+    inline-size: 100%; min-block-size: 32px;
+    padding: 4px 8px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
     color: var(--ink);
     text-align: start;
     cursor: pointer;
-    transition: background 140ms var(--ease), border-color 140ms var(--ease);
+    transition: background 140ms var(--ease);
   }
-  .provider-card:hover:not(.static) { background: var(--surface-raised); border-color: var(--control-border); }
+  .provider-card:hover:not(.static,.selected) { background: var(--surface-raised); }
+  .provider-card:focus-visible { outline-offset: -2px; }
   .provider-card.selected {
     background: var(--accent-pale);
-    border-color: var(--accent-text);
+    box-shadow: inset 2px 0 var(--accent-text);
   }
   .provider-card.static { cursor: default; }
   .provider-logo {
     display: grid; place-items: center; flex-shrink: 0;
-    inline-size: 32px; block-size: 32px;
-    border-radius: 6px;
-    background: var(--surface-raised);
+    inline-size: 16px; block-size: 16px;
     color: var(--secondary);
-    border: 1px solid var(--line);
   }
-  .provider-card.selected .provider-logo {
-    background: var(--surface);
-    color: var(--accent-text);
-    border-color: transparent;
-  }
-  .provider-card-body { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
+  .provider-logo svg { inline-size: 15px; block-size: 15px; }
+  .provider-card.selected .provider-logo { color: var(--accent-text); }
+  .provider-card-body { display: flex; flex: 1; align-items: center; justify-content: space-between; gap: 6px; min-inline-size: 0; }
   .provider-card-name {
-    font-size: 13px; font-weight: 500; color: var(--ink);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12px; font-weight: 500; color: var(--ink); overflow-wrap: anywhere;
   }
   .provider-auth-tag {
-    align-self: flex-start;
-    font-family: var(--font-mono); font-size: 11px; line-height: 1.4;
-    padding: 2px 6px; border-radius: 4px;
-    background: var(--surface-raised); color: var(--muted);
+    font-size: 11px; white-space: nowrap; color: var(--muted);
   }
-  .provider-auth-tag.oauth { background: var(--accent-pale); color: var(--accent-text); }
+  .provider-auth-tag.oauth { color: var(--accent-text); }
   .provider-empty { font-size: 13px; color: var(--muted); padding: 12px 4px; }
   .advanced-details {
     border: 1px solid var(--line);

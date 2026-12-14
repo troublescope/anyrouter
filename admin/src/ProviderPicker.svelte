@@ -40,7 +40,7 @@
       (item) =>
         item.name.toLowerCase().includes(q) ||
         item.id.toLowerCase().includes(q) ||
-        item.auth.toLowerCase().includes(q) || item.id.toLowerCase().includes(q) || (isOAuth(item.id) ? "oauth" : "api key").includes(q),
+        item.auth.toLowerCase().includes(q) || (isOAuth(item.id) ? "oauth" : "api key").includes(q),
     );
   });
 
@@ -55,22 +55,13 @@
     }
   }
 
-  function getColumnCount(): number {
-    if (!gridEl) return 3;
-    const cols = getComputedStyle(gridEl).gridTemplateColumns.split(" ").filter(Boolean).length;
-    return Math.max(1, cols);
-  }
-
   function handleGridKeyDown(event: KeyboardEvent, index: number) {
     const count = filtered.length;
     if (count === 0) return;
-    const cols = getColumnCount();
     let next: number | null = null;
 
-    if (event.key === "ArrowRight") next = (index + 1) % count;
-    else if (event.key === "ArrowLeft") next = (index - 1 + count) % count;
-    else if (event.key === "ArrowDown") next = Math.min(count - 1, index + cols);
-    else if (event.key === "ArrowUp") next = Math.max(0, index - cols);
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % count;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index - 1 + count) % count;
     else if (event.key === "Home") next = 0;
     else if (event.key === "End") next = count - 1;
 
@@ -82,7 +73,7 @@
 </script>
 
 {#if disabled}
-  <div class="provider-card selected static" aria-label={m.provider_picker_selected_aria()}>
+  <div class="provider-card static">
     <span class="provider-logo" aria-hidden="true">
       {@render logo(value)}
     </span>
@@ -101,6 +92,7 @@
         type="search"
         class="provider-search-input"
         bind:value={query}
+        oninput={() => { if (gridEl) gridEl.scrollTop = 0; }}
         placeholder={m.provider_picker_search_placeholder()}
         aria-label={m.provider_picker_search_aria()}
         onkeydown={(e) => {
