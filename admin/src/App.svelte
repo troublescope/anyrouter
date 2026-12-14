@@ -1,6 +1,6 @@
 <script lang="ts">
   import Logo from "./Logo.svelte";
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { copyText } from "./clipboard";
   import {
     Activity,
@@ -14,7 +14,6 @@
     Server,
     ShieldCheck,
     Wrench,
-    X,
   } from "lucide-svelte";
   import type { AdminConfig } from "../../src/admin/contracts";
   import { loadConfig, ApiError, type AccountTestResult } from "./api";
@@ -24,6 +23,9 @@
   import CombosPage from "./CombosPage.svelte";
   import Dashboard from "./Dashboard.svelte";
   import Drawer from "./Drawer.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
+  import OverflowMenu from "./OverflowMenu.svelte";
+  import { getProviderHealth } from "./health";
   import Skeleton from "./Skeleton.svelte";
   import KeysPage from "./KeysPage.svelte";
   import TokenSaverPage from "./TokenSaverPage.svelte";
@@ -47,6 +49,9 @@
   let cmdOpen = $state(false);
   let liveEnabled = $state(true);
   let drawerOpen = $state(false);
+  let menuButton = $state<HTMLButtonElement>();
+  let previousFocus: HTMLElement | null;
+  let confirmation = $state<"logout" | "cache">();
   let refreshing = $state(false);
   let routeToModel = $state("");
   let testResults = $state<Record<string, AccountTestResult>>({});
@@ -95,15 +100,36 @@
     return reload(false, undefined, 0);
   }
 
-  function handleLogout() {
+  function ask(action: "logout" | "cache") {
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    confirmation = action;
+  }
+
+  async function dismissConfirmation() {
+    confirmation = undefined;
+    await tick();
+    previousFocus?.focus();
+  }
+
+  async function confirmAction() {
+    clearAdminCache();
+    if (confirmation === "cache") {
+      await dismissConfirmation();
+      showNotice(m.cache_done());
+      return;
+    }
+    const focusTarget = drawerOpen ? menuButton : previousFocus;
+    confirmation = undefined;
     clearTimeout(retryTimer);
     drawerOpen = false;
     request?.abort();
-    clearAdminCache();
+    testResults = {};
     liveEnabled = false;
     config = null;
     loading = false;
     loadError = m.common_cache_cleared();
+    await tick();
+    focusTarget?.focus({preventScroll:true});
   }
 
   function toggleTheme() {
@@ -188,12 +214,8 @@
       <span class="brand-tag">v1</span>
     </div>
 
-    <button type="button" class="cmd-trigger rail-menu-btn" aria-label={m.common_nav_label()} aria-expanded={drawerOpen} onclick={() => { drawerOpen = !drawerOpen; }}>
-      {#if drawerOpen}
-        <X size={18} strokeWidth={1.5} aria-hidden="true" />
-      {:else}
-        <Menu size={18} strokeWidth={1.5} aria-hidden="true" />
-      {/if}
+    <button bind:this={menuButton} type="button" class="cmd-trigger rail-menu-btn" aria-label={m.common_nav_label()} aria-expanded={drawerOpen} aria-haspopup="dialog" onclick={() => { drawerOpen = true; }}>
+      <Menu size={18} strokeWidth={1.5} aria-hidden="true" />
     </button>
 
     <button type="button" class="cmd-trigger" onclick={() => { cmdOpen = true; }} aria-label={m.common_jump_or_search()}>
@@ -204,7 +226,7 @@
       <span class="keycap">Ctrl K</span>
     </button>
 
-    {#snippet navigation()}
+    {#snippet navigation(close?: () => void)}
     <nav aria-label={m.common_nav_label()}>
       {#each navSections as section (section.labelKey)}
         <div class="nav-section">
@@ -215,10 +237,21 @@
                 <button
                   type="button"
                   class={activePage === item.id ? "active" : ""}
+                  aria-describedby={close && config && (item.id === "accounts" || item.id === "combos") ? `drawer-${item.id}` : undefined}
                   aria-current={activePage === item.id ? "page" : undefined}
-                  onclick={() => { activePage = item.id; drawerOpen = false; }}
+                  onclick={() => { activePage = item.id; close?.(); }}
                 >
-                  <span class="nav-left"><item.icon size={16} strokeWidth={1.5} aria-hidden="true" /> {item.label}</span>
+                  <span class="nav-left"><item.icon size={close ? 20 : 16} strokeWidth={1.5} aria-hidden="true" /> {item.label}</span>
+                  {#if close && config && item.id === "accounts"}
+                    {@const states = config.accounts.map(a => getProviderHealth(a,testResults[a.id],config?.recentLogs).health)}
+                    <span id="drawer-accounts" class="nav-meta" aria-hidden="true">
+                      {#if states.includes("dead")}<i class="failing" title={m.status_failing()}></i><span class="visually-hidden">{m.status_failing()}</span>
+                      {:else if states.includes("warn")}<i title={m.status_slow()}></i><span class="visually-hidden">{m.status_slow()}</span>{/if}
+                      {config.accounts.length}
+                    </span>
+                  {:else if close && config && item.id === "combos"}
+                    <span id="drawer-combos" class="nav-meta" aria-hidden="true">{config.combos.length}</span>
+                  {/if}
                 </button>
               </li>
             {/each}
@@ -226,7 +259,9 @@
         </div>
       {/each}
     </nav>
-
+    {/snippet}
+    <div class="desktop-nav">
+    {@render navigation()}
     <div class="rail-footer-group">
       <div class="lang-switch" role="group" aria-label={m.language_label()}>
         <button type="button" aria-pressed={locale === "en"} onclick={() => setLocale("en")}>EN</button>
@@ -237,9 +272,12 @@
         <Contrast class="rail-theme-icon" size={16} strokeWidth={1.5} aria-hidden="true" />
         <span class="rail-btn-label">{theme === "dark" ? m.common_theme_to_light() : m.common_theme_to_dark()}</span>
       </button>
-      <button type="button" class="button quiet rail-footer-btn" onclick={handleLogout} title={m.common_logout()} aria-label={m.common_logout()}>
+      <div class="desktop-actions">
+      <button type="button" class="button quiet rail-footer-btn" onclick={() => ask("logout")} title={m.common_logout()} aria-label={m.common_logout()}>
         <LogOut size={16} strokeWidth={1.5} aria-hidden="true" /><span class="rail-btn-label"> {m.common_logout()}</span>
       </button>
+      <OverflowMenu label={m.cache_clear()} action={() => ask("cache")}/>
+      </div>
       <div class="rail-meta">
         <span class="rail-auth-label">
           <ShieldCheck size={16} strokeWidth={1.5} aria-hidden="true" /> {m.common_basic_auth()}
@@ -247,9 +285,11 @@
         <span class="mono">/v1</span>
       </div>
     </div>
-    {/snippet}
-    <div class="desktop-nav">{@render navigation()}</div>
-    {#if drawerOpen}<Drawer onClose={() => { drawerOpen = false; }}>{@render navigation()}</Drawer>{/if}
+    </div>
+    {#if drawerOpen && menuButton}
+      <Drawer {navigation} {theme} {locale} {toggleTheme} {setLocale} trigger={menuButton}
+        onAction={ask} onClose={() => drawerOpen = false}/>
+    {/if}
   </aside>
 
   <main class="content" id="content" tabindex="-1">
@@ -319,6 +359,12 @@
     {/if}
   </main>
 </div>
+
+{#if confirmation}
+  <ConfirmDialog title={confirmation === "logout" ? m.common_logout() : m.cache_clear()}
+    description={confirmation === "logout" ? m.logout_confirm() : m.cache_confirm()}
+    busy={false} error="" onClose={dismissConfirmation} onConfirm={confirmAction}/>
+{/if}
 
 <CommandPalette
   open={cmdOpen}

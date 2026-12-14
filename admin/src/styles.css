@@ -236,11 +236,10 @@
 
   .rail nav { inline-size: 100%; order: 4; min-inline-size: 0; }
   .desktop-nav { display: none; }
+  .desktop-actions { display: flex; gap: 8px; }
+  .desktop-actions .rail-footer-btn { flex: 1; }
   dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
-  .drawer[open] { display: flex; flex-direction: column; gap: 12px; margin: 0; inline-size: min(320px, 88vw); block-size: 100dvh; max-block-size: 100dvh; border-radius: 0; padding-block-end: calc(16px + env(safe-area-inset-bottom)); }
-  .drawer > button { align-self: end; }
-  .drawer nav { order: 0; }
-  .drawer .rail-footer-group { margin-top: auto; border-top: 1px solid var(--line); padding-top: 8px; display: grid; }
+  html:has(.drawer[open]) { overflow: hidden; }
   .rail nav ul {
     list-style: none; padding: 0; margin: 0;
     display: flex; flex-wrap: nowrap; gap: 4px;
@@ -936,7 +935,6 @@
     .panel-header h2 { font-size: var(--type-title); }
     .row-actions { gap: 6px; }
     .row-actions .button { padding-inline: 8px; }
-    .drawer .button:not(.icon-button) { justify-content: start; padding-inline: 12px; }
     summary { align-content: center; }
   }
   @media (prefers-reduced-motion: reduce) {

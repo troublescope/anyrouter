@@ -51,11 +51,20 @@ for (const width of [360, 390, 768, 1280]) for (const theme of ["light", "dark"]
     for (let i = 0; i < 8; i++) {
       if (width < 768) {
         await page.locator(".rail-menu-btn").click();
-        if (!i) await audit(page);
+        if (!i) {
+          const drawer = page.locator("dialog.drawer");
+          await expect(drawer).toHaveAttribute("aria-modal", "true");
+          await expect(drawer.locator("nav button")).toHaveCount(8);
+          expect(await drawer.locator("nav button").evaluateAll(items => items.map(item => item.clientHeight))).toEqual(Array(8).fill(48));
+          expect(await drawer.locator("nav").evaluate(nav => nav.scrollHeight-nav.clientHeight)).toBe(0);
+          await audit(page);
+          if (width === 390) await page.screenshot({path:info.outputPath("drawer.png")});
+        }
       }
       const button = page.locator("nav:visible button").nth(i);
-      const title = (await button.innerText()).trim();
+      const title = (await button.locator(".nav-left").innerText()).trim();
       await button.click();
+      if (width < 768) await expect(page.locator(".drawer")).toHaveCount(0);
       await expect(page.locator("main h1").first()).toHaveText(title);
       if (i === 0 || i === 4) await expect(page.locator(".wires .curve")).toHaveCount(3);
       if (i === 0 && lang === "en" && (width === 390 || width === 1280)) {
@@ -93,6 +102,13 @@ test.describe("mobile workflows", () => {
   test("drawer and palette restore focus and navigate with keys", async ({ page }) => {
     const trigger = page.locator(".rail-menu-btn");
     await trigger.click();
+    const close = page.getByRole("button", { name:"Close menu" });
+    await expect(page.getByRole("navigation").getByRole("button",{name:"Providers"})).toHaveAccessibleDescription(/Failing\s*2/);
+    await expect(close).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.getByRole("button", { name:"More actions" })).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(close).toBeFocused();
     await page.keyboard.press("Tab");
     await expect(page.locator("dialog :focus")).toHaveCount(1);
     await page.keyboard.press("Escape");
@@ -103,6 +119,45 @@ test.describe("mobile workflows", () => {
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Enter");
     await expect(page.locator("main h1")).toHaveText("Agents");
+  });
+  test("drawer pins controls on short screens and restores focus after dismissal", async ({page}) => {
+    const trigger = page.locator(".rail-menu-btn");
+    const drawer = page.locator("dialog.drawer");
+    await page.setViewportSize({width:360,height:640});
+    await trigger.click();
+    const nav = drawer.locator("nav");
+    expect(await nav.evaluate(n => n.scrollHeight-n.clientHeight)).toBe(0);
+    expect(await drawer.evaluate(el => el.getAnimations().length)).toBe(0);
+    await page.setViewportSize({width:360,height:500});
+    const footer = drawer.locator("footer");
+    const position = await footer.boundingBox();
+    expect(await nav.evaluate(n => { n.scrollTop = n.scrollHeight; return n.scrollTop; })).toBeGreaterThan(0);
+    expect(await footer.boundingBox()).toEqual(position);
+    await page.mouse.click(350,200);
+    await expect(trigger).toBeFocused();
+    await page.emulateMedia({reducedMotion:"no-preference"});
+    await trigger.click();
+    await expect(drawer).toHaveCSS("animation-duration","0.2s");
+    await drawer.getByRole("button",{name:"Close menu"}).click();
+    await expect(trigger).toBeFocused();
+  });
+  test("drawer confirms cache clearing and logout separately", async ({page}) => {
+    await page.locator(".rail-menu-btn").click();
+    const drawer = page.locator("dialog.drawer");
+    await drawer.getByRole("button",{name:"More actions"}).click();
+    await drawer.getByRole("button",{name:"Clear cache"}).click();
+    const modal = page.locator("dialog:not(.drawer)");
+    await audit(page);
+    await modal.getByRole("button",{name:"Clear cache"}).click();
+    await expect(drawer).toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem("anyrouter:data:v1"))).toBeNull();
+    await drawer.getByRole("button",{name:"Log out"}).click();
+    await modal.getByRole("button",{name:"Cancel"}).click();
+    await expect(drawer.getByRole("button",{name:"Log out"})).toBeFocused();
+    await drawer.getByRole("button",{name:"Log out"}).click();
+    await modal.getByRole("button",{name:"Log out"}).click();
+    await expect(page.locator(".rail-menu-btn")).toBeFocused();
+    await expect(page.getByRole("alert")).toContainText("Local cache cleared");
   });
   test("keyboard users can trace a successful request and inspect a failure", async ({ page }) => {
     const toggle = page.locator(".trace").first();
@@ -239,7 +294,7 @@ test.describe("mobile workflows", () => {
     });
     await visit(page, "WebFetch");
     await page.getByRole("button", { name: "More actions" }).click();
-    await page.locator("[popover] button").click();
+    await page.getByRole("button", { name: "Clear stored keys", exact: true }).click();
     await page.getByRole("button", { name: "Cancel" }).click();
     await page.getByRole("button", { name: "Remove Search" }).click();
     expect(deleted).toEqual([]);
