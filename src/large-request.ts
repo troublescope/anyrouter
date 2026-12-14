@@ -1,6 +1,8 @@
 const LARGE_REQUEST_BYTES = 256 * 1024;
 const DEFAULT_LARGE_SLOTS = 2;
 const WAIT_MS = 300;
+// Bound retained request handles and timers even when streams stall.
+const MAX_WAITERS = 8;
 
 let inFlight = 0;
 const waiters = new Set<() => void>();
@@ -13,7 +15,7 @@ export function largeRequestSlots(env?: { LARGE_REQ_SLOTS?: string | null }): nu
 export function isLargeRequest(request: Request): boolean {
   if (request.method !== "POST") return false;
   const length = request.headers.get("content-length");
-  if (length === null) return true;
+  if (length === null || !/^\d+$/.test(length)) return true;
   return Number(length) >= LARGE_REQUEST_BYTES;
 }
 
@@ -37,12 +39,13 @@ export async function acquireLargeSlot(env?: { LARGE_REQ_SLOTS?: string | null }
   if (signal?.aborted) return false;
   const slots = largeRequestSlots(env);
   if (tryAcquire(slots)) return true;
+  if (waiters.size >= MAX_WAITERS) return false;
   const deadline = Date.now() + WAIT_MS;
   let cleanup = () => {};
   try {
     return await new Promise<boolean>((resolve) => {
       const finish = (granted: boolean) => {
-        waiters.delete(onWaiter);
+        if (!waiters.delete(onWaiter)) return;
         resolve(granted);
       };
       const onWaiter = () => {
@@ -66,7 +69,11 @@ export async function acquireLargeSlot(env?: { LARGE_REQ_SLOTS?: string | null }
 
 export function releaseLargeSlot(): void {
   inFlight = Math.max(0, inFlight - 1);
-  for (const wake of [...waiters]) wake();
+  for (const wake of waiters) {
+    const before = inFlight;
+    wake();
+    if (inFlight > before) break;
+  }
 }
 
 export function largeSlotInFlight(): number {

@@ -4,7 +4,8 @@ export async function readText(body: ReadableStream<Uint8Array> | null, limit: n
   if (!body) throw new SyntaxError("Missing body");
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
-  const parts: string[] = [];
+  let parts: string[] | undefined;
+  let pending: Uint8Array | undefined;
   let bytes = 0;
   let ended = false;
   try {
@@ -16,9 +17,14 @@ export async function readText(body: ReadableStream<Uint8Array> | null, limit: n
       }
       bytes += value.byteLength;
       if (bytes > limit) throw new BodyLimitError();
-      parts.push(decoder.decode(value, { stream: true }));
+      // Keep one chunk pending so a single-chunk upload needs just one
+      // non-streaming decode and no second body-sized string from join().
+      if (pending) (parts ??= []).push(decoder.decode(pending, { stream: true }));
+      pending = value;
     }
-    parts.push(decoder.decode());
+    const tail = decoder.decode(pending);
+    if (!parts) return tail;
+    parts.push(tail);
     return parts.join("");
   } finally {
     if (!ended) await reader.cancel().catch(() => undefined);
