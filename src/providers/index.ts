@@ -5,6 +5,7 @@ import { antigravity } from "./antigravity";
 import { freepi } from "./freepi";
 import { fortytwo, megaseek, numes, nvidia, openai, opencode, openrouter, pirouter } from "./openai";
 import type { ProviderAdapter } from "./types";
+import { xingchi } from "./xingchi";
 
 /** Registry of provider adapters by id. Add a provider: implement ProviderAdapter
  * and register it here — accounts, combos, catalog discovery, and the admin
@@ -21,6 +22,7 @@ export const adapters: Record<string, ProviderAdapter> = {
   nvidia,
   numes,
   pirouter,
+  xingchi,
   antigravity,
 };
 

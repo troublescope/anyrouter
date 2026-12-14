@@ -189,6 +189,10 @@
     <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M4 5h12M8 5v10M12 5v10" />
     </svg>
+  {:else if id === "xingchi"}
+    <svg viewBox="0 0 20 20" fill="currentColor">
+      <path d="M10 1l2.4 6.6L19 10l-6.6 2.4L10 19l-2.4-6.6L1 10l6.6-2.4Z" />
+    </svg>
   {:else if id === "antigravity"}
     <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M10 3.5L15.5 15.5M10 3.5L4.5 15.5" />

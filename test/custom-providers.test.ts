@@ -88,6 +88,28 @@ const claudeStream = claudeStart + frame("content_block_start", { index: 0, cont
   frame("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }) + frame("message_stop");
 const sse = (body: BodyInit) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
 
+it("discovers Xingchi models and uses Responses for both JSON and streaming chat", async () => {
+  await add({ provider: "xingchi", label: "Xingchi", apiKey });
+  const model = "xingchi/gpt-6.1-sol";
+  upstream.mockImplementationOnce(async () => Response.json({ data: [{ id: "gpt-6.1-sol" }] }))
+    .mockImplementationOnce(async () => Response.json({ id: "resp_1", object: "response", status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }] }))
+    .mockImplementationOnce(async () => sse(frame("response.output_text.delta", { delta: "hello" }) + frame("response.completed", { response: {} })));
+  expect(await (await gateway("/models")).json()).toMatchObject({ data: expect.arrayContaining([expect.objectContaining({ id: model })]) });
+  expect(call(0).url).toBe("https://api.xingchiapi.com/v1/models");
+  expect(await (await chat(model)).json()).toMatchObject({ model, choices: [{ message: { content: "ok" } }] });
+  const stream = await (await chat(model, { stream: true })).text();
+  expect(stream).toContain("hello");
+  expect(stream).toContain("data: [DONE]");
+  for (const i of [1, 2]) {
+    const request = call(i);
+    expect(request.url).toBe("https://api.xingchiapi.com/v1/responses");
+    expect(request.headers.get("authorization")).toBe(`Bearer ${apiKey}`);
+    expect(request.headers.get("x-anyrouter-hop")).toBe("1");
+    expect(request.body).toMatchObject({ model: "gpt-6.1-sol", input: expect.any(Array), store: false });
+  }
+});
+
 it.each([[400, "/v1/chat/completions is disabled upstream and /v1/responses (Responses API) must be used instead"],
   [404, "Use Responses API"]] as const)("recovers Sewaan HTTP %i once and persists for Messages", async (status, message) => {
   const id = await add({ ...openaiConfig, name: "Sewaan" });

@@ -19,6 +19,7 @@ export const providerLabels: Record<string, string> = {
   nvidia: "NVIDIA Build",
   numes: "Numes",
   pirouter: "PiRouter",
+  xingchi: "Xingchi",
   antigravity: "Antigravity",
 };
 
