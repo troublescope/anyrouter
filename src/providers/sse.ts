@@ -1,6 +1,5 @@
 import type { StreamOutput } from "../api/chat-output";
-import { createParser } from "eventsource-parser";
-import { EventSourceParserStream } from "eventsource-parser/stream";
+import { createParser, type EventSourceMessage } from "eventsource-parser";
 import { UpstreamError } from "./types";
 import type { EventMapper, NativeFrameInspector, UpstreamUsage } from "./types";
 
@@ -60,6 +59,7 @@ async function relay(
   const heartbeat = encoder.encode(output?.keepAlive ?? ": keep-alive\n\n");
   let stopped = false;
   let keepAlive: ReturnType<typeof setTimeout> | undefined;
+  let waitingSince: number | undefined;
   let abort: () => void;
 
   function clearKeepAlive() {
@@ -89,18 +89,22 @@ async function relay(
     async pull(controller) {
       try {
         if (!first) {
-          // Never let a keep-alive commit a response that could still fall back.
-          const pulledAt = Date.now();
-          function tick() {
-            const remaining = keepAliveMs - (Date.now() - Math.max(pulledAt, lastActivity()));
-            if (remaining <= 0 && canPing() && (controller.desiredSize ?? -1) >= 0) controller.enqueue(heartbeat);
-            keepAlive = setTimeout(tick, remaining > 0 ? remaining : keepAliveMs);
+          waitingSince = Date.now();
+          // One rolling deadline across pulls. Disarm on backpressure and
+          // never commit a response with a heartbeat before real output.
+          if (keepAlive === undefined) {
+            keepAlive = setTimeout(function tick() {
+              keepAlive = undefined;
+              if (stopped || waitingSince === undefined) return;
+              const remaining = keepAliveMs - (Date.now() - Math.max(waitingSince, lastActivity()));
+              if (remaining <= 0 && canPing() && (controller.desiredSize ?? -1) >= 0) controller.enqueue(heartbeat);
+              keepAlive = setTimeout(tick, remaining > 0 ? remaining : keepAliveMs);
+            }, keepAliveMs);
           }
-          keepAlive = setTimeout(tick, keepAliveMs);
         }
         const packet = first ?? await read();
         first = undefined;
-        clearKeepAlive();
+        waitingSince = undefined;
         if (stopped) return;
         if (packet.data) controller.enqueue(typeof packet.data === "string" ? encoder.encode(packet.data) : packet.data);
         if (packet.done) {
@@ -132,16 +136,17 @@ async function releaseReader<T>(reader: ReadableStreamDefaultReader<T>) {
 export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: EventMapper, options: StreamOptions) {
   let lastActivity = Date.now();
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
-  const reader = body.pipeThrough(new TransformStream<Uint8Array, string>({
-    transform(bytes, controller) {
-      if (bytes.byteLength) lastActivity = Date.now();
-      controller.enqueue(decoder.decode(bytes, { stream: true }));
-    },
-    flush(controller) {
-      const tail = decoder.decode();
-      if (tail) controller.enqueue(tail);
-    },
-  }), { signal: options.signal }).pipeThrough(new EventSourceParserStream({ maxBufferSize: MAX_SSE_BUFFER })).getReader();
+  const reader = body.getReader();
+  const events: EventSourceMessage[] = [];
+  let cursor = 0;
+  let remaining: Uint8Array | undefined;
+  const parser = createParser({
+    maxBufferSize: MAX_SSE_BUFFER,
+    onEvent: event => events.push(event),
+    onError(error) { if (error.type === "max-buffer-size-exceeded") throw error; },
+  });
+  const abortRead = () => { void reader.cancel().catch(() => undefined); };
+  options.signal.addEventListener("abort", abortRead, { once: true });
   const { includeUsage, output } = options;
   let lastUsage: UpstreamUsage | undefined;
   let terminal = false;
@@ -157,8 +162,28 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
 
   async function read(): Promise<WirePacket> {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done || value.data === "[DONE]") return complete();
+      options.signal.throwIfAborted();
+      if (cursor === events.length) {
+        events.length = cursor = 0;
+        if (!remaining?.length) {
+          const next = await reader.read();
+          options.signal.throwIfAborted();
+          if (next.done) {
+            decoder.decode(); // Reject incomplete UTF-8 at EOF.
+            return complete();
+          }
+          if (!next.value.length) continue;
+          remaining = next.value;
+          lastActivity = Date.now();
+        }
+        // Bound event fan-out even when the transport coalesces many frames.
+        const bytes = remaining.length > 16384 ? remaining.subarray(0, 16384) : remaining;
+        remaining = bytes === remaining ? undefined : remaining.subarray(bytes.length);
+        parser.feed(decoder.decode(bytes, { stream: true }));
+        continue;
+      }
+      const value = events[cursor++]!;
+      if (value.data === "[DONE]") return complete();
       const packet = mapEvent(value);
       if (!packet) continue;
       if (packet.usage) lastUsage = { ...lastUsage, ...packet.usage };
@@ -181,7 +206,10 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
       if (data) return { data };
     }
   }
-  return relay(read, () => releaseReader(reader), options, () => lastActivity,
+  return relay(read, () => {
+    options.signal.removeEventListener("abort", abortRead);
+    return releaseReader(reader);
+  }, options, () => lastActivity,
     (failure) => options.onFinish?.(lastUsage, failure));
 }
 
