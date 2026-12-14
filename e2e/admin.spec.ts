@@ -66,7 +66,7 @@ for (const width of [360, 390, 768, 1280]) for (const theme of ["light", "dark"]
       await button.click();
       if (width < 768) await expect(page.locator(".drawer")).toHaveCount(0);
       await expect(page.locator("main h1").first()).toHaveText(title);
-      if (i === 0 || i === 4) await expect(page.locator(".wires .curve")).toHaveCount(3);
+      await expect(page.locator(".wires .curve")).toHaveCount(i === 0 ? 3 : 0);
       if (i === 0 && lang === "en" && (width === 390 || width === 1280)) {
         await expect(page.locator(".brand svg")).toHaveAttribute("aria-hidden","true");
         await expect(page.locator(".brand")).toHaveAccessibleName(/^any\s?router$/);
@@ -169,9 +169,35 @@ test.describe("mobile workflows", () => {
     await page.locator(".trace").last().press("Enter");
     await expect(page.locator(".detail")).toContainText("rate_limited");
   });
+  test("scrolls providers under a fixed search and configures a custom Responses URL", async ({ page }) => {
+    const providers = ["openai", "anthropic", "openrouter", "agentrouter", "opencode", "freepi", "fortytwo", "megaseek", "nvidia", "openai-compatible", "anthropic-compatible"];
+    await page.route("**/admin/api/config*", route => route.fulfill({ json: { ...populated, providers } }));
+    await page.route("**/admin/api/accounts/fetch-models", route => route.fulfill({ json: { models: [{ id: "openrouter:deepsek" }] } }));
+    await page.reload();
+    await page.locator(".wires").waitFor();
+    await visit(page, "Providers");
+    await page.getByRole("button", { name: "Add provider", exact: true }).click();
+    const search = page.getByRole("searchbox", { name: "Search providers" });
+    const list = page.getByRole("radiogroup", { name: "Provider" });
+    await expect(list.getByRole("radio")).toHaveCount(providers.length);
+    const top = (await search.boundingBox())!.y;
+    expect(await list.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop; })).toBeGreaterThan(0);
+    expect((await search.boundingBox())!.y).toBe(top);
+    await search.fill("compatible");
+    await search.press("ArrowDown");
+    await expect(list.getByRole("radio", { checked: true })).toContainText("OpenAI-compatible");
+    await page.getByLabel("Model prefix (optional)").fill("lab");
+    await page.locator('[name="base_url"]').fill("https://example.org/v1/responses");
+    await page.locator('[name="apiKey"]').fill("test-key");
+    await page.getByText("Auto-configure and fetch models").click();
+    await expect(page.locator('[name="base_url"]')).toHaveValue("https://example.org/v1");
+    await expect(page.getByText(/Example ID: lab\/deepsek/)).toBeVisible();
+    await expect(page.locator('select:has(option[value="responses"])')).toHaveValue("responses");
+  });
   test("copies endpoint and shell-specific install commands", async ({ page }) => {
     await visit(page, "Agents");
     const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    await page.locator("#setup-tool").selectOption("codex");
     await page.getByRole("button", { name: /\/v1\/responses/ }).click();
     await expect.poll(clipboard).toBe("/v1/responses");
     for (const shell of ["Bash", "PowerShell"]) {
@@ -271,11 +297,12 @@ test.describe("mobile workflows", () => {
     await expect(page.locator(".trace")).toHaveCount(3);
     expect(await card.locator(".left .count").evaluateAll(nodes => nodes.reduce((n,node) => n+Number(node.textContent),0))).toBe(all+7);
   });
-  test("shows traffic on Routes and checks edit and confirmation dialogs", async ({ page }) => {
+  test("keeps traffic on Overview and checks edit and confirmation dialogs", async ({ page }) => {
+    await expect(page.locator(".traffic")).toBeVisible();
     for (const [name, action] of [["Routes", "Create route"], ["Providers", "Add provider"], ["Router keys", "Create key"], ["Router keys", "Revoke"], ["WebFetch", "Remove Search"]]) {
       await visit(page, name);
       if (name === "Routes") {
-        await expect(page.locator(".flow [role=img]")).toHaveAttribute("aria-label", /Mobile → North/);
+        await expect(page.locator(".traffic")).toHaveCount(0);
         await audit(page);
       }
       const trigger = page.getByRole("button", { name: action, exact: true });
