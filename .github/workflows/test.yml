@@ -17,5 +17,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test
-      - run: npm run typecheck
+      - run: npx playwright install --with-deps chromium --only-shell
+      - run: npm run verify:full
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: admin-qa
+          path: |
+            test-results/
+            coverage/
