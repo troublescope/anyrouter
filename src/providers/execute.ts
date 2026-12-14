@@ -34,6 +34,12 @@ interface ExecutionOptions {
   };
 }
 
+// Keep this outside executeProvider so the relay cannot retain send's closure
+// (provider credentials, request body, transport and full call).
+function streamFailure(signal: AbortSignal) {
+  return (error: unknown) => upstreamError(error, signal);
+}
+
 function errorCode(status: number, raw: string | null) {
   if ((status !== 400 && status !== 404) || !raw) return;
   let body: unknown = raw;
@@ -114,16 +120,19 @@ export async function executeProvider(
       return Response.json(options?.output?.completion(completion, call.input) ?? completion);
     }
     if (!response.body || mediaType !== "text/event-stream") throw new UpstreamError();
+    // Only scalar request metadata is needed after the upload.
+    const { model, parallel_tool_calls } = call.input;
+    const input = { model, parallel_tool_calls, messages: [] };
     const streamOptions = {
       signal, clientSignal,
       includeUsage: call.input.stream_options?.include_usage === true,
       keepAliveMs: options?.stream?.keepAliveMs,
-      output: options?.output?.stream(call.input),
-      onFailure: (error: unknown) => upstreamError(error, signal),
+      output: options?.output?.stream(input),
+      onFailure: streamFailure(signal),
       onFinish: options?.stream?.onFinish,
     };
     const stream = nativeMessages ? await passthroughStream(response.body, streamOptions, adapter.inspectNativeStream?.())
-      : await normalizeStream(response.body, adapter.stream(call), streamOptions);
+      : await normalizeStream(response.body, adapter.stream({ input, created: call.created, upstreamModel: call.upstreamModel }), streamOptions);
     options?.onTtfb?.(Date.now() - upstreamStartedAt);
     return sseResponse(stream);
   } catch (error) {

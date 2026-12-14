@@ -44,12 +44,14 @@ type GatewayEnv = { Bindings: Env; Variables: { requestId: string; routerKeyId: 
 const app = new Hono<GatewayEnv>();
 
 function routingMeta(c: Context<GatewayEnv>): RouteChatMeta {
+  let ctx: Pick<ExecutionContext, "waitUntil"> | undefined;
+  try { ctx = c.executionCtx; } catch { /* Direct app.fetch without a runtime context. */ }
   return {
     routerKeyId: c.var.routerKeyId ?? null,
     allowedModels: c.var.routerKeyScope ?? null,
     routerHop: c.var.routerHop,
     noCompress: c.req.header("x-anyrouter-no-compress") === "1",
-    waitUntil(promise) { try { c.executionCtx.waitUntil(promise); } catch {} },
+    waitUntil(promise) { ctx?.waitUntil(promise); },
   };
 }
 

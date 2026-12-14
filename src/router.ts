@@ -49,6 +49,10 @@ const CONTEXT_SAFETY_MARGIN = 256;
 
 const targetKey = (target: RouteTarget): RoutingKey => [target.account_id, target.upstream_model];
 
+function missingSearchTools(input: ChatRequest) {
+  return FIRECRAWL_TOOLS.filter(tool => !input.tools?.some(existing => existing.function.name === tool.function.name));
+}
+
 function promptRequirements(input: ChatRequest) {
   const requiresTools = Boolean(input.tools?.length) || input.search === "auto";
   let requiresVision = false;
@@ -212,6 +216,8 @@ export async function routeChat(
   let endpointDetail: string | undefined;
   let endpointAccount: string | undefined;
   const attempts: TrafficAttempt[] = [];
+  const { routerKeyId, waitUntil } = meta;
+  const { model: requestedModel, stream: streamed } = input;
   const record = (fields: {
     accountId: string | null;
     provider: string | null;
@@ -226,15 +232,15 @@ export async function routeChat(
     enqueueUsageLog(env.DB, {
       attempts,
       requestId,
-      routerKeyId: meta.routerKeyId ?? null,
+      routerKeyId: routerKeyId ?? null,
       accountId: fields.accountId,
-      requestedModel: input.model,
+      requestedModel,
       provider: fields.provider,
       upstreamModel: fields.upstreamModel,
       httpStatus: fields.httpStatus,
       errorCode: fields.errorCode,
       endpointDetail: fields.accountId === endpointAccount ? endpointDetail : undefined,
-      streamed: Boolean(input.stream),
+      streamed: Boolean(streamed),
       latencyMs: Date.now() - startedAt,
       promptTokens: fields.promptTokens ?? null,
       completionTokens: fields.completionTokens ?? null,
@@ -243,7 +249,7 @@ export async function routeChat(
       savedTokens,
       savedChars,
       compressionFailures,
-    }, meta.waitUntil);
+    }, waitUntil);
   };
 
   if (meta.allowedModels && !meta.allowedModels.includes(input.model)) {
@@ -263,13 +269,16 @@ export async function routeChat(
     return errorResponse(503, "no_provider", "No provider is enabled for this model");
   }
   await attachCachedMetadata(env, targets);
-  const searchTools = input.search === "auto" ? FIRECRAWL_TOOLS.filter((tool) =>
-    !input.tools?.some((existing) => existing.function.name === tool.function.name)) : [];
+  const searchTools = input.search === "auto" ? missingSearchTools(input) : [];
   const providerInput = searchTools.length ? { ...input, tools: [...(input.tools ?? []), ...searchTools] } : input;
   const { requiresTools, requiresVision, promptTokens } = promptRequirements(providerInput);
-  const capable = targets.filter((target) =>
-    (!requiresTools || target.metadata?.supportsTools !== false) &&
-    (!requiresVision || target.metadata?.supportsVision !== false) && fitsContext(target, providerInput, promptTokens));
+  // Avoid capturing providerInput in the lexical scope shared with stream callbacks.
+  const capable: RouteTarget[] = [];
+  for (const target of targets) {
+    if (requiresTools && target.metadata?.supportsTools === false) continue;
+    if (requiresVision && target.metadata?.supportsVision === false) continue;
+    if (fitsContext(target, providerInput, promptTokens)) capable.push(target);
+  }
   if (!capable.length) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 400, errorCode: "no_capable_target" });
     return errorResponse(400, "no_capable_target", "No target supports the requested input and context length");
@@ -424,17 +433,17 @@ export async function routeChat(
           output: meta.output, onEndpointMismatch, onSend,
           onTtfb(ms) {
             onTtfb(ms);
-            if (finished || !meta.waitUntil) return;
+            if (finished || !waitUntil) return;
             tracking = env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT);
-            meta.waitUntil(Promise.resolve(tracking.trackStream(requestId, {
-              requestId, keyId: meta.routerKeyId ?? "", providerId: target.account_id, startedAt: Date.now(),
+            waitUntil(Promise.resolve(tracking.trackStream(requestId, {
+              requestId, keyId: routerKeyId ?? "", providerId: target.account_id, startedAt: Date.now(),
             })).catch(() => undefined));
           },
           stream: {
             keepAliveMs: Number(env.SSE_KEEP_ALIVE_MS),
             onFinish: (usage, failure) => {
               finished = true;
-              if (tracking) meta.waitUntil?.(Promise.resolve(tracking.trackStream(requestId)).catch(() => undefined));
+              if (tracking) waitUntil?.(Promise.resolve(tracking.trackStream(requestId)).catch(() => undefined));
               finishAttempt(failure?.status ?? 200);
               if (!failure) success();
               else if (failure.status === 499) neutral();
@@ -451,13 +460,17 @@ export async function routeChat(
       }
       let usage: UpstreamUsage | undefined;
       const onUsage = (value: UpstreamUsage | undefined) => { usage = value; };
-      const response = input.search === "auto"
-        ? await runSearchLoop(env as FirecrawlEnv, providerInput, new Set(searchTools.map((tool) => tool.function.name)), signal, (current) => {
-          const tokens = current === providerInput ? promptTokens : promptRequirements(current).promptTokens;
+      let response: Response;
+      if (input.search === "auto") {
+        const searchCall = call;
+        response = await runSearchLoop(env as FirecrawlEnv, providerInput, new Set(searchTools.map((tool) => tool.function.name)), signal, (current) => {
+          const tokens = current === searchCall.input ? promptTokens : promptRequirements(current).promptTokens;
           if (!fitsContext(target, current, tokens)) throw new UpstreamError(400, null, "context_length_exceeded");
-          return executeProvider(adapter, limitCall({ ...call, input: current }, target, tokens), apiKey, signal, { transport, onTtfb, onUsage, onEndpointMismatch, onSend });
-        })
-        : await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { transport, output: meta.output, onTtfb, onUsage, onEndpointMismatch, onSend });
+          return executeProvider(adapter, limitCall({ ...searchCall, input: current }, target, tokens), apiKey, signal, { transport, onTtfb, onUsage, onEndpointMismatch, onSend });
+        });
+      } else {
+        response = await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { transport, output: meta.output, onTtfb, onUsage, onEndpointMismatch, onSend });
+      }
       finishAttempt(response.status);
       success();
       record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model) });
