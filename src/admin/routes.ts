@@ -168,6 +168,8 @@ admin.use("*", protectAdmin);
 admin.use("/api/*", guardRouterHop);
 admin.get("/", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/index.html"));
 admin.get("/favicon.svg", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/favicon.svg"));
+admin.get("/favicon-32.png", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/favicon-32.png"));
+admin.get("/apple-touch-icon.png", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/apple-touch-icon.png"));
 admin.get("/assets/:file", (c) => {
   const file = c.req.param("file");
   if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2)$/.test(file)) return notFound("Asset not found");

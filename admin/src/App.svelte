@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Logo from "./Logo.svelte";
   import { onDestroy, onMount } from "svelte";
   import {
     Activity,
@@ -181,6 +182,7 @@
   ]);
 </script>
 
+<svelte:head><meta name="theme-color" content={theme === "dark" ? "#0e0f11" : "#fafafa"}/></svelte:head>
 <div class="shell">
   <a class="skip-link" href="#content">{m.common_skip_to_content()}</a>
   {#if drawerOpen}
@@ -189,19 +191,7 @@
 
   <aside class={drawerOpen ? "rail nav-open" : "rail"}>
     <div class="rail-top">
-      <div class="brand">
-        <span class="brand-mark">
-          <svg viewBox="0 0 64 64" fill="none" aria-hidden="true" focusable="false">
-            <rect width="64" height="64" rx="16" fill="#0F2A27" />
-            <path d="M21 32h8c6 0 6-14 14-14M29 32h14M29 32c6 0 6 14 14 14" stroke="#2DD4BF" stroke-width="3.5" stroke-linecap="round" />
-            <circle cx="16" cy="32" r="5" fill="#2DD4BF" />
-            <circle cx="47" cy="18" r="3.5" fill="#5EEAD4" />
-            <circle cx="47" cy="32" r="3.5" fill="#5EEAD4" />
-            <circle cx="47" cy="46" r="3.5" fill="#5EEAD4" />
-          </svg>
-        </span>
-        <span class="brand-word"><span class="brand-any">any</span><span class="brand-router">router</span></span>
-      </div>
+      <Logo/>
       <span class="brand-tag">v1</span>
     </div>
 

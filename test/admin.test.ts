@@ -152,7 +152,7 @@ describe("admin dashboard", () => {
     expect(response.headers.get("Content-Type")).toContain("text/html");
     expect(response.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
     const html = await response.text();
-    expect(html).toContain("Control room | Anyrouter");
+    expect(html).toContain("<title>Anyrouter</title>");
     const assets = [...html.matchAll(/(?:src|href)="\/admin(\/assets\/[^\"]+)"/g)].map(([, asset]) => asset!);
     expect(assets.length).toBeGreaterThanOrEqual(2);
     for (const path of assets) {
@@ -165,7 +165,13 @@ describe("admin dashboard", () => {
     expect((await admin("/favicon.svg", { auth: "" })).status).toBe(401);
     const favicon = await admin("/favicon.svg");
     expect(favicon.status).toBe(200);
-    expect(await favicon.text()).toContain('viewBox="0 0 64 64"');
+    expect(await favicon.text()).toContain('viewBox="0 0 32 32"');
+    for (const [path,size] of [["/favicon-32.png",32],["/apple-touch-icon.png",180]] as const) {
+      const icon = await admin(path);
+      expect(icon.headers.get("Content-Type")).toContain("image/png");
+      const header = new DataView(await icon.arrayBuffer());
+      expect([header.getUint32(16),header.getUint32(20)]).toEqual([size,size]);
+    }
   });
 
   it("allows the inline theme bootstrap before CSS under the admin CSP", async () => {

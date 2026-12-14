@@ -15,26 +15,14 @@
   font-display: swap;
   src: url("./assets/fonts/jetbrains-mono-latin-var.woff2") format("woff2");
 }
-@font-face {
-  font-family: "Space Grotesk";
-  font-style: normal;
-  font-weight: 300 700;
-  font-display: swap;
-  src: url("./assets/fonts/space-grotesk-latin-var.woff2") format("woff2");
-}
 
 @layer base, layout, components, utilities;
 
 @layer base {
   :root {
-    --font-brand: "Space Grotesk", "Inter", system-ui, -apple-system, sans-serif;
     --font-ui: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
     --font-sans: var(--font-ui);
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
-
-    /* Wordmark (dark values; light overrides in the @supports block below) */
-    --brand-any: #e6fffb;
-    --brand-router: #2dd4bf;
 
     /* Neutral Graphite (Dark-first) */
     --rail-dark: #0f0f10;
@@ -170,9 +158,6 @@
       --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
       --danger-bg-ink: light-dark(var(--danger-bg-ink-light), var(--danger-bg-ink-dark));
       --danger-text-strong: light-dark(var(--danger-text-light), var(--danger-text-dark));
-      /* #e6fffb would vanish on the light rail; use the logo tile ink instead. */
-      --brand-any: light-dark(#0f2a27, #e6fffb);
-      --brand-router: light-dark(#0a6e5b, #2dd4bf);
     }
 
     color-scheme: light dark;
@@ -210,17 +195,7 @@
     gap: 12px 8px;
   }
   .rail-top { display: flex; align-items: center; justify-content: flex-start; gap: 8px; flex: 1 1 auto; min-inline-size: 0; }
-  .brand { display: flex; align-items: center; gap: 8px; font-family: var(--font-brand); font-size: 15px; font-weight: 600; letter-spacing: -0.02em; color: var(--brand-any); white-space: nowrap; }
-  .brand-any { color: var(--brand-any); }
-  .brand-router { color: var(--brand-router); }
-  .brand-mark {
-    display: grid; place-items: center;
-    inline-size: 28px; block-size: 28px;
-    border-radius: 7px;
-    overflow: hidden;
-    flex-shrink: 0;
-  }
-  .brand-mark svg { inline-size: 100%; block-size: 100%; display: block; }
+  .rail-top { container-type:inline-size; }
   .brand-tag {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -352,7 +327,6 @@
     .desktop-nav { display: flex; flex: 1; flex-direction: column; gap: 20px; }
     .desktop-nav nav { order: 0; }
     .rail-top { flex: 0 0 auto; justify-content: space-between; gap: 12px; }
-    .brand { font-size: 16px; gap: 10px; }
     .cmd-trigger { inline-size: 100%; }
     .cmd-trigger-left { gap: 8px; }
     .cmd-trigger-text { display: inline; }
@@ -941,7 +915,7 @@
   .skill-code, .probe-details pre { max-inline-size: 100%; box-sizing: border-box; overflow: auto; }
   @media (width < 768px) {
     .rail { padding: 6px 12px; flex-wrap: nowrap; }
-    .brand-tag { display: none; }
+    @container (width < 175px) { .brand-tag { display:none; } }
     .rail .cmd-trigger { border: 0; background: transparent; color: var(--ink); justify-content: center; }
     :where(button, summary, input:not([type=checkbox],[type=radio]), select, .choice label) { min-block-size: 44px; }
     button, .icon-button, .lang-switch button { min-inline-size: 44px; min-block-size: 44px; }

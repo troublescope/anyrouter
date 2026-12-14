@@ -1339,7 +1339,7 @@ await scenario("admin assets: favicon and self-hosted font served under /admin (
   assert(unauth.status === 401, `favicon without auth should be 401, got ${unauth.status}`);
   const favicon = await ctx.fetch("/admin/favicon.svg", { headers: { Authorization: basic } });
   assert(favicon.status === 200, `favicon expected 200, got ${favicon.status}`);
-  assert((await favicon.text()).includes('viewBox="0 0 64 64"'), "favicon should be the supplied fan-out SVG");
+  assert((await favicon.text()).includes('viewBox="0 0 32 32"'), "favicon should be the supplied routing SVG");
   const fontFile = readdirSync("admin/dist/assets").find((f) => f.endsWith(".woff2"));
   assert(fontFile, "built dist should contain a self-hosted woff2 font");
   const font = await ctx.fetch(`/admin/assets/${fontFile}`, { headers: { Authorization: basic } });
