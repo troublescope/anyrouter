@@ -44,6 +44,28 @@ async function request<T>(path: string, { body, ...options }: { method?: string;
 
 export const loadConfig = (signal?: AbortSignal, options?: { refresh?: boolean }) =>
   request<AdminConfig>(`/config${options?.refresh ? "?refresh=1" : ""}`, { signal });
+
+export type SetupEndpoint = "/v1/responses" | "/v1/messages" | "/v1/chat/completions";
+
+export async function testAgent(endpoint: SetupEndpoint, model: string, key: string, signal: AbortSignal) {
+  const prompt = "Reply with ok.";
+  const body = endpoint === "/v1/responses"
+    ? { model, input: prompt, max_output_tokens: 32 }
+    : { model, messages: [{ role: "user", content: prompt }], max_tokens: 32 };
+  const response = await fetch(endpoint, {
+    method: "POST", redirect: "error", credentials: "omit", signal,
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json",
+      ...(endpoint === "/v1/messages" ? { "anthropic-version": "2023-06-01" } : {}) },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new ApiError(data?.error?.message || m.common_request_failed({ status: response.status }), response.status);
+  const blocks = endpoint === "/v1/messages" ? data?.content : data?.output?.find?.((item: { type: string }) => item.type === "message")?.content;
+  const reply = endpoint === "/v1/chat/completions" ? data?.choices?.[0]?.message?.content
+    : blocks?.find?.((part: { type: string }) => part.type === (endpoint === "/v1/messages" ? "text" : "output_text"))?.text;
+  if (typeof reply !== "string" || !reply.trim()) throw new ApiError(m.setup_empty_reply(), response.status);
+  return { status: response.status, reply: reply.trim() };
+}
 export const saveAccount = (id: string | undefined, body: object) => request<{ id: string }>(
   id ? `/accounts/${encodeURIComponent(id)}` : "/accounts", { method: id ? "PATCH" : "POST", body },
 );

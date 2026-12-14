@@ -83,6 +83,8 @@ as a Unix-seconds timestamp.
 npm run dev
 ```
 
+For coding clients, follow the [manual and AI agent setup guide](docs/agent-setup.md).
+
 Use base URL `http://localhost:8787/v1` with a router key in any OpenAI SDK:
 
 ```sh

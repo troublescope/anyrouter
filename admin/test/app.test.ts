@@ -49,10 +49,39 @@ it("preserves a weighted route when reordering and surfaces save failures", asyn
 
 it("generates agent configuration for Responses and Messages", async () => {
   await openPage("Agents");
-  await fireEvent.click(screen.getByText("Codex CLI"));
+  await fireEvent.change(screen.getByLabelText("Coding tools"), { target: { value: "codex" } });
   expect(document.querySelector("pre")?.textContent).toContain('wire_api = "responses"');
-  await fireEvent.click(screen.getByText("Claude Code"));
+  await fireEvent.change(screen.getByLabelText("Coding tools"), { target: { value: "claude" } });
   expect(JSON.parse(document.querySelector("pre")!.textContent!)).toEqual({ env: { ANTHROPIC_BASE_URL: location.origin, ANTHROPIC_MODEL: "default" } });
+});
+
+it("uses the selected client and model for the prompt and probe without embedding the key", async () => {
+  const api = await openPage("Agents", { ...populated, discoveredModels: ["default", "oa/muse"] });
+  await fireEvent.change(screen.getByLabelText("Coding tools"), { target: { value: "codex" } });
+  await fireEvent.change(screen.getByLabelText("Model or route"), { target: { value: "oa/muse" } });
+  await fireEvent.input(screen.getByLabelText(/Router key for/), { target: { value: "ar_private" } });
+  await fireEvent.click(screen.getByText("AI agent"));
+  const prompt = document.querySelector("pre")!.textContent!;
+  expect(prompt).toContain('model = "oa/muse"');
+  expect(prompt).toContain("/v1/responses");
+  expect(prompt).not.toContain("ar_private");
+  api.mockResolvedValueOnce(Response.json({ output: [{ type: "message", content: [{ type: "output_text", text: "ready" }] }] }));
+  await fireEvent.click(screen.getByText("Test connection"));
+  await screen.findByText(/Reply: "ready"/);
+  expect(api.mock.calls.at(-1)?.[0]).toBe("/v1/responses");
+  expect(JSON.parse(String(api.mock.calls.at(-1)?.[1].body))).toMatchObject({ model: "oa/muse", input: "Reply with ok." });
+  await fireEvent.change(screen.getByLabelText("Coding tools"), { target: { value: "claude" } });
+  expect(screen.queryByText(/Reply: "ready"/)).toBeNull();
+  api.mockResolvedValueOnce(Response.json({ content: [] }));
+  await fireEvent.click(screen.getByText("Test connection"));
+  await screen.findByText(/No text reply/);
+  expect(api.mock.calls.at(-1)?.[0]).toBe("/v1/messages");
+});
+
+it("withholds setup snippets and tests until a model is available", async () => {
+  await openPage("Agents", empty);
+  expect(screen.queryByText("Copy configuration")).toBeNull();
+  expect(screen.getByText("Test connection").closest("button")?.disabled).toBe(true);
 });
 
 it("validates token caps before saving and reports server failures", async () => {

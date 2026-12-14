@@ -6,7 +6,7 @@
     renderWebFetchSkill,
   } from "../../src/skills/webfetch";
   import type { AdminConfig, CreatedRouterKey } from "../../src/admin/contracts";
-  import { createKey } from "./api";
+  import { ApiError, createKey, testAgent, type SetupEndpoint } from "./api";
   import { copyText } from "./clipboard";
   import CopyChip from "./CopyChip.svelte";
   import Modal from "./Modal.svelte";
@@ -25,22 +25,16 @@
   type ToolId = "opencode" | "cline" | "roocode" | "continue" | "aider" | "codex" | "claude";
 
   let activeTool = $state<ToolId>("opencode");
-  let copiedSnippet = $state(false);
+  let audience = $state<"human" | "agent">("human");
 
   // Model picker: enabled combos + discovered models
-  let availableModels = $derived([
-    ...config.combos.filter((c) => c.enabled).map((c) => c.id),
+  let availableModels = $derived([...new Set([
+    ...config.combos.filter((c) => c.enabled && c.routes.length).map((c) => c.id),
     ...config.discoveredModels,
-  ]);
-  let selectedModel = $state("");
-
-  $effect(() => {
-    if (!selectedModel && availableModels[0]) {
-      selectedModel = availableModels[0];
-    }
-  });
-
-  let effectiveModel = $derived(selectedModel || "gpt-4o");
+  ])]);
+  let selectedModel = $state<string>();
+  let effectiveModel = $derived(selectedModel === undefined ? availableModels[0] ?? "" : availableModels.includes(selectedModel) ? selectedModel : "");
+  let endpoint = $derived<SetupEndpoint>(activeTool === "codex" ? "/v1/responses" : activeTool === "claude" ? "/v1/messages" : "/v1/chat/completions");
   const baseUrl = `${window.location.origin}/v1`;
 
   // Create router key modal (shown once)
@@ -84,8 +78,16 @@
     }
   }
 
+  let pending: AbortController | undefined;
+  $effect(() => {
+    // A result only describes the selection and key used to make that request.
+    void [activeTool, effectiveModel, testKey];
+    testResult = null;
+    return () => pending?.abort();
+  });
+
   async function runConnectionTest() {
-    if (testBusy) return;
+    if (testBusy || !effectiveModel) return;
     const key = testKey.trim();
     if (!key) {
       testResult = { ok: false, status: 400, latencyMs: 0, detail: m.setup_test_no_key() };
@@ -94,42 +96,17 @@
     testBusy = true;
     testResult = null;
     const started = Date.now();
+    const controller = pending = new AbortController();
     try {
-      const res = await fetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${key}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: effectiveModel,
-          messages: [{ role: "user", content: "Reply with ok." }],
-          max_tokens: 16,
-          stream: false,
-        }),
-      });
-      const latencyMs = Date.now() - started;
-      const payload = await res.json().catch(() => null) as {
-        choices?: { message?: { content?: string } }[];
-        error?: { message?: string };
-      } | null;
-      if (!res.ok) {
-        testResult = {
-          ok: false,
-          status: res.status,
-          latencyMs,
-          detail: payload?.error?.message ?? `HTTP ${res.status}`,
-        };
-      } else {
-        const reply = payload?.choices?.[0]?.message?.content?.trim() || "OK";
-        testResult = { ok: true, status: res.status, latencyMs, detail: m.setup_test_reply({ reply }) };
-      }
+      const { status, reply } = await testAgent(endpoint, effectiveModel, key, AbortSignal.any([controller.signal, AbortSignal.timeout(45000)]));
+      if (!controller.signal.aborted) testResult = { ok: true, status, latencyMs: Date.now() - started, detail: m.setup_test_reply({ reply }) };
     } catch (err) {
+      if (controller.signal.aborted) return;
       testResult = {
         ok: false,
-        status: 0,
+        status: err instanceof ApiError ? err.status : 0,
         latencyMs: Date.now() - started,
-        detail: err instanceof Error ? err.message : m.setup_test_network_error(),
+        detail: err instanceof ApiError ? err.message : m.setup_test_network_error(),
       };
     } finally {
       testBusy = false;
@@ -139,8 +116,6 @@
   interface ToolGuide {
     id: ToolId;
     name: string;
-    supported: boolean;
-    unsupportedReason?: string;
     windowsPath: string;
     unixPath: string;
     snippet: string;
@@ -151,7 +126,6 @@
     opencode: {
       id: "opencode",
       name: "OpenCode",
-      supported: true,
       windowsPath: "%USERPROFILE%\\.config\\opencode\\opencode.json (or ./opencode.json)",
       unixPath: "~/.config/opencode/opencode.json (or ./opencode.json)",
       snippet: JSON.stringify(
@@ -184,7 +158,6 @@
     cline: {
       id: "cline",
       name: "Cline",
-      supported: true,
       windowsPath: "VS Code → Cline Settings (⚙) → API Provider: OpenAI Compatible",
       unixPath: "VS Code → Cline Settings (⚙) → API Provider: OpenAI Compatible",
       snippet: [
@@ -200,7 +173,6 @@
     roocode: {
       id: "roocode",
       name: "Roo Code",
-      supported: true,
       windowsPath: "VS Code → Roo Code Settings (⚙) → API Provider: OpenAI Compatible",
       unixPath: "VS Code → Roo Code Settings (⚙) → API Provider: OpenAI Compatible",
       snippet: [
@@ -216,7 +188,6 @@
     continue: {
       id: "continue",
       name: "Continue",
-      supported: true,
       windowsPath: "%USERPROFILE%\\.continue\\config.yaml",
       unixPath: "~/.continue/config.yaml",
       snippet: [
@@ -225,9 +196,9 @@
         `schema: v1`,
         ``,
         `models:`,
-        `  - name: ${effectiveModel}`,
+        `  - name: ${JSON.stringify(effectiveModel)}`,
         `    provider: openai`,
-        `    model: ${effectiveModel}`,
+        `    model: ${JSON.stringify(effectiveModel)}`,
         `    apiBase: ${baseUrl}`,
         `    apiKey: <YOUR_ANYROUTER_API_KEY>`,
         `    roles:`,
@@ -243,14 +214,11 @@
     aider: {
       id: "aider",
       name: "Aider",
-      supported: true,
       windowsPath: "%USERPROFILE%\\.aider.conf.yml (or ./.aider.conf.yml)",
       unixPath: "~/.aider.conf.yml (or ./.aider.conf.yml)",
       snippet: [
-        `model: openai/${effectiveModel}`,
+        `model: ${JSON.stringify(`openai/${effectiveModel}`)}`,
         `openai-api-base: ${baseUrl}`,
-        `# Set OPENAI_API_KEY="$ANYROUTER_API_KEY" in your shell (recommended), or uncomment:`,
-        `# openai-api-key: <YOUR_ANYROUTER_API_KEY>`,
       ].join("\n"),
       steps: [
         m.guide_openai_key(), m.guide_save({ file: ".aider.conf.yml" }), m.guide_start({ tool: "Aider" }),
@@ -259,7 +227,6 @@
     codex: {
       id: "codex",
       name: "Codex CLI",
-      supported: true,
       windowsPath: "%USERPROFILE%\\.codex\\config.toml",
       unixPath: "~/.codex/config.toml",
       snippet: `model = ${JSON.stringify(effectiveModel)}
@@ -275,7 +242,6 @@ wire_api = "responses"`,
     claude: {
       id: "claude",
       name: "Claude Code",
-      supported: true,
       windowsPath: "%USERPROFILE%\\.claude\\settings.json",
       unixPath: "~/.claude/settings.json",
       snippet: JSON.stringify({ env: { ANTHROPIC_BASE_URL: window.location.origin, ANTHROPIC_MODEL: effectiveModel } }, null, 2),
@@ -285,11 +251,21 @@ wire_api = "responses"`,
 
   let current = $derived(guides[activeTool]);
 
+  let instructions = $derived([
+    m.setup_agent_intro({ tool: current.name }),
+    m.setup_agent_secret(),
+    `${m.setup_model_label()}: ${JSON.stringify(effectiveModel)}`,
+    `POST ${location.origin}${endpoint}`,
+    `${m.setup_os_unix()}: ${current.unixPath}`,
+    ...(current.windowsPath === current.unixPath ? [] : [`${m.setup_os_windows()}: ${current.windowsPath}`]),
+    "", current.snippet, "", ...current.steps.map((step, index) => `${index + 1}. ${step}`),
+    m.setup_agent_verify(),
+  ].join("\n"));
+  let output = $derived(audience === "agent" ? instructions : current.snippet);
+
   async function copySnippet() {
-    if (await copyText(current.snippet)) {
-      copiedSnippet = true;
+    if (await copyText(output)) {
       onNotify(m.setup_copy_config_notice({ name: current.name }));
-      setTimeout(() => { copiedSnippet = false; }, 2000);
     } else onNotify(m.copy_failed());
   }
 
@@ -331,7 +307,7 @@ wire_api = "responses"`,
 
 <PageBar
   title={m.setup_title()}
-  description={m.setup_description({ baseUrl })}
+  description={m.setup_description({ baseUrl: activeTool === "claude" ? location.origin : baseUrl })}
   {...header}
 >
   {#snippet actions()}
@@ -353,16 +329,21 @@ wire_api = "responses"`,
 <section class="workspace-section">
 
   <div class="setup-controls">
+    <div class="field" style="flex: 1; min-inline-size: min(100%, 160px)">
+      <label for="setup-tool">{m.setup_tools_aria()}</label>
+      <select id="setup-tool" value={activeTool} onchange={event => activeTool = event.currentTarget.value as ToolId}>
+        {#each Object.values(guides) as tool (tool.id)}
+          <option value={tool.id}>{tool.name}</option>
+        {/each}
+      </select>
+    </div>
     <div class="field" style="min-inline-size: min(100%, 240px); flex: 1;">
       <label for="setup-model">{m.setup_model_label()}</label>
-      <select id="setup-model" bind:value={selectedModel}>
-        {#if availableModels.length === 0}
-          <option value="">{m.setup_no_models()}</option>
-        {:else}
-          {#each availableModels as modelId (modelId)}
-            <option value={modelId}>{modelId}</option>
-          {/each}
-        {/if}
+      <select id="setup-model" disabled={!availableModels.length} value={effectiveModel} onchange={event => selectedModel = event.currentTarget.value}>
+        {#if !effectiveModel}<option value="">{availableModels.length ? m.setup_model_label() : m.setup_no_models()}</option>{/if}
+        {#each availableModels as modelId (modelId)}
+          <option value={modelId}>{modelId}</option>
+        {/each}
       </select>
     </div>
 
@@ -376,7 +357,7 @@ wire_api = "responses"`,
           placeholder={m.setup_test_key_placeholder()}
           autocomplete="off"
         />
-        <button type="button" class="button" disabled={testBusy} onclick={() => void runConnectionTest()}>
+        <button type="button" class="button" disabled={testBusy || !effectiveModel} onclick={() => void runConnectionTest()}>
           <Play size={16} strokeWidth={1.5} aria-hidden="true" />
           <span>{testBusy ? m.setup_testing() : m.setup_test_connection()}</span>
         </button>
@@ -390,46 +371,25 @@ wire_api = "responses"`,
     </p>
   {/if}
 
-  <div class="preset-pills" role="tablist" aria-label={m.setup_tools_aria()} style="margin-block-end: 16px;">
-    {#each Object.values(guides) as tool (tool.id)}
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTool === tool.id}
-        class={`preset-btn${activeTool === tool.id ? " active" : ""}`}
-        onclick={() => { activeTool = tool.id; copiedSnippet = false; }}
-      >
-        {tool.name}{tool.supported ? "" : m.setup_not_supported_yet_suffix()}
-      </button>
-    {/each}
-  </div>
-
+  {#if effectiveModel}
   <article class="skill-card" style="margin-block-start: 16px;">
     <div class="skill-card-head">
-      <div>
-        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-          <h3>{current.name}</h3>
-          <span class={`badge ${current.supported ? "active" : "warn"}`}>
-            {current.supported ? m.setup_supported() : m.setup_not_supported()}
-          </span>
-        </div>
-        {#if current.unsupportedReason}
-          <p class="skill-desc" style="color: var(--danger-text);">{current.unsupportedReason}</p>
-        {/if}
+      <div class="preset-pills">
+        <button type="button" class="preset-btn" class:active={audience === "human"} aria-pressed={audience === "human"} onclick={() => audience = "human"}>{m.setup_manual()}</button>
+        <button type="button" class="preset-btn" class:active={audience === "agent"} aria-pressed={audience === "agent"} onclick={() => audience = "agent"}>{m.setup_agent()}</button>
       </div>
-
-      {#if current.supported}
         <button type="button" class="button" onclick={copySnippet}>
           <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
-          <span>{copiedSnippet ? m.common_copied() : m.common_copy()}</span>
+          <span>{audience === "agent" ? m.setup_copy_prompt() : m.setup_copy_config()}</span>
         </button>
-      {/if}
     </div>
 
-    <CopyChip label="Chat Completions" text="/v1/chat/completions" />
-    <CopyChip label="Responses" text="/v1/responses" />
-    <CopyChip label="Anthropic Messages" text="/v1/messages" />
+    {#if audience === "human"}
+    <CopyChip label={current.name} text={endpoint} />
     <div class="setup-paths">
+      {#if current.windowsPath === current.unixPath}
+        <code class="mono">{current.unixPath}</code>
+      {:else}
       <div>
         <span class="muted">{m.setup_os_unix()}</span>
         <code class="mono">{current.unixPath}</code>
@@ -438,9 +398,8 @@ wire_api = "responses"`,
         <span class="muted">{m.setup_os_windows()}</span>
         <code class="mono">{current.windowsPath}</code>
       </div>
+      {/if}
     </div>
-
-    <pre class="skill-code"><code>{current.snippet}</code></pre>
 
     <div>
       <div class="skill-preview-label" style="margin-block-end: 6px;">{m.setup_steps_label()}</div>
@@ -450,7 +409,14 @@ wire_api = "responses"`,
         {/each}
       </ol>
     </div>
+    {:else}
+      <p class="skill-desc">{m.setup_prompt_hint()}</p>
+    {/if}
+    <pre class="skill-code"><code>{output}</code></pre>
   </article>
+  {:else}
+    <p class="muted" role="status">{availableModels.length ? m.setup_choose_again() : m.setup_enable_model()}</p>
+  {/if}
 
   <article class="skill-card" style="margin-block-start: 16px;" aria-labelledby="skills-card-title">
     <div class="skill-card-head">
