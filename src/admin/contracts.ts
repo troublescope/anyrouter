@@ -21,6 +21,7 @@ export interface CustomProviderModel {
 }
 
 export interface CustomProviderSettings {
+  prefix?: string;
   upstreamApiType?: "chat_completions" | "responses";
   base_url: string;
   auth_style: "bearer" | "x-api-key";

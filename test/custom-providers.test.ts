@@ -184,7 +184,7 @@ describe("custom providers", () => {
     const model = "openai-compatible/short";
     const listing = await (await gateway("/models")).json<{ data: unknown[] }>();
     expect(listing.data).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: model, object: "model", created: expect.any(Number), owned_by: "openai-compatible",
+      expect.objectContaining({ id: "oa/short", object: "model", created: expect.any(Number), owned_by: "openai-compatible",
         context_length: 16000, capabilities: { tools: true, vision: false } }),
     ]));
     expect(upstream).not.toHaveBeenCalled(); // The saved catalog does not call the provider.
@@ -198,6 +198,36 @@ describe("custom providers", () => {
     expect(call(0).headers.get("Authorization")).toBe(`Bearer ${apiKey}`);
     expect(call(0).headers.get("x-api-key")).toBeNull();
     expect(call(1).body).toMatchObject({ model: "vendor/real-model", tools, messages });
+  });
+
+  it("resolves short IDs, preserves nested names on collision and respects existing key scopes", async () => {
+    await add({ ...openaiConfig, prefix: "Lab", base_url: `${openaiBase}/chat/completions`,
+      models: [{ id: "openrouter:deepsek" }, { id: "a/muse" }, { id: "b/muse" }] });
+    await add({ ...anthropicConfig, base_url: `${anthropicBase}/v1/messages` });
+    const ids = async () => (await (await gateway("/models")).json<{data: {id:string}[]}>()).data.map(item => item.id);
+    expect(await ids()).toEqual(expect.arrayContaining(["lab/deepsek", "lab/a/muse", "lab/b/muse", "cl/claude"]));
+    expect(await ids()).not.toContain("lab/muse");
+    upstream.mockImplementationOnce(async () => completion()).mockImplementationOnce(async () => claudeCompletion());
+    expect(await (await chat("lab/deepsek")).json()).toMatchObject({ model: "lab/deepsek" });
+    expect(call(0).url).toBe(`${openaiBase}/chat/completions`);
+    expect(call(0).body.model).toBe("openrouter:deepsek");
+    expect((await chat("cl/claude")).status).toBe(200);
+    expect(call(1).url).toBe(`${anthropicBase}/v1/messages`);
+    await env.DB.prepare("UPDATE router_keys SET allowed_models = ?").bind(JSON.stringify(["openai-compatible/openrouter:deepsek"])).run();
+    expect(await ids()).toEqual(["openai-compatible/openrouter:deepsek"]);
+    expect((await chat("lab/deepsek")).status).toBe(404);
+    upstream.mockImplementationOnce(async () => completion());
+    expect((await chat("openai-compatible/openrouter:deepsek")).status).toBe(200);
+  });
+
+  it("detects a full Responses URL and rejects reserved prefixes and mismatched protocols", async () => {
+    const id = await add({ ...openaiConfig, base_url: `${openaiBase}/responses/` });
+    expect(await (await admin(`/accounts/${id}`)).json()).toMatchObject({ upstreamApiType: "responses", base_url: openaiBase });
+    for (const prefix of ["openai", "cl", "auto", "a/b"]) {
+      expect((await admin(`/accounts/${id}`, "PATCH", { prefix })).status).toBe(400);
+    }
+    expect((await admin(`/accounts/${id}`, "PATCH", { base_url: `${openaiBase}/messages` })).status).toBe(400);
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it("omits both output token limits when the client supplies neither", async () => {

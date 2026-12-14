@@ -4,6 +4,7 @@ import { formatNumber } from "./locale";
 import * as m from "./paraglide/messages.js";
 import { CODING_RANKING, SMART_RANKING } from "./auto-combo-rankings";
 import { getProviderHealth } from "./health";
+import { accountPrefix, namesByPrefix } from "../../src/custom-models";
 
 export type AutoPreset = "free" | "fastest" | "cheapest" | "smart" | "coding";
 
@@ -64,10 +65,12 @@ export function generateAutoCombo(
   }
 
   const byProvider = new Map<string, ProviderAccount[]>();
+  const names = namesByPrefix(config.accounts);
   for (const acc of healthyAccounts) {
-    const list = byProvider.get(acc.provider) ?? [];
+    const prefix = accountPrefix(acc.provider, acc.custom);
+    const list = byProvider.get(prefix) ?? [];
     list.push(acc);
-    byProvider.set(acc.provider, list);
+    byProvider.set(prefix, list);
   }
 
   const candidates: Candidate[] = [];
@@ -80,7 +83,7 @@ export function generateAutoCombo(
     if (!accounts?.length) continue;
 
     for (const account of accounts) {
-      const model = account.custom?.models.find(({ id, alias }) => (alias ?? id) === modelName);
+      const model = account.custom?.models.find(({ id, alias }) => names.get(provider)?.get(alias ?? id) === modelName);
       if (account.custom && !model) continue;
       const upstreamModel = model?.id ?? modelName;
       const meta = model ? { contextLength: model.context_length, supportsTools: model.supports_tools,

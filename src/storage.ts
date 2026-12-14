@@ -136,13 +136,13 @@ export function toModelOutput(base: ListedModel, meta?: ModelMetadata): ModelLis
   return out;
 }
 
-export async function listModels(env: Env, routerHop?: RouterHop) {
+export async function listModels(env: Env, routerHop?: RouterHop, scope?: string[] | null) {
   const [{ results }, { models: discovered, accountMetadata, modelMetadata }] = await Promise.all([
     env.DB.prepare(`SELECT m.id, m.created_at AS created, a.id AS account_id, r.upstream_model
       FROM models m JOIN model_routes r ON r.model_id = m.id JOIN provider_accounts a ON a.id = r.account_id
       WHERE m.enabled = 1 AND a.enabled = 1 ORDER BY m.id`)
       .all<{ id: string; created: number; account_id: string; upstream_model: string }>(),
-    discoverPrefixedModelsWithMeta(env, { routerHop }),
+    discoverPrefixedModelsWithMeta(env, { routerHop, scope }),
   ]);
   // Merge per-target catalog metadata into one combo view: context and
   // price floors (routing may land on any target), capability AND over the

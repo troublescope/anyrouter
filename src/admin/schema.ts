@@ -29,6 +29,7 @@ const customModels = z.array(customModelSchema).max(MAX_CUSTOM_MODELS).refine((m
   return new Set(names).size === names.length;
 });
 const customConnectionSchema = z.strictObject({
+  prefix: z.string().trim().toLowerCase().regex(/^(?:[a-z][a-z0-9_-]{0,31})?$/).optional(),
   type: z.enum(CUSTOM_PROVIDER_TYPES),
   base_url: z.string().trim().min(1).max(2048),
   apiKey,

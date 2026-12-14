@@ -7,7 +7,8 @@ import { BodyLimitError, readJson, readText } from "../api/json";
 import { invalidateAccountModelCache, parseProviderModelIds, parseProviderModelMeta } from "../catalog";
 import { decryptCredential, encryptCredential, generateRouterKey, hashRouterKey } from "../credentials";
 import { FIRECRAWL_CREDENTIAL_ID, readStoredFirecrawlKeys, type FirecrawlEnv } from "../firecrawl";
-import { adapters } from "../providers";
+import { adapters, providerNames } from "../providers";
+import { customPrefix, parseEndpoint } from "../custom-models";
 import { FREEPI_CLI_VERSION } from "../providers/freepi";
 import { customProviderAdapter, decryptCustomHeaders, publicCustomProvider, readCustomProvider, validateCustomBaseUrl, type StoredCustomProvider } from "../providers/custom";
 import { executeProvider } from "../providers/execute";
@@ -122,6 +123,12 @@ function resolveCustomSettings(type: CustomProviderType, input: Partial<CustomPr
     throw new AdminError(400, "invalid_base_url", error instanceof UpstreamError ? error.message : "Invalid provider URL", "base_url");
   }
   const anthropic = type === "anthropic-compatible";
+  const prefix = (input.prefix ?? previous?.prefix) || undefined;
+  if (prefix && (providerNames.includes(prefix) || prefix === "auto" || (["oa", "cl"].includes(prefix) && prefix !== customPrefix(type)))) {
+    throw new AdminError(400, "invalid_prefix", "This prefix is reserved. Choose another prefix.", "prefix");
+  }
+  const endpoint = input.base_url && base_url !== previous?.base_url ? parseEndpoint(base_url, type) : { base: base_url, api: undefined };
+  if (!endpoint) throw new AdminError(400, "invalid_base_url", "Select the provider type that matches this endpoint", "base_url");
   if (anthropic && input.upstreamApiType !== undefined) {
     throw new AdminError(400, "invalid_request", "Only OpenAI-compatible providers support API selection", "upstreamApiType");
   }
@@ -129,8 +136,9 @@ function resolveCustomSettings(type: CustomProviderType, input: Partial<CustomPr
     throw new AdminError(400, "invalid_request", "anthropic_version is only supported for Anthropic-compatible providers", "anthropic_version");
   }
   return {
-    base_url,
-    upstreamApiType: input.upstreamApiType ?? previous?.upstreamApiType,
+    prefix,
+    base_url: endpoint.base,
+    upstreamApiType: endpoint.api ?? input.upstreamApiType ?? previous?.upstreamApiType,
     auth_style: input.auth_style ?? previous?.auth_style ?? (anthropic ? "x-api-key" : "bearer"),
     ...(anthropic ? { anthropic_version: input.anthropic_version ?? previous?.anthropic_version ?? DEFAULT_ANTHROPIC_VERSION } : {}),
     request_timeout_ms: input.request_timeout_ms ?? previous?.request_timeout_ms ?? DEFAULT_CUSTOM_TIMEOUT_MS,

@@ -111,7 +111,7 @@ async function callChatCompletion(env: Env, meta: RouteChatMeta, args: Record<st
 async function handleToolCall(env: Env, meta: RouteChatMeta, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult> {
   switch (name) {
     case "list_models": {
-      const models = await listModels(env, meta.routerHop);
+      const models = await listModels(env, meta.routerHop, meta.allowedModels);
       const visible = meta.allowedModels ? models.filter((m) => meta.allowedModels!.includes(m.id)) : models;
       return toolText(visible.map((m) => m.id).join("\n") || "(no models configured)");
     }

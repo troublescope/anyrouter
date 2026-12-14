@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ArrowDown, ArrowUp, GripVertical, Plus, Trash2 } from "lucide-svelte";
   import { untrack } from "svelte";
+  import { accountPrefix, namesByPrefix } from "../../src/custom-models";
   import type { AdminConfig, Combo, ComboStrategy, ComboTarget } from "../../src/admin/contracts";
   import { saveCombo, type AccountTestResult } from "./api";
   import { generateAutoCombo, type AutoPreset } from "./auto-combo";
@@ -25,11 +26,22 @@
   let id = $state(untrack(() => combo?.id ?? ""));
   let enabled = $state(untrack(() => combo?.enabled ?? true));
   let strategy = $state<ComboStrategy>(untrack(() => combo?.strategy ?? "priority"));
+  function prefill(id: string) {
+    const names = namesByPrefix(config.accounts);
+    for (const account of config.accounts) {
+      const prefix = accountPrefix(account.provider, account.custom);
+      if (!account.enabled || !id.startsWith(`${prefix}/`)) continue;
+      const name = id.slice(prefix.length + 1);
+      const upstreamModel = account.custom ? account.custom.models.find(model => names.get(prefix)?.get(model.alias ?? model.id) === name)?.id : name;
+      if (upstreamModel) return [{ accountId: account.id, upstreamModel, weight: 1 }];
+    }
+    return [];
+  }
   let routes = $state<(ComboTarget & { reason?: string })[]>(untrack(() =>
     combo?.routes.length
       ? combo.routes.map((r) => ({ ...r, weight: r.weight ?? 1 }))
       : prefillModel && config.accounts[0]
-        ? [{ accountId: config.accounts[0].id, upstreamModel: prefillModel, weight: 1 }]
+        ? prefill(prefillModel)
         : config.accounts[0]
           ? [{ accountId: config.accounts[0].id, upstreamModel: "", weight: 1 }]
           : [],

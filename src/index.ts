@@ -166,7 +166,7 @@ app.use("/v1beta/*", v1LargeSlot);
 
 app.get("/v1/models", async (c) => {
   const scope = c.var.routerKeyScope;
-  let models = await listModels(c.env, c.var.routerHop);
+  let models = await listModels(c.env, c.var.routerHop, scope);
   const { tier, vision, tools, kind, sort } = c.req.query();
   if (tier) models = models.filter((m) => m.tier === tier);
   if (vision === "true") models = models.filter((m) => m.capabilities?.vision === true);
@@ -266,7 +266,7 @@ app.post("/v1beta/models/:modelAction", (c) => handleGemini(c, c.req.param("mode
 
 async function geminiModelList(c: Context<GatewayEnv>) {
   const scope = c.var.routerKeyScope;
-  const all = await listModels(c.env, c.var.routerHop);
+  const all = await listModels(c.env, c.var.routerHop, scope);
   const models = scope ? all.filter((m) => scope.includes(m.id)) : all;
   return c.json({
     models: models.map((m) => ({
@@ -282,7 +282,7 @@ async function geminiModelInfo(c: Context<GatewayEnv>) {
   const modelId = (c.req.param("modelId") ?? "").replace(/^models\//, "");
   const scope = c.var.routerKeyScope;
   if (scope && !scope.includes(modelId)) return geminiErrorResponse(404, "not_found", `Model ${modelId} not found`);
-  const models = await listModels(c.env, c.var.routerHop);
+  const models = await listModels(c.env, c.var.routerHop, [modelId]);
   const found = models.find((m) => m.id === modelId);
   if (!found) return geminiErrorResponse(404, "not_found", `Model ${modelId} not found`);
   return c.json({

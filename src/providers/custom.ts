@@ -16,7 +16,7 @@ export function readCustomProvider(raw: string | null): StoredCustomProvider | n
 
 export function publicCustomProvider(config: StoredCustomProvider) {
   const { base_url, auth_style, anthropic_version, request_timeout_ms, models_source, models, extra_headers } = config;
-  return { base_url, auth_style, anthropic_version, request_timeout_ms, models_source, models, upstreamApiType: config.upstreamApiType, has_extra_headers: Boolean(extra_headers) };
+  return { prefix: config.prefix, base_url, auth_style, anthropic_version, request_timeout_ms, models_source, models, upstreamApiType: config.upstreamApiType, has_extra_headers: Boolean(extra_headers) };
 }
 
 export function customModelMetadata(model: CustomProviderModel): ModelMetadata {

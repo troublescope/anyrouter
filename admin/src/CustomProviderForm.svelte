@@ -5,6 +5,7 @@
     type CustomProviderModel, type CustomProviderSettings, type CustomProviderType, type ProviderAccount,
   } from "../../src/admin/contracts";
   import { fetchCustomModels, saveAccount } from "./api";
+  import { customNames, customPrefix, parseEndpoint } from "../../src/custom-models";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
@@ -22,6 +23,7 @@
   const prefix = $props.id();
   let isAnthropic = $derived(type === "anthropic-compatible");
   let name = $state(initial?.label ?? "");
+  let modelPrefix = $state(saved?.prefix ?? "");
   let enabled = $state(initial?.enabled ?? true);
   let baseUrl = $state(saved?.base_url ?? "");
   let upstreamApiType = $state(saved?.upstreamApiType ?? "chat_completions");
@@ -43,6 +45,11 @@
     return { row: ++nextRow, open: !model.id, ...model, alias: model.alias ?? "" };
   }
   let models = $state((saved?.models ?? []).map(toDraft));
+  let example = $derived.by(() => {
+    const first = models[0];
+    const id = first?.alias.trim() || first?.id.trim() || "muse";
+    return `${modelPrefix.trim().toLowerCase() || customPrefix(type)}/${customNames(models.map(model => ({ id: model.id.trim(), alias: model.alias.trim() || undefined }))).get(id) ?? id}`;
+  });
   function capabilitiesList() {
     return [
       ["supports_tools", m.custom_provider_cap_tools()], ["supports_vision", m.custom_provider_cap_vision()], ["supports_reasoning", m.custom_provider_cap_reasoning()],
@@ -60,7 +67,7 @@
       }
     }
     return {
-      base_url: baseUrl.trim(), auth_style: authStyle, request_timeout_ms: timeout,
+      base_url: baseUrl.trim(), prefix: modelPrefix.trim(), auth_style: authStyle, request_timeout_ms: timeout,
       ...(isAnthropic ? { anthropic_version: version } : { upstreamApiType }),
       ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       ...(headers ? { extra_headers: headers } : {}),
@@ -74,8 +81,15 @@
     fetching = true;
     const controller = fetchController = new AbortController();
     try {
-      const result = await fetchCustomModels({ ...connection(), type, ...(initial ? { accountId: initial.id } : {}) }, controller.signal);
-      if (controller.signal.aborted) return;
+      const input = connection();
+      const result = await fetchCustomModels({ ...input, type, ...(initial ? { accountId: initial.id } : {}) }, controller.signal);
+      if (controller.signal.aborted || JSON.stringify(input) !== JSON.stringify(connection())) return;
+      const endpoint = parseEndpoint(input.base_url, type);
+      if (endpoint && input.base_url !== saved?.base_url) {
+        baseUrl = endpoint.base;
+        if (endpoint.api) upstreamApiType = endpoint.api;
+      }
+      if (!name.trim()) name = new URL(baseUrl).hostname;
       const names = new Set(models.flatMap(({ id, alias }) => [id.trim(), alias.trim()]));
       const added = result.models.filter(({ id }) => !names.has(id)).slice(0, MAX_CUSTOM_MODELS - models.length);
       models = [...models, ...added.map(toDraft)];
@@ -123,6 +137,12 @@
     <input id="{prefix}-name" name="name" bind:value={name} maxlength="100" required />
   </div>
   <div class="field">
+    <label for="{prefix}-prefix">{m.custom_prefix()}</label>
+    <input id="{prefix}-prefix" name="prefix" bind:value={modelPrefix} maxlength="32" placeholder={customPrefix(type)}
+      pattern="[a-zA-Z][a-zA-Z0-9_\-]*" autocapitalize="none" spellcheck="false" aria-describedby="{prefix}-example" />
+    <span class="hint" id="{prefix}-example">{m.custom_prefix_example({ id: example })}</span>
+  </div>
+  <div class="field">
     <label for="{prefix}-url">{m.custom_provider_url()}</label>
     <input id="{prefix}-url" name="base_url" type="url" bind:this={baseUrlInput} bind:value={baseUrl} required maxlength="2048"
       autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="{prefix}-url-hint" />
@@ -136,6 +156,8 @@
       bind:this={keyInput} bind:value={apiKey} required={!initial} aria-describedby="{prefix}-key-hint" />
     <span class="hint" id="{prefix}-key-hint">{initial ? m.custom_provider_keep_key_hint() : m.custom_provider_new_key_hint()}</span>
   </div>
+  <button type="button" class="button" disabled={busy || fetching} onclick={fetchModels}>{fetching ? m.custom_provider_fetching() : m.custom_provider_fetch_models()}</button>
+  <p class="hint" role="status">{notice || m.custom_provider_fetch_hint()}</p>
   <div class="field">
     <label for="{prefix}-auth">{m.custom_provider_auth()}</label>
     <select id="{prefix}-auth" name="auth_style" bind:value={authStyle}>
@@ -191,9 +213,7 @@
     <legend>{m.custom_provider_models_legend({ source: source === "fetch" ? m.custom_provider_models_imported() : m.custom_provider_models_manual() })}</legend>
     <div class="choice-row">
       <button type="button" class="button" disabled={busy || fetching || models.length >= MAX_CUSTOM_MODELS} onclick={() => models.push(toDraft({ id: "" }))}>{m.custom_provider_add_model()}</button>
-      <button type="button" class="button" disabled={busy || fetching} onclick={fetchModels}>{fetching ? m.custom_provider_fetching() : m.custom_provider_fetch_models()}</button>
     </div>
-    <p class="hint" role="status">{notice || m.custom_provider_fetch_hint()}</p>
     {#each models as model (model.row)}
       {@const field = `${prefix}-model-${model.row}`}
       <details class="draft" open={model.open}>

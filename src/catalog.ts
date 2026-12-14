@@ -2,6 +2,7 @@ import { isCustomProviderType, type ModelMetadata } from "./admin/contracts";
 import { routedProviderHeaders, type RouterHop } from "./api/hop";
 import { decryptCredential } from "./credentials";
 import { adapters } from "./providers";
+import { accountPrefix, customNames, namesByPrefix } from "./custom-models";
 import { customModelMetadata, findCustomModel, readCustomProvider } from "./providers/custom";
 import { noteFreePiClientVersion } from "./providers/freepi";
 import { isRecord, type ProviderName } from "./providers/types";
@@ -269,7 +270,7 @@ async function fetchAccountModels(
 
 export async function discoverPrefixedModelsWithMeta(
   env: Env,
-  options: { forceRefresh?: boolean; routerHop?: RouterHop } = {},
+  options: { forceRefresh?: boolean; routerHop?: RouterHop; scope?: string[] | null } = {},
 ): Promise<{
   models: ListedModel[];
   staleProviders: string[];
@@ -287,11 +288,17 @@ export async function discoverPrefixedModelsWithMeta(
   try { legacy = readProviderKeys(env.PROVIDER_API_KEYS); } catch {}
 
   const staleSet = new Set<string>();
+  const customs = results.flatMap(row => isCustomProviderType(row.provider) && row.iv && row.ciphertext
+    ? [{ id: row.account_id, provider: row.provider, enabled: true, custom: readCustomProvider(row.custom_config) ?? undefined }] : []);
+  const byAccount = new Map(customs.map(({ id, custom }) => [id, custom]));
+  const names = namesByPrefix(customs);
   const modelMetadata: CatalogMetadata = {};
   const discovered = await Promise.all(results.map(async (row) => {
     if (isCustomProviderType(row.provider)) {
-      const models = readCustomProvider(row.custom_config)?.models;
+      const custom = byAccount.get(row.account_id);
+      const models = custom?.models;
       if (!row.iv || !row.ciphertext || !models?.length) return [];
+      const prefix = accountPrefix(row.provider, custom);
       const settings = defaultFilterSettings(env);
       const meta: CatalogMetadata = Object.create(null);
       for (const model of models) {
@@ -300,7 +307,8 @@ export async function discoverPrefixedModelsWithMeta(
       }
       accountMetadata.set(row.account_id, meta);
       return models.flatMap(({ id, alias }) => {
-        const prefixed = `${row.provider}/${alias ?? id}`;
+        const legacy = `${row.provider}/${alias ?? id}`;
+        const prefixed = options.scope?.includes(legacy) ? legacy : `${prefix}/${names.get(prefix)!.get(alias ?? id)}`;
         if (!meta[alias ?? id]) return [];
         modelMetadata[prefixed] ??= meta[alias ?? id]!;
         return [{ provider: row.provider, id: prefixed }];
@@ -340,18 +348,23 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
   const slash = model.indexOf("/");
   if (slash <= 0 || slash === model.length - 1) return null;
   const prefix = model.slice(0, slash);
-  if (!Object.hasOwn(adapters, prefix) && !isCustomProviderType(prefix)) return null;
+  const short = !Object.hasOwn(adapters, prefix) && !isCustomProviderType(prefix);
+  if (short && !/^[a-z][a-z0-9_-]{0,31}$/.test(prefix)) return null;
   const upstreamModel = model.slice(slash + 1);
 
   const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
-    WHERE a.provider = ? AND a.enabled = 1 ORDER BY a.created_at, a.id`).bind(prefix).all<AccountCredentialRow>();
+    WHERE a.enabled = 1 AND ${short ? `a.custom_config IS NOT NULL AND
+      COALESCE(json_extract(a.custom_config,'$.prefix'), CASE a.provider WHEN 'openai-compatible' THEN 'oa' WHEN 'anthropic-compatible' THEN 'cl' END) = ?`
+      : "a.provider = ?"} ORDER BY a.created_at, a.id`).bind(prefix).all<AccountCredentialRow>();
   if (!results.length) return null;
-  if (isCustomProviderType(prefix)) {
-    const targets = results.flatMap((row) => {
-      if (!row.iv || !row.ciphertext) return [];
-      const model = findCustomModel(readCustomProvider(row.custom_config), upstreamModel);
+  if (short || isCustomProviderType(prefix)) {
+    const entries = results.flatMap(row => row.iv && row.ciphertext ? [{ row, config: readCustomProvider(row.custom_config) }] : []);
+    const names = short && customNames(entries.flatMap(({ config }) => config?.models ?? []));
+    const targets = entries.flatMap(({ row, config }) => {
+      const model = names ? config?.models.find(({ id, alias }) => names.get(alias ?? id) === upstreamModel)
+        : findCustomModel(config, upstreamModel);
       return model ? [accountTarget(row, model.id, customModelMetadata(model))] : [];
     });
     return targets.length ? targets : null;

@@ -3,6 +3,7 @@
   import type { AdminConfig, ModelMetadata } from "../../src/admin/contracts";
   import PageBar, { type HeaderProps } from "./PageBar.svelte";
   import { providerLabels } from "./health";
+  import { accountPrefix, namesByPrefix } from "../../src/custom-models";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
@@ -47,11 +48,13 @@
     copiedId = await onCopyModel(id) ? id : "";
   }
 
+  let names = $derived(namesByPrefix(config.accounts));
   function servedBy(modelId: string): string[] {
     const providers = new Set<string>();
     for (const account of config.accounts) {
       if (account.custom) {
-        if (account.custom.models.some((cm) => cm.id === modelId)) providers.add(account.provider);
+        const prefix = accountPrefix(account.provider, account.custom);
+        if (account.enabled && account.custom.models.some(({ id, alias }) => `${prefix}/${names.get(prefix)?.get(alias ?? id)}` === modelId)) providers.add(account.provider);
       } else if (modelId.startsWith(`${account.provider}/`)) {
         providers.add(account.provider);
       }
