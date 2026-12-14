@@ -17,6 +17,7 @@
   let dialogEl: HTMLDialogElement | undefined = $state();
   let unmounting = false;
   const lockClose = $derived(busy || persistent);
+  const headingId = $props.id();
 
   onMount(() => {
     dialogEl?.showModal();
@@ -41,13 +42,15 @@
 
 <dialog
   bind:this={dialogEl}
+  aria-labelledby={headingId}
+  aria-describedby={`${headingId}-description`}
   closedby={lockClose ? "none" : "any"}
   onclick={handleBackdropClick}
   onclose={() => { if (!unmounting) onClose(); }}
   oncancel={(e) => { if (lockClose) e.preventDefault(); }}
 >
   <div class="modal-heading">
-    <h1>{title}</h1>
+    <h1 id={headingId}>{title}</h1>
     {#if !persistent}
       <button
         type="button"
@@ -60,7 +63,7 @@
       </button>
     {/if}
   </div>
-  <p class="muted dialog-description">{description}</p>
+  <p class="muted dialog-description" id={`${headingId}-description`}>{description}</p>
   {#if error}
     <p class="form-error" role="alert">{error}</p>
   {/if}
