@@ -1,5 +1,6 @@
 import { ROUTING_OBJECT } from "../account-cooldown";
-import type { AdminConfig, Combo, ProviderAccount, RouterKey, TopologyData, UsageLogEntry, UsageSummary } from "./contracts";
+import type { AdminConfig, Combo, ProviderAccount, RouterKey, TopologyData, UsageSummary } from "./contracts";
+import { logQuery, readLog, type LogRow } from "./traffic";
 import { publicCustomProvider, readCustomProvider } from "../providers/custom";
 import type { RouterHop } from "../api/hop";
 import { discoverPrefixedModelsWithMeta } from "../catalog";
@@ -34,8 +35,20 @@ export function toRouterKey(row: RouterKeyRow): RouterKey {
   return { ...rest, allowedModels: parseAllowedModels(allowedModelsText) };
 }
 
+// Cache only resolved aggregates. D1 promises cannot be shared across Worker requests.
+const aggregateCache = new WeakMap<D1Database, Map<string, { until: number; value: unknown }>>();
+async function aggregate<T>(db: D1Database, name: string, load: () => Promise<T>): Promise<T> {
+  let entries = aggregateCache.get(db);
+  if (!entries) aggregateCache.set(db, entries = new Map());
+  const hit = entries.get(name);
+  if (hit && hit.until > Date.now()) return hit.value as T;
+  const value = await load();
+  entries.set(name, { until: Date.now() + 15_000, value });
+  return value;
+}
+
 export async function listAdminConfig(env: Env, options: { refreshModels?: boolean; routerHop?: RouterHop } = {}): Promise<AdminConfig> {
-  const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, topologyRows, discovered, metricRows, tokenSaver] = await Promise.all([
+  const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, topologyRows, discovered, metricRows, tokenSaver, savings] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
       a.custom_config, a.proxy_url, k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
@@ -44,47 +57,41 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       FROM model_routes ORDER BY model_id, priority, account_id, upstream_model`).all<Combo["routes"][number] & { model_id: string }>(),
     env.DB.prepare(`SELECT ${keyFields} FROM router_keys ORDER BY created_at DESC, rowid DESC`).all<RouterKeyRow>(),
     listFirecrawlKeySummaries(env as FirecrawlEnv),
-    env.DB.prepare(`SELECT COUNT(*) AS totalRequests,
+    aggregate(env.DB, "usage", () => env.DB.prepare(`SELECT COUNT(*) AS totalRequests,
       SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) AS successRequests,
       COALESCE(AVG(latency_ms), 0) AS avgLatencyMs,
       COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0) AS totalTokens,
       COALESCE(SUM(COALESCE(cached_tokens, 0)), 0) AS cachedTokens,
       COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) AS promptTokens,
       COALESCE(SUM(COALESCE(cost_usd_micros, 0)), 0) AS totalCostUsdMicros,
-      COALESCE(SUM(saved_tokens), 0) AS savedTokensTotal,
-      COALESCE(SUM(CASE WHEN created_at >= unixepoch('now', 'start of day') THEN saved_tokens END), 0) AS savedTokensToday,
+      COUNT(cost_usd_micros) AS pricedRequests,
       COALESCE(SUM(CASE WHEN COALESCE(cached_tokens, 0) > 0 THEN ROUND(
         cached_tokens
         * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%claude%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%haiku%' THEN 0.90 ELSE 0.75 END)
         * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%:free' THEN 0 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4.5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o1%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o3%' THEN 15 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4o%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%pro%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%5.4%' THEN 3 ELSE 0.15 END)
       ) ELSE 0 END), 0) AS cacheSavingsUsdMicros
-      FROM usage_logs`).first<Omit<UsageSummary, "successRequests"> & { successRequests: number | null }>(),
-    env.DB.prepare(`SELECT request_id AS requestId, account_id AS accountId, router_key_id AS routerKeyId,
-      (SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id) AS keyName,
-      requested_model AS requestedModel, provider, upstream_model AS upstreamModel,
-      http_status AS httpStatus, error_code AS errorCode, streamed, latency_ms AS latencyMs,
-      prompt_tokens AS promptTokens, completion_tokens AS completionTokens, cached_tokens AS cachedTokens,
-      cost_usd_micros AS costUsdMicros, saved_tokens AS savedTokens, saved_chars AS savedChars,
-      compression_failures AS compressionFailures, created_at AS createdAt
-      FROM usage_logs ORDER BY created_at DESC LIMIT 15`).all<Omit<UsageLogEntry, "streamed"> & { streamed: number }>(),
-    env.DB.prepare(`SELECT router_key_id AS keyId,
+      FROM (SELECT * FROM usage_logs ORDER BY created_at DESC LIMIT 10000)`).first<Omit<UsageSummary, "successRequests" | "savedTokensTotal" | "savedTokensToday"> & { successRequests: number | null }>()),
+    env.DB.prepare(`${logQuery} ORDER BY created_at DESC, rowid DESC LIMIT 15`).all<LogRow>(),
+    aggregate(env.DB, "topology", () => env.DB.prepare(`SELECT router_key_id AS keyId,
         COALESCE((SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id), 'tanpa nama') AS keyName,
         requested_model AS requestedModel, provider,
         COUNT(*) AS requestCount,
         SUM(CASE WHEN http_status < 400 THEN 1 ELSE 0 END) AS successCount
-      FROM usage_logs
-      WHERE created_at >= unixepoch() - 60 AND router_key_id IS NOT NULL
+      FROM (SELECT * FROM usage_logs WHERE created_at >= unixepoch() - 60 ORDER BY created_at DESC LIMIT 1000) AS usage_logs
+      WHERE router_key_id IS NOT NULL
       GROUP BY router_key_id, requested_model, provider
       ORDER BY requestCount DESC`)
-      .all<{ keyId: string; keyName: string; requestedModel: string; provider: string | null; requestCount: number; successCount: number }>(),
+      .all<{ keyId: string; keyName: string; requestedModel: string; provider: string | null; requestCount: number; successCount: number }>()),
     discoverPrefixedModelsWithMeta(env, { forceRefresh: options.refreshModels, routerHop: options.routerHop }).catch(() => ({ models: [], staleProviders: [], modelMetadata: {} })),
-    env.DB.prepare(`SELECT account_id AS accountId,
+    aggregate(env.DB, "metrics", () => env.DB.prepare(`SELECT account_id AS accountId,
       ROUND(AVG(latency_ms)) AS avgLatencyMs,
       SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS successRate,
       COUNT(*) AS sampleCount
-      FROM usage_logs WHERE account_id IS NOT NULL GROUP BY account_id`)
-      .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>(),
+      FROM (SELECT account_id, latency_ms, http_status FROM usage_logs ORDER BY created_at DESC LIMIT 1000) WHERE account_id IS NOT NULL GROUP BY account_id`)
+      .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>()),
     readTokenSaverSettings(env.DB, true),
+    env.DB.prepare(`SELECT (SELECT tokens FROM token_savings WHERE bucket = -1) AS total,
+      (SELECT tokens FROM token_savings WHERE bucket = unixepoch() / 86400) AS today`).first<{ total: number; today: number | null }>(),
   ]);
   const health = await (async () => {
     try {
@@ -111,8 +118,9 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     promptTokens: summaryRow?.promptTokens ?? 0,
     totalCostUsdMicros: summaryRow?.totalCostUsdMicros ?? 0,
     cacheSavingsUsdMicros: summaryRow?.cacheSavingsUsdMicros ?? 0,
-    savedTokensToday: summaryRow?.savedTokensToday ?? 0,
-    savedTokensTotal: summaryRow?.savedTokensTotal ?? 0,
+    pricedRequests: summaryRow?.pricedRequests ?? 0,
+    savedTokensToday: savings?.today ?? 0,
+    savedTokensTotal: savings?.total ?? 0,
   };
   const providerMetrics: AdminConfig["providerMetrics"] = {};
   for (const m of metricRows.results) {
@@ -137,30 +145,23 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
         keyId: row.keyId,
         keyName: row.keyName || "tanpa nama",
         totalRequests: 0,
-        successRate: 100,
+        successRate: 0,
         comboCounts: {},
         providerCounts: {},
       };
       tokenMap.set(row.keyId, token);
     }
     token.totalRequests += count;
+    token.successRate += success;
     token.comboCounts[row.requestedModel] = (token.comboCounts[row.requestedModel] ?? 0) + count;
     if (row.provider) {
       token.providerCounts[row.provider] = (token.providerCounts[row.provider] ?? 0) + count;
       providerRequestCounts.set(row.provider, (providerRequestCounts.get(row.provider) ?? 0) + count);
     }
   }
-  // Recompute per-token success rates from grouped rows (rows are grouped by combo/provider).
+  // Convert accumulated successes into rates after the single pass over grouped rows.
   for (const token of tokenMap.values()) {
-    let total = 0;
-    let success = 0;
-    for (const row of topologyRows.results) {
-      if (row.keyId !== token.keyId) continue;
-      total += Number(row.requestCount) || 0;
-      success += Number(row.successCount) || 0;
-    }
-    token.totalRequests = total;
-    token.successRate = total ? Math.round((success / total) * 100) : 100;
+    token.successRate = Math.round((token.successRate / token.totalRequests) * 100);
   }
   const topologyProviders: TopologyData["providers"] = [];
   const seenProviders = new Set<string>();
@@ -216,7 +217,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     firecrawlKeys,
     tokenSaver,
     usageSummary,
-    recentLogs: logRows.results.map((row) => ({ ...row, streamed: row.streamed === 1 })),
+    recentLogs: logRows.results.map(readLog),
     discoveredModels: discovered.models.map((item) => item.id),
     staleProviders: discovered.staleProviders,
     modelMetadata: discovered.modelMetadata,

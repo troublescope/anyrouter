@@ -6,6 +6,7 @@ import type { AdminConfig, CreatedRouterKey } from "../src/admin/contracts";
 import { decryptCredential, hashRouterKey } from "../src/credentials";
 import type { EncryptedCredential } from "../src/credentials";
 import { app } from "../src/index";
+import { STREAM_OBJECT } from "../src/account-cooldown";
 import { DEFAULT_TOKEN_SAVER_SETTINGS } from "../src/token-saver";
 
 const origin = "https://router.test";
@@ -58,6 +59,33 @@ async function config() {
 }
 
 describe("admin dashboard", () => {
+  it("expires stale stream hints and removes finished streams", async () => {
+    const tracker = env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT);
+    const stream = { requestId: "open", keyId: "key", providerId: "provider", startedAt: Date.now() };
+    await tracker.trackStream(stream.requestId, stream);
+    await tracker.trackStream("expired", { ...stream, requestId:"expired", startedAt:Date.now()-301000 });
+    expect(await tracker.openStreams()).toEqual([stream]);
+    await tracker.trackStream(stream.requestId);
+    expect(await tracker.openStreams()).toEqual([]);
+  });
+
+  it("groups traffic by time and separates failover attempts from client outcomes", async () => {
+    const attempts = JSON.stringify([{ accountId: "x", status: 503, latencyMs: 20 }, { accountId: "y", status: 200, latencyMs: 80 }]);
+    for (const [id, age] of [["first", 0], ["second", 0], ["old", 14400]] as const) {
+      await env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,http_status,streamed,latency_ms,attempts,created_at)
+        VALUES(?, 'test', 200, 0, 105, ?, unixepoch()-?)`).bind(id, attempts, age).run();
+    }
+    expect((await admin("/api/traffic?range=30d")).status).toBe(400);
+    for (const [range, size, total] of [["1h",30,2],["24h",48,3],["7d",42,3]] as const) {
+      const data = await (await admin(`/api/traffic?range=${range}`)).json<import("../src/admin/contracts").TrafficData>();
+      expect(data.size).toBe(size);
+      expect(data.rows.filter(row => row.final).reduce((sum,row) => sum + row.count,0)).toBe(total);
+      expect(data.rows).toContainEqual(expect.objectContaining({ providerId: "x", final: 0, errors: 2, providerLatency: 40, bucket: size-1 }));
+      expect(data.rows).toContainEqual(expect.objectContaining({ providerId: "y", final: 1, errors: 0, latency: 210, bucket: size-1 }));
+      expect(data.events).toHaveLength(2);
+      expect(data.logs).toHaveLength(total);
+    }
+  });
   it("fails closed without ADMIN_PASSWORD and rejects missing or invalid Basic credentials", async () => {
     const off = await app.request(`${origin}/admin`, undefined, { ...env, ADMIN_PASSWORD: "" });
     expect(off.status).toBe(503);

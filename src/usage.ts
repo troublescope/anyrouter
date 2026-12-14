@@ -1,6 +1,8 @@
 import type { UpstreamUsage } from "./providers/types";
+import type { TrafficAttempt } from "./admin/contracts";
 
 export interface UsageLogInput {
+  attempts?: TrafficAttempt[];
   requestId: string;
   routerKeyId: string | null;
   accountId: string | null;
@@ -9,6 +11,7 @@ export interface UsageLogInput {
   upstreamModel: string | null;
   httpStatus: number;
   errorCode: string | null;
+  endpointDetail?: string;
   streamed: boolean;
   latencyMs: number;
   promptTokens: number | null;
@@ -92,7 +95,7 @@ function estimateCostMicros(model: string | null, prompt: number, completion: nu
 const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   request_id, router_key_id, account_id, requested_model, provider, upstream_model,
   http_status, error_code, streamed, latency_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd_micros,
-  saved_tokens, saved_chars, compression_failures
+  saved_tokens, saved_chars, compression_failures, endpoint_detail, attempts
 ) SELECT json_extract(entry.value, '$.requestId'),
   (SELECT id FROM router_keys WHERE id = json_extract(entry.value, '$.routerKeyId')),
   (SELECT id FROM provider_accounts WHERE id = json_extract(entry.value, '$.accountId')),
@@ -104,7 +107,8 @@ const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   json_extract(entry.value, '$.costUsdMicros'),
   COALESCE(json_extract(entry.value, '$.savedTokens'), 0),
   COALESCE(json_extract(entry.value, '$.savedChars'), 0),
-  COALESCE(json_extract(entry.value, '$.compressionFailures'), 0) FROM json_each(?) entry`;
+  COALESCE(json_extract(entry.value, '$.compressionFailures'), 0),
+  json_extract(entry.value, '$.endpointDetail'), json_extract(entry.value, '$.attempts') FROM json_each(?) entry`;
 
 const pendingUsage = new WeakMap<D1Database, UsageLogInput[]>();
 const MAX_BATCH_ROWS = 32;

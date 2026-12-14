@@ -20,6 +20,7 @@ import { OPENAI_COMPATIBLE_BASES } from "./providers/openai";
 import { redactUpstreamError } from "./redact";
 import { findTargets, readProviderKeys, type RouteTarget } from "./storage";
 import { enqueueUsageLog } from "./usage";
+import type { TrafficAttempt } from "./admin/contracts";
 
 export type PassthroughKind = "embeddings" | "images";
 const PASSTHROUGH_TIMEOUT_MS = 10 * 60_000;
@@ -71,11 +72,13 @@ export async function routePassthrough(
   meta: PassthroughMeta = {},
 ): Promise<Response> {
   const startedAt = Date.now();
+  const attempts: TrafficAttempt[] = [];
   const record = (fields: {
     accountId: string | null; provider: string | null; upstreamModel: string | null;
     httpStatus: number; errorCode: string | null; promptTokens?: number | null;
   }) => {
     enqueueUsageLog(env.DB, {
+      attempts,
       requestId,
       routerKeyId: meta.routerKeyId ?? null,
       accountId: fields.accountId,
@@ -163,10 +166,12 @@ export async function routePassthrough(
       signal: combinedSignal,
     };
     let response: Response;
+    const sentAt = Date.now();
     try {
       response = transport ? await transport(`${base}/${path}`, init) : await fetch(`${base}/${path}`, { ...init, redirect: "error" });
     } catch (error) {
       lastStatus = 502;
+      attempts.push({ accountId: target.account_id, latencyMs: Date.now() - sentAt, status: 502 });
       console.warn(JSON.stringify({
         message: "passthrough_attempt_failed", request_id: requestId, account_id: target.account_id,
         detail: redactUpstreamError(error instanceof Error ? error.message : String(error), [apiKey]),
@@ -174,6 +179,7 @@ export async function routePassthrough(
       continue;
     }
     const text = await response.text().catch(() => "");
+    attempts.push({ accountId: target.account_id, latencyMs: Date.now() - sentAt, status: response.status });
     const relay = new Response(text, {
       status: response.status,
       headers: { "Content-Type": response.headers.get("content-type") ?? "application/json" },

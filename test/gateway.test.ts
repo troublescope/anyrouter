@@ -224,6 +224,10 @@ describe("gateway", () => {
       usage: { prompt_tokens: 9, completion_tokens: 5, total_tokens: 14 } });
     expect(upstream.mock.calls.map(([url]) => url)).toEqual([openaiUrl, anthropicUrl]);
     await vi.waitFor(async () => expect(await health(openaiKey())).toMatchObject({ state: "open", status: 429 }));
+    await vi.waitFor(async () => {
+      const row = await env.DB.prepare("SELECT attempts FROM usage_logs WHERE request_id = ?").bind(result.headers.get("x-request-id")).first<{ attempts: string }>();
+      expect(JSON.parse(row?.attempts ?? "[]")).toMatchObject([{ status: 429 }, { accountId: anthropicId, status: 200 }]);
+    });
     const next = await chat("openai-only");
     expect(next.status).toBe(429);
     expect(Number(next.headers.get("Retry-After"))).toBeGreaterThan(0);

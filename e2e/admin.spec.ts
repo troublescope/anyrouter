@@ -1,0 +1,267 @@
+import { test, expect, type Page } from "@playwright/test";
+import { populated, traffic } from "../admin/test/fixture";
+import { createRequire } from "node:module";
+const axe = createRequire(import.meta.url).resolve("axe-core/axe.min.js");
+const keys = new Set(Object.keys(createRequire(import.meta.url)("../messages/en.json")));
+
+async function audit(page: Page) {
+  const issues = await page.evaluate(async () => {
+    const result = await (window as any).axe.run(document, { runOnly: ["wcag2a", "wcag2aa", "wcag21aa"], elementRef:true });
+    // WCAG 1.4.3 exempts logotypes. Keep all other rules on the complete logo.
+    for (const issue of result.violations) if (issue.id === "color-contrast") {
+      issue.nodes = issue.nodes.filter((node:any) => !node.element.matches('.brand[role="img"] .wordmark > span'));
+    }
+    result.violations = result.violations.filter((issue:any) => issue.nodes.length);
+    return result.violations.map((v: any) => [v.id, v.nodes.slice(0, 4).map((n: any) => n.target)]);
+  });
+  expect.soft(issues).toEqual([]);
+  expect.soft(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  expect.soft(await page.locator('.segments button').evaluateAll(buttons => buttons.filter(button => {
+    const range = document.createRange();
+    range.selectNodeContents(button);
+    return range.getClientRects().length > 1 || button.scrollWidth > button.clientWidth;
+  }).map(button => button.textContent))).toEqual([]);
+  if (page.viewportSize()!.width < 768) {
+    expect.soft(await page.locator("button:visible,summary:visible").evaluateAll(items => items.filter(item => {
+      const box = item.getBoundingClientRect();
+      return box.width < 44 || box.height < 44;
+    }).map(item => [item.textContent?.trim(), item.className]))).toEqual([]);
+  }
+  const text = await page.locator("body").innerText();
+  expect.soft(text.split(/\W+/).filter(word => keys.has(word.toLowerCase()))).toEqual([]);
+  expect.soft(await page.locator(".stat-label").evaluateAll(labels => labels.filter(label => label.scrollWidth > label.clientWidth || label.clientHeight > 22).map(label => label.textContent))).toEqual([]);
+}
+
+for (const width of [360, 390, 768, 1280]) for (const theme of ["light", "dark"] as const) for (const lang of ["en", "id"]) {
+  test(`${width} ${theme} ${lang}`, async ({ page }, info) => {
+    const errors: string[] = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.setViewportSize({ width, height: 844 });
+    await page.addInitScript(({ theme, lang }) => {
+      localStorage.setItem("anyrouter-theme", theme);
+      localStorage.setItem("PARAGLIDE_LOCALE", lang);
+    }, { theme, lang });
+    await page.route("**/admin/api/**", route => route.fulfill({ json: populated }));
+    await page.route("**/admin/api/traffic*", route => route.fulfill({ json: traffic }));
+    await page.goto("./");
+    await page.locator(".traffic").waitFor();
+    await page.addScriptTag({ path: axe });
+    await expect(page.locator("html")).toHaveAttribute("lang", lang);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    for (let i = 0; i < 8; i++) {
+      if (width < 768) {
+        await page.locator(".rail-menu-btn").click();
+        if (!i) await audit(page);
+      }
+      const button = page.locator("nav:visible button").nth(i);
+      const title = (await button.innerText()).trim();
+      await button.click();
+      await expect(page.locator("main h1").first()).toHaveText(title);
+      if (i === 0 || i === 4) await expect(page.locator(".wires .curve")).toHaveCount(3);
+      if (i === 0 && lang === "en" && (width === 390 || width === 1280)) {
+        await expect(page.locator(".brand svg")).toHaveAttribute("aria-hidden","true");
+        await expect(page.locator(".brand")).toHaveAccessibleName(/^any\s?router$/);
+        await expect(page.locator(".brand svg rect")).toHaveCSS("fill",theme === "dark" ? "rgb(15, 59, 51)" : "rgb(215, 243, 236)");
+        await expect(page.locator(".brand svg g")).toHaveCSS("stroke",theme === "dark" ? "rgb(25, 195, 163)" : "rgb(11, 143, 120)");
+        await expect(page.locator(".brand .wordmark")).toHaveText("anyrouter");
+        await expect(page.locator(".brand .wordmark")).toHaveCSS("font-size","17px");
+        await expect(page.locator(".brand .wordmark span")).toHaveCSS("color",theme === "dark" ? "rgb(25, 195, 163)" : "rgb(11, 143, 120)");
+        await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content",theme === "dark" ? "#0e0f11" : "#fafafa");
+        await page.locator(width === 390 ? ".rail" : ".rail-top").screenshot({path:info.outputPath("header.png")});
+      }
+      await audit(page);
+      await page.screenshot({ path: info.outputPath(`${i}.png`), fullPage: true, animations: "disabled" });
+    }
+    expect(errors).toEqual([]);
+  });
+}
+
+test.describe("mobile workflows", () => {
+  test.use({ viewport: { width: 390, height: 844 }, permissions: ["clipboard-read", "clipboard-write"] });
+  test.beforeEach(async ({ page }) => {
+    await page.route("**/admin/api/config*", route => route.fulfill({ json: populated }));
+    await page.route("**/admin/api/traffic*", route => route.fulfill({ json: traffic }));
+    await page.goto("./");
+    await page.locator(".wires").waitFor();
+    await page.addScriptTag({ path: axe });
+  });
+  async function visit(page: Page, name: string) {
+    await page.locator(".rail-menu-btn").click();
+    await page.getByRole("navigation").getByRole("button", { name, exact: true }).click();
+    await expect(page.locator("main h1").first()).toHaveText(name);
+  }
+  test("drawer and palette restore focus and navigate with keys", async ({ page }) => {
+    const trigger = page.locator(".rail-menu-btn");
+    await trigger.click();
+    await page.keyboard.press("Tab");
+    await expect(page.locator("dialog :focus")).toHaveCount(1);
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    await page.keyboard.press("Control+k");
+    await expect(page.locator("dialog input")).toBeFocused();
+    await audit(page);
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("main h1")).toHaveText("Agents");
+  });
+  test("keyboard users can trace a successful request and inspect a failure", async ({ page }) => {
+    const toggle = page.locator(".trace").first();
+    await toggle.press("Enter");
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await expect(page.locator(".detail").first()).toContainText("gpt-4o SSE");
+    await toggle.press("Space");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await page.locator(".trace").last().press("Enter");
+    await expect(page.locator(".detail")).toContainText("rate_limited");
+  });
+  test("copies endpoint and shell-specific install commands", async ({ page }) => {
+    await visit(page, "Agents");
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    await page.getByRole("button", { name: /\/v1\/responses/ }).click();
+    await expect.poll(clipboard).toBe("/v1/responses");
+    for (const shell of ["Bash", "PowerShell"]) {
+      await page.getByText(shell, { exact: true }).click();
+      await page.getByRole("button", { name: "Copy install command" }).click();
+      await expect.poll(clipboard).toContain(shell === "Bash" ? "curl -fsSL" : "Invoke-WebRequest");
+      expect(await clipboard()).toContain("/skills/anyrouter-webfetch/SKILL.md");
+    }
+  });
+  test("inspects a connection, filters a provider and clears on the background", async ({ page }) => {
+    const card = page.locator(".traffic");
+    const line = card.locator(".hit").first();
+    await line.click();
+    await expect(card.locator(".popover")).toContainText(/Desktop → South.*74 requests.*Errors 5.*1.9s/);
+    await page.keyboard.press("Escape");
+    await expect(card.locator(".popover")).toHaveCount(0);
+    await line.press("Enter");
+    await expect(card.locator(".popover")).toBeVisible();
+    await card.locator(".nodes button").filter({hasText:"South"}).click();
+    await expect(card.locator(".metrics b").first()).toHaveText("74");
+    await expect(page.locator(".trace")).toHaveCount(1);
+    await card.locator(".background").click({position:{x:5,y:5}});
+    await expect(page.locator(".trace")).toHaveCount(2);
+    await expect(card.locator(".pulse")).toHaveCount(0);
+  });
+  test("animates a newly completed stream along its connection once", async ({page}) => {
+    await page.clock.install();
+    let open = true;
+    const stream = {requestId:"live",keyId:"k",providerId:"North",startedAt:Date.now()};
+    await page.route("**/traffic?range=24h", route => route.fulfill({json:{...traffic,
+      streams:open ? [stream] : [], events:open ? [] : [{...stream,attempts:[{accountId:"North",status:200,latencyMs:1000}]}]
+    }}));
+    await page.emulateMedia({reducedMotion:"no-preference"});
+    await page.getByText("24h",{exact:true}).click();
+    await expect(page.locator(".streaming")).toHaveCount(1);
+    open = false;
+    await page.clock.fastForward(15100);
+    const dot = page.locator(".pulse circle:last-child");
+    await expect(dot).toHaveCount(1);
+    await expect(page.locator(".streaming")).toHaveCount(0);
+    const distance = await dot.evaluate(el => {
+      const animation = el.getAnimations()[0]!;
+      animation.pause();
+      animation.currentTime = 100;
+      const start = el.getBoundingClientRect().left;
+      animation.currentTime = 1200;
+      return el.getBoundingClientRect().left-start;
+    });
+    expect(distance).toBeGreaterThan(60);
+    await page.clock.fastForward(15100);
+    await expect(dot).toHaveCount(0);
+  });
+  test("expands Other and selects a previously grouped key", async ({page}) => {
+    const rows = Array.from({length:7},(_,i) => ({...traffic.rows[0],keyId:`k${i}`,providerId:`p${i}`,count:i+1}));
+    await page.route("**/traffic?range=24h", route => route.fulfill({json:{...traffic,rows}}));
+    await page.getByText("24h",{exact:true}).click();
+    await page.locator(".left button").filter({hasText:"+3 more"}).click();
+    await page.getByRole("dialog").getByText(/k0/).click();
+    await expect(page.locator(".left [aria-pressed=true]")).toContainText("k0");
+    await expect(page.locator(".metrics b").first()).toHaveText("1");
+    await audit(page);
+  });
+  test("filters traffic and logs together, supports range changes and tooltips", async ({ page }) => {
+    const card = page.locator(".traffic");
+    const total = card.locator(".metrics b").first();
+    const all = traffic.rows.reduce((sum,row) => sum+row.count,0);
+    await expect(page.locator(".stat-value").first()).toHaveText(String(all));
+    await expect(total).toHaveText(String(all));
+    expect(await card.locator(".left .count").evaluateAll(nodes => nodes.reduce((n,node) => n+Number(node.textContent),0))).toBe(all);
+    await expect(card.locator(".nodes:not(.left)")).toContainText("182ms");
+    await expect(card.locator(".nodes:not(.left)")).toContainText("1.9s");
+    expect(await page.locator(".trace").first().evaluate(row => {
+      const [model,status,meta] = Array.from(row.children,el => el.getBoundingClientRect());
+      return [model.left === meta.left, status.left > model.left, meta.top > status.top, meta.top > model.top];
+    })).toEqual([true,true,true,true]);
+    const key = card.locator(".left").getByRole("button", { name: /Mobile/ });
+    await key.click();
+    await expect(total).toHaveText(String(traffic.rows.reduce((sum,row) => sum+(row.keyId === "k" ? row.count : 0),0)));
+    await expect(page.locator(".trace")).toHaveCount(1);
+    await key.click();
+    await expect(total).toHaveText(String(all));
+    await expect(page.locator(".trace")).toHaveCount(2);
+    await card.getByRole("button",{name:"Provider",exact:true}).click();
+    await expect(card.locator(".legend")).toContainText("North");
+    await card.getByRole("slider").hover();
+    await expect(card.locator("output")).toContainText("Avg latency");
+    await card.getByRole("slider").click();
+    await expect(card.locator("output")).toContainText("Avg latency");
+    const extra = { ...traffic.rows[0]!, bucket: 40, count: 7, errors: 1 };
+    await page.route("**/traffic?range=7d", route => route.fulfill({ json: {
+      ...traffic, size:42, step:14400, rows:[...traffic.rows,extra], logs:[...traffic.logs,{...traffic.logs[0],requestId:"older"}]
+    }}));
+    await page.getByText("7d",{exact:true}).click();
+    await expect(total).toHaveText(String(all+7));
+    await expect(page.locator(".stat-value").first()).toHaveText(String(all+7));
+    await expect(page.locator(".panel-header .scope")).toContainText(`${all+7} requests`);
+    await expect(page.locator(".trace")).toHaveCount(3);
+    expect(await card.locator(".left .count").evaluateAll(nodes => nodes.reduce((n,node) => n+Number(node.textContent),0))).toBe(all+7);
+  });
+  test("shows traffic on Routes and checks edit and confirmation dialogs", async ({ page }) => {
+    for (const [name, action] of [["Routes", "Create route"], ["Providers", "Add provider"], ["Router keys", "Create key"], ["Router keys", "Revoke"], ["WebFetch", "Remove Search"]]) {
+      await visit(page, name);
+      if (name === "Routes") {
+        await expect(page.locator(".flow [role=img]")).toHaveAttribute("aria-label", /Mobile → North/);
+        await audit(page);
+      }
+      const trigger = page.getByRole("button", { name: action, exact: true });
+      await trigger.click();
+      await expect(page.getByRole("dialog")).toBeVisible();
+      await audit(page);
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
+    }
+  });
+  test("WebFetch only removes the selected key on confirmation", async ({ page }) => {
+    const deleted: string[] = [];
+    await page.route("**/admin/api/settings/**", route => {
+      if (route.request().method() === "DELETE") deleted.push(route.request().url());
+      return route.fulfill({ json: {} });
+    });
+    await visit(page, "WebFetch");
+    await page.getByRole("button", { name: "More actions" }).click();
+    await page.locator("[popover] button").click();
+    await page.getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("button", { name: "Remove Search" }).click();
+    expect(deleted).toEqual([]);
+    await page.locator("dialog .danger").click();
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect(deleted).toEqual([expect.stringMatching(/\/f$/)]);
+  });
+  test("scoped key creation keeps the one-time value out of cache", async ({ page }) => {
+    let body;
+    await page.route("**/admin/api/keys", route => {
+      body = route.request().postDataJSON();
+      return route.fulfill({ json: { id: "test", secret: "fixture-only-value" } });
+    });
+    await visit(page, "Router keys");
+    await page.getByRole("button", { name: "Create key" }).click();
+    await page.locator("#key-label").fill("Editor");
+    await page.getByRole("checkbox", { name: "default" }).check();
+    await page.locator("dialog button[type=submit]").click();
+    await expect(page.locator(".key-value")).toHaveValue("fixture-only-value");
+    expect(body).toEqual({ label: "Editor", allowedModels: ["default"] });
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".key-value")).toBeVisible();
+    expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("fixture-only-value");
+  });
+});

@@ -1,5 +1,8 @@
 import type { AdminConfig, CreatedRouterKey, CustomProviderModel, RouterKey, TokenSaverSettings } from "../../src/admin/contracts";
 import { clearAdminCache } from "./cache";
+import type { TrafficData, TrafficRange } from "../../src/admin/contracts";
+
+export const loadTraffic = (range: TrafficRange, signal: AbortSignal) => request<TrafficData>(`/traffic?range=${range}`, { signal });
 import * as m from "./paraglide/messages.js";
 
 export class ApiError extends Error {
@@ -93,6 +96,7 @@ export const startAntigravitySession = () => request<AntigravitySession>("/antig
 export const pollAntigravityAuth = (body: object, signal?: AbortSignal) =>
   request<{ status: "complete"; accountId: string; email?: string }>("/antigravity/poll", { method: "POST", body, signal });
 export interface AccountTestResult {
+  checkedAt?: number;
   ok: boolean;
   status: number;
   latencyMs: number;

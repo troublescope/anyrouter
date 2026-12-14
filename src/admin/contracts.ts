@@ -95,13 +95,17 @@ export interface UsageSummary {
 }
 
 export interface TrafficAttempt { accountId: string; latencyMs: number; status: number }
+export interface TrafficStream { requestId: string; keyId: string; providerId: string; startedAt: number }
 export type TrafficRange = "1h" | "24h" | "7d";
 export interface TrafficRow {
   bucket: number; keyId: string; providerId: string; final: number;
   count: number; errors: number; latency: number; providerLatency: number;
+  cost: number; priced: number; saved: number;
 }
 export interface TrafficData {
+  streams?: TrafficStream[];
   start: number; step: number; size: number; rows: TrafficRow[];
+  logs: UsageLogEntry[];
   events: { requestId: string; keyId: string; attempts: TrafficAttempt[] }[];
 }
 

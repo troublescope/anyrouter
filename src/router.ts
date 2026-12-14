@@ -1,4 +1,4 @@
-import type { RoutingKey, TargetHealth } from "./account-cooldown";
+import { STREAM_OBJECT, type RoutingKey, type TargetHealth } from "./account-cooldown";
 import { isCustomProviderType, type ComboStrategy } from "./admin/contracts";
 import type { ChatOutput } from "./api/chat-output";
 import type { ChatRequest } from "./api/chat-schema";
@@ -22,6 +22,7 @@ import { routingHealth, routingKeyId } from "./routing-health";
 import { findTargets, readProviderKeys, type RouteTarget } from "./storage";
 import { applyTokenSaver, readTokenSaverSettings } from "./token-saver";
 import { enqueueUsageLog, extractUsageMetrics } from "./usage";
+import type { TrafficAttempt } from "./admin/contracts";
 
 function retryAfterUntil(value: string | null): number {
   const now = Date.now();
@@ -213,6 +214,9 @@ export async function routeChat(
   const respondError = meta.output?.error ?? defaultErrorResponse;
   const errorResponse: typeof defaultErrorResponse = (...args) => withSavedHeader(respondError(...args));
   const clientDisconnected = () => errorResponse(499, "client_disconnected", "Client closed the request");
+  let endpointDetail: string | undefined;
+  let endpointAccount: string | undefined;
+  const attempts: TrafficAttempt[] = [];
   const record = (fields: {
     accountId: string | null;
     provider: string | null;
@@ -225,6 +229,7 @@ export async function routeChat(
     costUsdMicros?: number | null;
   }) => {
     enqueueUsageLog(env.DB, {
+      attempts,
       requestId,
       routerKeyId: meta.routerKeyId ?? null,
       accountId: fields.accountId,
@@ -233,6 +238,7 @@ export async function routeChat(
       upstreamModel: fields.upstreamModel,
       httpStatus: fields.httpStatus,
       errorCode: fields.errorCode,
+      endpointDetail: fields.accountId === endpointAccount ? endpointDetail : undefined,
       streamed: Boolean(input.stream),
       latencyMs: Date.now() - startedAt,
       promptTokens: fields.promptTokens ?? null,
@@ -336,6 +342,10 @@ export async function routeChat(
 
   for (let i = 0; i < orderedTargets.length; i++) {
     const target = orderedTargets[i]!;
+    const onEndpointMismatch = (detail: string) => {
+      endpointAccount = target.account_id;
+      endpointDetail = detail;
+    };
     if (signal.aborted) return clientDisconnected();
     if (failedAccounts.has(target.account_id)) continue;
     const logFields = { request_id: requestId, account_id: target.account_id, provider: target.provider };
@@ -389,6 +399,11 @@ export async function routeChat(
     attempted = true;
     const account = { accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model };
     let ttfbMs: number | undefined;
+    let sentAt: number | undefined;
+    const onSend = () => { sentAt ??= Date.now(); };
+    const finishAttempt = (status: number) => {
+      if (sentAt !== undefined) attempts.push({ accountId: target.account_id, latencyMs: Date.now() - sentAt, status });
+    };
     const onTtfb = (ms: number) => { ttfbMs ??= ms; };
     const success = () => health.report(key, { startedAt, probeId, outcome: { kind: "success", ttfbMs: ttfbMs ?? 1 } });
     try {
@@ -397,7 +412,7 @@ export async function routeChat(
       if (isCustomProviderType(provider)) {
         const config = readCustomProvider(target.custom_config);
         const headers = await decryptCustomHeaders(env, target.account_id, config);
-        adapter = customProviderAdapter(provider, config, headers, meta.routerHop?.origin);
+        adapter = customProviderAdapter(provider, config, headers, meta.routerHop?.origin, env);
       } else {
         adapter = adapters[provider]!;
       }
@@ -407,13 +422,25 @@ export async function routeChat(
       };
       const transport = transportFor(await resolveTargetProxy(env, target, proxies));
       if (input.stream) {
+        let finished = false;
+        let tracking: ReturnType<typeof env.ACCOUNT_COOLDOWN.getByName> | undefined;
         return withSavedHeader(await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, {
           transport,
-          output: meta.output,
-          onTtfb,
+          output: meta.output, onEndpointMismatch, onSend,
+          onTtfb(ms) {
+            onTtfb(ms);
+            if (finished || !meta.waitUntil) return;
+            tracking = env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT);
+            meta.waitUntil(Promise.resolve(tracking.trackStream(requestId, {
+              requestId, keyId: meta.routerKeyId ?? "", providerId: target.account_id, startedAt: Date.now(),
+            })).catch(() => undefined));
+          },
           stream: {
             keepAliveMs: Number(env.SSE_KEEP_ALIVE_MS),
             onFinish: (usage, failure) => {
+              finished = true;
+              if (tracking) meta.waitUntil?.(Promise.resolve(tracking.trackStream(requestId)).catch(() => undefined));
+              finishAttempt(failure?.status ?? 200);
               if (!failure) success();
               else if (failure.status === 499) neutral();
               else recordFailure(failure, "stream");
@@ -433,9 +460,10 @@ export async function routeChat(
         ? await runSearchLoop(env as FirecrawlEnv, providerInput, new Set(searchTools.map((tool) => tool.function.name)), signal, (current) => {
           const tokens = current === providerInput ? promptTokens : promptRequirements(current).promptTokens;
           if (!fitsContext(target, current, tokens)) throw new UpstreamError(400, null, "context_length_exceeded");
-          return executeProvider(adapter, limitCall({ ...call, input: current }, target, tokens), apiKey, signal, { transport, onTtfb, onUsage });
+          return executeProvider(adapter, limitCall({ ...call, input: current }, target, tokens), apiKey, signal, { transport, onTtfb, onUsage, onEndpointMismatch, onSend });
         })
-        : await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { transport, output: meta.output, onTtfb, onUsage });
+        : await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, { transport, output: meta.output, onTtfb, onUsage, onEndpointMismatch, onSend });
+      finishAttempt(response.status);
       success();
       record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model) });
       return withSavedHeader(response);
@@ -447,6 +475,7 @@ export async function routeChat(
       if (error instanceof StreamIncompleteError) incomplete = { target, usage: error.usage };
       const failure = error instanceof UpstreamError ? error : new UpstreamError();
       const kind = recordFailure(failure, "initial");
+      finishAttempt(failure.status);
       // Keep provider 400s caused by context out of the content-blocked aggregate.
       failures.push(kind === "context" ? 502 : failure.status);
       if (kind === "context") {

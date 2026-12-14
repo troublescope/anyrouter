@@ -1,14 +1,15 @@
 <script lang="ts">
-  import { ArrowDown, ArrowUp, ChevronDown, GripVertical, Plus } from "lucide-svelte";
+  import { ArrowDown, ArrowUp, GripVertical, Plus } from "lucide-svelte";
   import type { AdminConfig, Combo } from "../../src/admin/contracts";
   import { remove, saveCombo, type AccountTestResult } from "./api";
   import ComboModal from "./ComboModal.svelte";
   import Modal from "./Modal.svelte";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
-  import TopologyHero from "./TopologyHero.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
+  import Traffic from "./Traffic.svelte";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
+    onAgents: () => void;
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
     header: HeaderProps;
@@ -17,7 +18,7 @@
     onReload: (notice?: string) => Promise<void>;
   }
 
-  let { config, testResults, header, routeModel = "", onReload }: Props = $props();
+  let { config, testResults, header, routeModel = "", onReload, onAgents }: Props = $props();
 
   type Panel =
     | { type: "add" }
@@ -27,7 +28,7 @@
   let panel = $state<Panel | null>(null);
   let busy = $state(false);
   let deleteError = $state("");
-  let topologyOpen = $state(false);
+  let reorderError = $state("");
   let handledRouteModel = $state("");
 
   $effect(() => {
@@ -48,11 +49,14 @@
     const [moved] = nextRoutes.splice(from, 1);
     if (!moved) return;
     nextRoutes.splice(to, 0, moved);
+    reorderError = "";
 
     busy = true;
     try {
-      await saveCombo(combo.id, { enabled: combo.enabled, routes: nextRoutes });
+      await saveCombo(combo.id, { enabled: combo.enabled, strategy: combo.strategy, routes: nextRoutes });
       await onReload(m.combos_updated_priority({ id: combo.id }));
+    } catch (error) {
+      reorderError = error instanceof Error ? error.message : m.request_failed();
     } finally {
       busy = false;
     }
@@ -78,7 +82,7 @@
   }
 </script>
 
-<PageHeader
+<PageBar
   title={m.combos_title()}
   description={m.combos_description()}
   {...header}
@@ -93,21 +97,12 @@
       <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.combos_create()}
     </button>
   {/snippet}
-</PageHeader>
+</PageBar>
 
 <section class="workspace-section">
+  {#if reorderError}<p class="form-error" role="alert">{reorderError}</p>{/if}
 
-  {#if config.combos.length > 0 && (config.topology?.tokens.length ?? 0) > 0}
-    <details class="topology-toggle" bind:open={topologyOpen}>
-      <summary>
-        <ChevronDown size={16} strokeWidth={1.5} class={topologyOpen ? "topology-chevron topology-chevron-open" : "topology-chevron"} aria-hidden="true" />
-        {m.combos_topology_toggle()}
-      </summary>
-      <div class="topology-body">
-        <TopologyHero {config} />
-      </div>
-    </details>
-  {/if}
+  <Traffic {config} {onAgents} />
 
   {#if config.combos.length > 0}
     <ul class="rows">
@@ -240,26 +235,7 @@
 {/if}
 
 <style>
-  .topology-toggle {
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    margin-block-end: 16px;
-    overflow: hidden;
-  }
-  .topology-toggle summary {
-    display: flex; align-items: center; gap: 8px;
-    padding: 12px 16px;
-    font-size: 14px; font-weight: 500;
-    cursor: pointer;
-    list-style: none;
-    min-block-size: 44px;
-    box-sizing: border-box;
-  }
-  .topology-toggle summary::-webkit-details-marker { display: none; }
-  .topology-chevron { transition: transform 140ms var(--ease); color: var(--muted); }
-  .topology-chevron-open { transform: rotate(180deg); }
-  .topology-body { border-block-start: 1px solid var(--line); padding: 8px; }
+  .workspace-section :global(.traffic) { margin-bottom: 16px; }
 
   .route-reorder-btns { display: inline-flex; gap: 2px; margin-inline-start: auto; }
   .route-move-btn { min-inline-size: 44px; min-block-size: 44px; padding: 0; }

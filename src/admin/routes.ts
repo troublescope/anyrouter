@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { z, type ZodType } from "zod";
-import { ROUTING_OBJECT } from "../account-cooldown";
+import { ROUTING_OBJECT, STREAM_OBJECT } from "../account-cooldown";
 import { errorResponse } from "../api/errors";
 import { guardRouterHop, routedProviderHeaders, type RouterHop } from "../api/hop";
 import { BodyLimitError, readJson, readText } from "../api/json";
@@ -14,6 +14,7 @@ import { executeProvider } from "../providers/execute";
 import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from "../providers/types";
 import { createProxyTransport } from "../net/proxy";
 import { parseProxyUrl, readProxyConfig, type ProxyConfig } from "../net/proxy-config";
+import { traffic } from "./traffic";
 import { cloudflareSocketDial } from "../net/socket-dial";
 import { resolveTargetProxy } from "../net/target-proxy";
 import { invalidateProviderCredentialCaches, readProviderKeys } from "../storage";
@@ -174,6 +175,15 @@ admin.get("/assets/:file", (c) => {
   const file = c.req.param("file");
   if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2)$/.test(file)) return notFound("Asset not found");
   return c.env.ADMIN_ASSETS.fetch(`https://assets.local/assets/${file}`);
+});
+admin.get("/api/traffic", async (c) => {
+  const range = c.req.query("range") ?? "1h";
+  if (range !== "1h" && range !== "24h" && range !== "7d") return errorResponse(400, "invalid_request", "Invalid traffic range");
+  const [data, streams] = await Promise.all([
+    traffic(c.env.DB, range),
+    Promise.resolve(c.env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT).openStreams()).catch(() => []),
+  ]);
+  return c.json({ ...data, streams });
 });
 admin.get("/api/config", async (c) => {
   try {

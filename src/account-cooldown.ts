@@ -1,4 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
+import type { TrafficStream } from "./admin/contracts";
+
+export const STREAM_OBJECT = "traffic-streams-v1";
 
 // All aliases share the same account/model state and one batched read.
 export const ROUTING_OBJECT = "routing-state-v3";
@@ -39,6 +42,23 @@ function closed(key: RoutingKey, previous?: TargetHealth): TargetHealth {
 }
 
 export class AccountCooldown extends DurableObject<Env> {
+  // Transient animation hints only. Completed usage is authoritative in D1.
+  private streams = new Map<string, TrafficStream>();
+
+  trackStream(requestId: string, stream?: TrafficStream) {
+    if (!stream) this.streams.delete(requestId);
+    else {
+      this.streams.set(requestId, stream);
+      if (this.streams.size > 20) this.streams.delete(this.streams.keys().next().value!);
+    }
+  }
+
+  openStreams() {
+    const cutoff = Date.now() - 300_000;
+    for (const [id, stream] of this.streams) if (stream.startedAt < cutoff) this.streams.delete(id);
+    return [...this.streams.values()];
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     // The deployed namespace is already SQLite-backed. These tables live in the routing coordinator.
