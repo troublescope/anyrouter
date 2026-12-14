@@ -779,6 +779,8 @@ await scenario("priority: preserves stored order and uses stable rendezvous hash
   ctx.sqlite.exec("UPDATE model_routes SET priority = 1 WHERE model_id = 'combo'");
   try {
     const chosen = new Set<string>();
+    const largePrompt = "abc ".repeat(230000);
+    assert(await choose(largePrompt) === await choose(largePrompt), "large tied requests must remain sticky");
     for (const prompt of prompts) {
       const first = await choose(prompt);
       chosen.add(first);

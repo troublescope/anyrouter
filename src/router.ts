@@ -6,6 +6,7 @@ import { errorResponse as defaultErrorResponse } from "./api/errors";
 import type { RouterHop } from "./api/hop";
 import type { NativeMessagesRequest } from "./api/messages-input";
 import { attachCachedMetadata, findAutoTargets, findPrefixedTargets } from "./catalog";
+import { promptCacheKey } from "./affinity";
 import { decryptCredential, sha256Hex } from "./credentials";
 import { FIRECRAWL_TOOLS, runFirecrawlTool } from "./firecrawl";
 import type { FirecrawlEnv } from "./firecrawl";
@@ -83,12 +84,6 @@ function limitCall(call: ProviderCall, target: RouteTarget, promptTokens: number
   const requested = input[field];
   return { ...call, maxOutputTokens, input: requested !== undefined && requested > maxOutputTokens
     ? { ...input, [field]: maxOutputTokens } : input };
-}
-
-function promptCacheKey(input: ChatRequest): string {
-  const system = input.messages.filter((m) => m.role === "system" || m.role === "developer");
-  const firstTurn = input.messages.find((m) => m.role !== "system" && m.role !== "developer") ?? null;
-  return JSON.stringify({ model: input.model, tools: input.tools ?? null, system, firstTurn });
 }
 
 async function rankTargets(
