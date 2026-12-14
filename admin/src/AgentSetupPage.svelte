@@ -8,8 +8,9 @@
   import type { AdminConfig, CreatedRouterKey } from "../../src/admin/contracts";
   import { createKey } from "./api";
   import { copyText } from "./clipboard";
+  import CopyChip from "./CopyChip.svelte";
   import Modal from "./Modal.svelte";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
@@ -177,9 +178,7 @@
         2,
       ),
       steps: [
-        "Set the ANYROUTER_API_KEY environment variable in your shell.",
-        "Save the JSON snippet to your global or project-local opencode.json file.",
-        "Run opencode and select the model from /models if needed.",
+        m.guide_env(), m.guide_save({ file: "opencode.json" }), m.guide_start({ tool: "OpenCode" }),
       ],
     },
     cline: {
@@ -195,9 +194,7 @@
         `Model ID:     ${effectiveModel}`,
       ].join("\n"),
       steps: [
-        "Open the Cline panel in VS Code and click the Settings (gear) icon.",
-        "Select 'OpenAI Compatible' as the API Provider.",
-        "Paste the Base URL, your router API key, and the Model ID above.",
+        m.guide_vscode({ tool: "Cline" }), m.guide_fields(),
       ],
     },
     roocode: {
@@ -213,9 +210,7 @@
         `Model:        ${effectiveModel}`,
       ].join("\n"),
       steps: [
-        "Open the Roo Code panel in VS Code and click the Settings (gear) icon.",
-        "Select 'OpenAI Compatible' as the API Provider.",
-        "Paste the Base URL, your router API key, and the Model ID above.",
+        m.guide_vscode({ tool: "Roo Code" }), m.guide_fields(),
       ],
     },
     continue: {
@@ -242,9 +237,7 @@
         `      - summarize`,
       ].join("\n"),
       steps: [
-        "Open ~/.continue/config.yaml (or %USERPROFILE%\\.continue\\config.yaml on Windows).",
-        "Paste the YAML block above and replace <YOUR_ANYROUTER_API_KEY> with your router key.",
-        "Reload Continue in your IDE and select the model.",
+        m.guide_replace(), m.guide_save({ file: "config.yaml" }), m.guide_start({ tool: "Continue" }),
       ],
     },
     aider: {
@@ -260,47 +253,44 @@
         `# openai-api-key: <YOUR_ANYROUTER_API_KEY>`,
       ].join("\n"),
       steps: [
-        "Export OPENAI_API_KEY=\"$ANYROUTER_API_KEY\" in your terminal (or set openai-api-key in .aider.conf.yml).",
-        "Save the YAML snippet to ~/.aider.conf.yml or your repository root.",
-        "Run aider in your project directory.",
+        m.guide_openai_key(), m.guide_save({ file: ".aider.conf.yml" }), m.guide_start({ tool: "Aider" }),
       ],
     },
     codex: {
       id: "codex",
       name: "Codex CLI",
-      supported: false,
-      unsupportedReason:
-        "Modern Codex CLI requires the OpenAI Responses API (wire_api = \"responses\" / POST /v1/responses) and rejects wire_api = \"chat\". AnyRouter currently exposes /v1/chat/completions only.",
+      supported: true,
       windowsPath: "%USERPROFILE%\\.codex\\config.toml",
       unixPath: "~/.codex/config.toml",
-      snippet: `# Not supported yet: Codex CLI requires POST /v1/responses (wire_api = "responses").`,
-      steps: [
-        "Codex CLI is not supported yet because AnyRouter does not expose /v1/responses.",
-      ],
+      snippet: `model = ${JSON.stringify(effectiveModel)}
+model_provider = "anyrouter"
+
+[model_providers.anyrouter]
+name = "AnyRouter"
+base_url = "${baseUrl}"
+env_key = "ANYROUTER_API_KEY"
+wire_api = "responses"`,
+      steps: [m.guide_env(), m.guide_save({ file: "config.toml" }), m.guide_start({ tool: "Codex CLI" })],
     },
     claude: {
       id: "claude",
       name: "Claude Code",
-      supported: false,
-      unsupportedReason:
-        "Claude Code expects the Anthropic Messages API (POST /v1/messages via ANTHROPIC_BASE_URL). AnyRouter currently exposes OpenAI-compatible /v1/chat/completions only.",
+      supported: true,
       windowsPath: "%USERPROFILE%\\.claude\\settings.json",
       unixPath: "~/.claude/settings.json",
-      snippet: `// Not supported yet: Claude Code requires POST /v1/messages (Anthropic Messages API).`,
-      steps: [
-        "Claude Code is not supported yet because AnyRouter does not expose /v1/messages.",
-      ],
+      snippet: JSON.stringify({ env: { ANTHROPIC_BASE_URL: window.location.origin, ANTHROPIC_MODEL: effectiveModel } }, null, 2),
+      steps: [m.guide_anthropic_key(), m.guide_save({ file: "settings.json" }), m.guide_start({ tool: "Claude Code" })],
     },
   });
 
   let current = $derived(guides[activeTool]);
 
-  function copySnippet() {
-    void navigator.clipboard?.writeText(current.snippet).then(() => {
+  async function copySnippet() {
+    if (await copyText(current.snippet)) {
       copiedSnippet = true;
       onNotify(m.setup_copy_config_notice({ name: current.name }));
       setTimeout(() => { copiedSnippet = false; }, 2000);
-    }).catch(() => {});
+    } else onNotify(m.copy_failed());
   }
 
   const skillPath = "/skills/anyrouter-webfetch/SKILL.md";
@@ -317,12 +307,12 @@
 
   const agentPrompt = `Read ${skillUrl} and install it as a skill.`;
 
-  function copySkillText(text: string, label: string) {
-    void navigator.clipboard?.writeText(text).then(() => {
+  async function copySkillText(text: string, label: string) {
+    if (await copyText(text)) {
       copiedSkill = text === agentPrompt ? "prompt" : "install";
       onNotify(m.skills_copied_notice({ label }));
       setTimeout(() => { copiedSkill = ""; }, 2000);
-    }).catch(() => {});
+    } else onNotify(m.copy_failed());
   }
 
   function downloadSkill() {
@@ -339,7 +329,7 @@
   }
 </script>
 
-<PageHeader
+<PageBar
   title={m.setup_title()}
   description={m.setup_description({ baseUrl })}
   {...header}
@@ -358,7 +348,7 @@
       <KeyRound size={16} strokeWidth={1.5} aria-hidden="true" /> {m.setup_create_key()}
     </button>
   {/snippet}
-</PageHeader>
+</PageBar>
 
 <section class="workspace-section">
 
@@ -436,6 +426,9 @@
       {/if}
     </div>
 
+    <CopyChip label="Chat Completions" text="/v1/chat/completions" />
+    <CopyChip label="Responses" text="/v1/responses" />
+    <CopyChip label="Anthropic Messages" text="/v1/messages" />
     <div class="setup-paths">
       <div>
         <span class="muted">{m.setup_os_unix()}</span>
@@ -488,7 +481,7 @@
             role="tab"
             aria-selected={shellTab === "bash"}
             class={`preset-btn${shellTab === "bash" ? " active" : ""}`}
-            onclick={() => { shellTab = "bash"; }}
+            onclick={() => { shellTab = "bash"; copiedSkill = ""; }}
           >
             Bash
           </button>
@@ -497,12 +490,12 @@
             role="tab"
             aria-selected={shellTab === "powershell"}
             class={`preset-btn${shellTab === "powershell" ? " active" : ""}`}
-            onclick={() => { shellTab = "powershell"; }}
+            onclick={() => { shellTab = "powershell"; copiedSkill = ""; }}
           >
             PowerShell
           </button>
         </div>
-        <button type="button" class="button primary" onclick={() => copySkillText("install", m.skills_label_install())}>
+        <button type="button" class="button primary" onclick={() => copySkillText(installCommands[shellTab], m.skills_label_install())}>
           <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
           <span>{copiedSkill === "install" ? m.common_copied() : m.skills_copy_install()}</span>
         </button>

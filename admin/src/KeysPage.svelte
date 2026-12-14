@@ -4,7 +4,7 @@
   import { clearRevokedKeys, createKey, deleteKeyPermanently, remove, updateKeyScope } from "./api";
   import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
   import ScopePicker from "./ScopePicker.svelte";
   import { formatDate } from "./locale";
   import * as m from "./paraglide/messages.js";
@@ -167,7 +167,7 @@
   }
 </script>
 
-<PageHeader
+<PageBar
   title={m.keys_title()}
   description={m.keys_description()}
   {...header}
@@ -197,7 +197,7 @@
       <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.keys_create()}
     </button>
   {/snippet}
-</PageHeader>
+</PageBar>
 
 <section class="workspace-section">
 

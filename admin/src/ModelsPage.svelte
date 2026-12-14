@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Copy, Layers3 } from "lucide-svelte";
   import type { AdminConfig, ModelMetadata } from "../../src/admin/contracts";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
   import { providerLabels } from "./health";
   import * as m from "./paraglide/messages.js";
 
@@ -10,7 +10,7 @@
     header: HeaderProps;
     refreshing?: boolean;
     onRefresh: () => Promise<void>;
-    onCopyModel: (modelId: string) => void;
+    onCopyModel: (modelId: string) => Promise<boolean>;
     onRouteModel: (modelId: string) => void;
   }
 
@@ -22,11 +22,11 @@
   let capFilter = $state<"all" | "free" | "vision" | "tools" | "image" | "embedding">("all");
 
   const chips = [
-    { id: "all", label: "All" },
-    { id: "free", label: "Free" },
-    { id: "vision", label: "Vision" },
-    { id: "tools", label: "Tools" },
-    { id: "image", label: "Image" },
+    { id: "all", label: m.all_models() },
+    { id: "free", label: m.model_free() },
+    { id: "vision", label: m.models_cap_vision() },
+    { id: "tools", label: m.models_cap_tools() },
+    { id: "image", label: m.model_image() },
     { id: "embedding", label: "Embedding" },
   ] as const;
 
@@ -43,9 +43,8 @@
     }),
   );
 
-  function copy(id: string) {
-    copiedId = id;
-    onCopyModel(id);
+  async function copy(id: string) {
+    copiedId = await onCopyModel(id) ? id : "";
   }
 
   function servedBy(modelId: string): string[] {
@@ -69,8 +68,8 @@
 
   function metaSegments(meta: ModelMetadata): string[] {
     const segments: string[] = [];
-    if (meta.tier === "free") segments.push("Free");
-    else if (meta.tier === "paid") segments.push("Paid");
+    if (meta.tier === "free") segments.push(m.model_free());
+    else if (meta.tier === "paid") segments.push(m.model_paid());
     if (meta.kind && meta.kind !== "chat") segments.push(meta.kind);
     if (meta.contextLength !== undefined) segments.push(`${m.models_ctx()} ${formatContext(meta.contextLength)}`);
     if (meta.promptPricePerM !== undefined || meta.completionPricePerM !== undefined) {
@@ -80,13 +79,13 @@
     }
     if (meta.supportsTools) segments.push(m.models_cap_tools());
     if (meta.supportsVision) segments.push(m.models_cap_vision());
-    if (meta.supportsImageGen) segments.push("Image");
+    if (meta.supportsImageGen) segments.push(m.model_image());
     if (meta.supportsReasoning) segments.push(m.models_cap_reasoning());
     return segments;
   }
 </script>
 
-<PageHeader
+<PageBar
   title={m.models_title()}
   description={m.models_description()}
   {...header}
@@ -99,7 +98,7 @@
     {/if}
   {/snippet}
   {#snippet actions()}
-    <div class="model-filters" role="group" aria-label="Capability filters" style="display: flex; flex-wrap: wrap; gap: 6px;">
+    <div class="model-filters" role="group" aria-label={m.models_filter_aria()} style="display: flex; flex-wrap: wrap; gap: 6px;">
       {#each chips as chip (chip.id)}
         <button
           type="button"
@@ -110,6 +109,7 @@
         >{chip.label}</button>
       {/each}
     </div>
+    <button type="button" class="button quiet" disabled={refreshing} onclick={onRefresh}>{m.common_refresh()}</button>
     <input
       type="search"
       class="model-search"
@@ -118,7 +118,7 @@
       aria-label={m.models_filter_aria()}
     />
   {/snippet}
-</PageHeader>
+</PageBar>
 
 <section class="workspace-section">
 

@@ -22,7 +22,7 @@ export const providerLabels: Record<string, string> = {
   antigravity: "Antigravity",
 };
 
-export type ProviderHealth = "ok" | "warn" | "dead" | "off";
+export type ProviderHealth = "ok" | "warn" | "dead" | "off" | "idle";
 
 export function getProviderHealth(
   account: ProviderAccount,
@@ -35,15 +35,18 @@ export function getProviderHealth(
     const sec = Math.max(1, Math.ceil((account.cooldownUntilMs - Date.now()) / 1000));
     return { health: "dead", label: m.health_cooldown({ seconds: sec }) };
   }
+  const latestForProvider = recentLogs?.find((l) => l.accountId === account.id);
+  if (testResult?.checkedAt && latestForProvider && latestForProvider.createdAt * 1000 > testResult.checkedAt) testResult = undefined;
   if (testResult && !testResult.ok) return { health: "dead", label: m.health_error_status({ status: testResult.status }) };
   if (testResult && testResult.latencyMs >= 1500) return { health: "warn", label: m.health_slow({ latency: formatLatency(testResult.latencyMs) }) };
 
-  const latestForProvider = recentLogs?.find((l) => l.accountId !== undefined ? l.accountId === account.id : l.provider === account.provider);
+  if (testResult) return { health: "ok", label: m.health_healthy_latency({ latency: formatLatency(testResult.latencyMs) }) };
+  if (!latestForProvider) return { health: "idle", label: m.no_data() };
   if (latestForProvider && latestForProvider.httpStatus >= 500) {
     return { health: "dead", label: m.health_http_status({ status: latestForProvider.httpStatus }) };
   }
   if (latestForProvider && latestForProvider.latencyMs >= 3000) {
     return { health: "warn", label: m.health_slow({ latency: formatLatency(latestForProvider.latencyMs) }) };
   }
-  return { health: "ok", label: testResult ? m.health_healthy_latency({ latency: formatLatency(testResult.latencyMs) }) : m.health_healthy() };
+  return { health: "ok", label: m.health_healthy() };
 }

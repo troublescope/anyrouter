@@ -2,7 +2,7 @@
   import { TOKEN_SAVER_LIMITS, type AdminConfig, type TokenSaverSettings } from "../../src/admin/contracts";
   import { saveTokenSaverSettings } from "./api";
   import * as m from "./paraglide/messages.js";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
 
   interface Props {
     config: AdminConfig;
@@ -48,7 +48,7 @@
   }
 </script>
 
-<PageHeader
+<PageBar
   title={m.token_saver_title()}
   description={m.token_saver_description()}
   {...header}
@@ -58,9 +58,7 @@
   <form class="skill-card" method="post" onsubmit={saveSettings}
     oninput={() => { settingsSaved = false; settingsError = ""; }}>
     <div class="skill-card-head">
-      <div>
-        <h3>{m.token_saver_enabled()}</h3>
-      </div>
+      <span class="muted">{m.dashboard_tokens_saved()} · {config.usageSummary.savedTokensTotal}</span>
       <label class="token-saver-switch" for="token-saver-enabled">
         <input id="token-saver-enabled" name="enabled" type="checkbox" role="switch" {...{ switch: true }}
           checked={config.tokenSaver.enabled} disabled={savingSettings} />

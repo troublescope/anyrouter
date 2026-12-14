@@ -28,6 +28,10 @@
   let query = $state("");
   let selectedIndex = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
+  function openPalette(node: HTMLDialogElement) {
+    node.showModal();
+    return { destroy: () => node.close() };
+  }
 
   $effect(() => {
     if (open) {
@@ -105,10 +109,7 @@
   });
 
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-    } else if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown") {
       event.preventDefault();
       selectedIndex = filtered.length ? (selectedIndex + 1) % filtered.length : 0;
     } else if (event.key === "ArrowUp") {
@@ -126,24 +127,21 @@
 </script>
 
 {#if open}
-  <div
-    class="cmd-backdrop"
-    role="presentation"
-    onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}
-  >
-    <div class="cmd-dialog" role="dialog" aria-modal="true" aria-label={m.command_palette_aria()}>
+    <dialog class="cmd-dialog" aria-label={m.command_palette_aria()} onclose={onClose} closedby="any"
+      use:openPalette>
       <div class="cmd-input-row">
         <Search size={16} strokeWidth={1.5} class="muted" aria-hidden="true" />
         <input
           bind:this={inputEl}
           bind:value={query}
           type="text"
+          aria-label={m.command_palette_placeholder()}
           placeholder={m.command_palette_placeholder()}
           onkeydown={onKeyDown}
         />
-        <span class="keycap">Esc</span>
+        <button class="keycap" type="button" aria-label={m.common_close_dialog()} onclick={onClose}>Esc</button>
       </div>
-      <div class="cmd-list" role="listbox">
+      <div class="cmd-list">
         {#if filtered.length === 0}
           <div class="cmd-empty">{m.command_palette_empty()}</div>
         {:else}
@@ -153,8 +151,7 @@
             {/if}
             <button
               type="button"
-              role="option"
-              aria-selected={idx === selectedIndex}
+              aria-current={idx === selectedIndex ? "true" : undefined}
               class={`cmd-item${idx === selectedIndex ? " selected" : ""}`}
               onclick={() => { item.action(); onClose(); }}
               onmouseenter={() => { selectedIndex = idx; }}
@@ -182,6 +179,5 @@
           {/each}
         {/if}
       </div>
-    </div>
-  </div>
+    </dialog>
 {/if}

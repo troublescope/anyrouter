@@ -1,6 +1,7 @@
 <script lang="ts">
   import Logo from "./Logo.svelte";
   import { onDestroy, onMount } from "svelte";
+  import { copyText } from "./clipboard";
   import {
     Activity,
     Contrast,
@@ -22,10 +23,12 @@
   import CommandPalette, { type PageId } from "./CommandPalette.svelte";
   import CombosPage from "./CombosPage.svelte";
   import Dashboard from "./Dashboard.svelte";
+  import Drawer from "./Drawer.svelte";
+  import Skeleton from "./Skeleton.svelte";
   import KeysPage from "./KeysPage.svelte";
   import TokenSaverPage from "./TokenSaverPage.svelte";
   import ModelsPage from "./ModelsPage.svelte";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
   import ProvidersPage from "./ProvidersPage.svelte";
   import WebFetchPage from "./WebFetchPage.svelte";
   import { currentLocale } from "./locale";
@@ -37,7 +40,7 @@
 
   const initialCache = readAdminCache();
   let config = $state<AdminConfig | null>(initialCache ? hydrateConfigFromCache(initialCache) : null);
-  let loading = $state(config === null);
+  let loading = $state(!initialCache);
   let loadError = $state("");
   let notice = $state("");
   let activePage = $state<PageId>("dashboard");
@@ -49,9 +52,10 @@
   let testResults = $state<Record<string, AccountTestResult>>({});
   let locale = $state(currentLocale());
 
-  let lastRequestId: string | null = null;
+  let request: AbortController | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   function showNotice(text: string) {
     notice = text;
@@ -60,48 +64,41 @@
   }
 
 
-  async function reload(silent = false, options?: { refresh?: boolean }) {
+  async function reload(silent = false, options?: { refresh?: boolean }, attempt = -1) {
+    clearTimeout(retryTimer);
+    if (silent && request) return false;
+    request?.abort();
+    const controller = request = new AbortController();
     if (!silent) refreshing = true;
     if (config === null) loading = true;
     loadError = "";
     try {
-      const next = await loadConfig(undefined, options);
-      lastRequestId = next.recentLogs[0]?.requestId ?? null;
+      const next = await loadConfig(controller.signal, options);
+      if (controller.signal.aborted) return false;
       config = next;
       writeAdminCache(next);
+      return true;
     } catch (error) {
+      if (controller.signal.aborted) return false;
       loadError = error instanceof Error ? error.message : m.common_load_failed();
-    } finally {
-      refreshing = false;
-      if (config === null && !loadError) loading = true;
-      else if (config !== null) loading = false;
-      else loading = false;
-    }
-  }
-
-  function delay(ms: number) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  async function loadWithRetry() {
-    const backoffs = [1000, 2000, 4000];
-    for (let attempt = 0; ; attempt++) {
-      loading = config === null;
-      try {
-        await reload();
-        if (config !== null) { loading = false; return; }
-        if (!loadError) { loading = false; return; }
-        throw new Error(loadError);
-      } catch (error) {
-        if (attempt >= backoffs.length) { loading = false; return; }
-        let wait = backoffs[attempt] ?? 1000;
-        if (error instanceof ApiError && error.retryAfterMs > 0) wait = Math.max(wait, error.retryAfterMs);
-        await delay(wait);
+      if (!config && attempt >= 0 && attempt < 3) {
+        const wait = Math.max(1000 * 2 ** attempt, error instanceof ApiError ? error.retryAfterMs : 0);
+        retryTimer = setTimeout(() => void reload(false, undefined, attempt + 1), wait);
       }
+      return false;
+    } finally {
+      if (request === controller) { request = undefined; refreshing = false; loading = false; }
     }
+  }
+
+  function loadWithRetry() {
+    return reload(false, undefined, 0);
   }
 
   function handleLogout() {
+    clearTimeout(retryTimer);
+    drawerOpen = false;
+    request?.abort();
     clearAdminCache();
     liveEnabled = false;
     config = null;
@@ -122,24 +119,22 @@
   function handleKeyDown(event: KeyboardEvent) {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
       event.preventDefault();
-      cmdOpen = !cmdOpen;
-    } else if (event.key === "Escape") {
-      drawerOpen = false;
+      if (!document.querySelector("dialog[open]") || cmdOpen) cmdOpen = !cmdOpen;
     }
   }
 
-  function copyModel(modelId: string) {
-    void navigator.clipboard?.writeText(modelId).then(() => {
-      showNotice(m.common_copied_model({ modelId }));
-    }).catch(() => {});
+  async function copyModel(modelId: string) {
+    const copied = await copyText(modelId);
+    showNotice(copied ? m.common_copied_model({ modelId }) : m.copy_failed());
+    return copied;
   }
 
   $effect(() => {
     clearInterval(pollTimer);
-    if (liveEnabled) {
+    if (config && liveEnabled && activePage === "dashboard") {
       pollTimer = setInterval(() => {
         if (!document.hidden) void reload(true);
-      }, 5000);
+      }, 15000);
     }
     return () => clearInterval(pollTimer);
   });
@@ -150,6 +145,8 @@
   });
 
   onDestroy(() => {
+    clearTimeout(retryTimer);
+    request?.abort();
     window.removeEventListener("keydown", handleKeyDown);
     clearInterval(pollTimer);
     clearTimeout(noticeTimer);
@@ -185,11 +182,7 @@
 <svelte:head><meta name="theme-color" content={theme === "dark" ? "#0e0f11" : "#fafafa"}/></svelte:head>
 <div class="shell">
   <a class="skip-link" href="#content">{m.common_skip_to_content()}</a>
-  {#if drawerOpen}
-    <button type="button" class="drawer-backdrop" aria-label={m.common_close_dialog()} onclick={() => { drawerOpen = false; }}></button>
-  {/if}
-
-  <aside class={drawerOpen ? "rail nav-open" : "rail"}>
+  <aside class="rail">
     <div class="rail-top">
       <Logo/>
       <span class="brand-tag">v1</span>
@@ -211,6 +204,7 @@
       <span class="keycap">Ctrl K</span>
     </button>
 
+    {#snippet navigation()}
     <nav aria-label={m.common_nav_label()}>
       {#each navSections as section (section.labelKey)}
         <div class="nav-section">
@@ -234,7 +228,7 @@
     </nav>
 
     <div class="rail-footer-group">
-      <div class="lang-switch" role="group" aria-label={locale === "id" ? "Bahasa" : "Language"}>
+      <div class="lang-switch" role="group" aria-label={m.language_label()}>
         <button type="button" aria-pressed={locale === "en"} onclick={() => setLocale("en")}>EN</button>
         <span class="lang-switch-sep" aria-hidden="true">|</span>
         <button type="button" aria-pressed={locale === "id"} onclick={() => setLocale("id")}>ID</button>
@@ -253,11 +247,14 @@
         <span class="mono">/v1</span>
       </div>
     </div>
+    {/snippet}
+    <div class="desktop-nav">{@render navigation()}</div>
+    {#if drawerOpen}<Drawer onClose={() => { drawerOpen = false; }}>{@render navigation()}</Drawer>{/if}
   </aside>
 
   <main class="content" id="content" tabindex="-1">
     {#if !config}
-      <PageHeader
+      <PageBar
         title={m.dashboard_title()}
         description={m.dashboard_description()}
         {...headerProps}
@@ -269,7 +266,7 @@
         </div>
       {:else}
         <div class="loading" aria-busy="true">
-          <div class="skeleton-row" aria-hidden="true"><span class="skeleton skeleton-card"></span><span class="skeleton skeleton-card"></span><span class="skeleton skeleton-card"></span><span class="skeleton skeleton-card"></span></div>
+          <Skeleton />
           <p>{m.common_loading_config()}</p>
         </div>
       {/if}
@@ -281,7 +278,7 @@
         </div>
       {/if}
       {#if activePage === "dashboard"}
-        <Dashboard {config} {testResults} header={headerProps}
+        <Dashboard {config} header={headerProps}
           onNavigate={(page) => { activePage = page; }} />
       {:else if activePage === "tokensaver"}
         <TokenSaverPage {config} header={headerProps}
@@ -292,8 +289,8 @@
           {testResults}
           header={headerProps}
           refreshingModels={refreshing}
-          onRefreshModels={async () => { await reload(false, { refresh: true }); showNotice(m.providers_models_refreshed()); }}
-          onTestResult={(accountId, result) => { testResults = { ...testResults, [accountId]: result }; }}
+          onRefreshModels={async () => { if (await reload(false, { refresh: true })) showNotice(m.providers_models_refreshed()); }}
+          onTestResult={(accountId, result) => { testResults = { ...testResults, [accountId]: { ...result, checkedAt: Date.now() } }; }}
           onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }}
         />
       {:else if activePage === "models"}
@@ -301,12 +298,12 @@
           {config}
           header={headerProps}
           refreshing={refreshing}
-          onRefresh={async () => { await reload(false, { refresh: true }); showNotice(m.models_catalog_refreshed()); }}
+          onRefresh={async () => { if (await reload(false, { refresh: true })) showNotice(m.models_catalog_refreshed()); }}
           onCopyModel={copyModel}
           onRouteModel={(modelId) => { routeToModel = modelId; activePage = "combos"; }}
         />
       {:else if activePage === "combos"}
-        <CombosPage {config} {testResults} header={headerProps} routeModel={routeToModel} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        <CombosPage {config} {testResults} header={headerProps} onAgents={() => activePage = "setup"} routeModel={routeToModel} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "keys"}
         <KeysPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "webfetch"}

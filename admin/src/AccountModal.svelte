@@ -337,7 +337,7 @@
                   type="button"
                   class="button quiet"
                   onclick={() => {
-                    void navigator.clipboard?.writeText(device!.confirmCode).then(() => { copiedCode = true; });
+                    if (device?.flow === "connect") void navigator.clipboard?.writeText(device.confirmCode).then(() => { copiedCode = true; });
                   }}
                 >
                   <Copy size={16} strokeWidth={1.5} aria-hidden="true" />
@@ -360,7 +360,7 @@
                   type="button"
                   class="button quiet"
                   onclick={() => {
-                    void navigator.clipboard?.writeText(device!.userCode).then(() => { copiedCode = true; });
+                    if (device?.flow === "device") void navigator.clipboard?.writeText(device.userCode).then(() => { copiedCode = true; });
                   }}
                 >
                   <Copy size={16} strokeWidth={1.5} aria-hidden="true" />

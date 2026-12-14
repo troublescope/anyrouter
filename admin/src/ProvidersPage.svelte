@@ -5,8 +5,10 @@
   import AccountModal from "./AccountModal.svelte";
   import ProviderModelsModal from "./ProviderModelsModal.svelte";
   import Modal from "./Modal.svelte";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
   import { getProviderHealth, providerLabels } from "./health";
+  import StatusDot from "./StatusDot.svelte";
+  import StatusBadge from "./StatusBadge.svelte";
   import { formatLatency, formatNumber } from "./locale";
   import * as m from "./paraglide/messages.js";
 
@@ -46,6 +48,7 @@
     try {
       const result = await testAccount(accountId);
       onTestResult(accountId, result);
+      if (!testingAll && config.accounts.find(account => account.id === accountId)?.custom) await onReload();
     } catch (err) {
       onTestResult(accountId, {
         ok: false,
@@ -66,6 +69,7 @@
       for (const account of config.accounts) {
         await runTest(account.id);
       }
+      if (config.accounts.some(account => account.custom)) await onReload();
     } finally {
       testingAll = false;
     }
@@ -92,7 +96,7 @@
   }
 </script>
 
-<PageHeader
+<PageBar
   title={m.providers_title()}
   description={m.providers_description()}
   {...header}
@@ -109,7 +113,7 @@
       <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.providers_add_provider()}
     </button>
   {/snippet}
-</PageHeader>
+</PageBar>
 
 <section class="workspace-section">
 
@@ -121,8 +125,9 @@
         {@const isCooling = Boolean(account.cooldownUntilMs && account.cooldownUntilMs > Date.now())}
         <li class="row">
           <div class="row-content">
-            <h3>{account.label}</h3>
-            <p class="mono" aria-live="polite">
+            <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><StatusDot {...status}/>{account.label} {#if account.custom?.upstreamApiType === "responses"}<span class="badge">Responses</span>{/if}</h3>
+            <p aria-live="polite">
+              {#if status.health === "off"}{status.label} · {/if}
               {providerLabels[account.provider] ?? account.provider}
               <span class="meta-divider"></span>
               {credentialLabel[account.credentialSource]}
@@ -133,9 +138,12 @@
               {#if probe}
                 <span class="meta-divider"></span>
                 {m.providers_probe_http({ status: formatNumber(probe.status), latency: formatNumber(probe.latencyMs) })}
-                {probe.ok ? (account.custom ? m.providers_probe_connected() : m.providers_probe_models({ count: probe.modelCount })) : (probe.error ? m.providers_probe_error({ error: probe.error }) : "")}
+                {probe.ok ? (account.custom ? m.providers_probe_connected() : m.providers_probe_models({ count: probe.modelCount })) : m.providers_test_failed()}
               {/if}
             </p>
+            {#if probe?.error}
+              <details><summary>{(/responses api|\/v1\/responses/i).test(probe.error) ? m.endpoint_disabled() : m.providers_probe_error({ error: String(probe.status) })}</summary>{probe.error}</details>
+            {/if}
             {#if probe?.details?.requestBodies.length}
               <details class="probe-details">
                 <summary>{probe.details.requestBodies.length === 1 ? m.providers_request_body_one() : m.providers_request_bodies_other()}</summary>
@@ -143,9 +151,7 @@
               </details>
             {/if}
           </div>
-          <span class={`badge ${status.health === "ok" ? "active" : status.health === "dead" ? "warn" : ""}`}>
-            {status.label}
-          </span>
+          <div><StatusBadge {...status} cooling={isCooling}/></div>
           <div class="row-actions">
             <button type="button" class="button" disabled={testingId === account.id} onclick={() => void runTest(account.id)}>
               {testingId === account.id ? m.providers_testing() : m.providers_test_connection()}

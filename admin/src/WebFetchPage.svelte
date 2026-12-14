@@ -4,7 +4,9 @@
   import { addFirecrawlKey, clearFirecrawlKey, deleteFirecrawlKey } from "./api";
   import * as m from "./paraglide/messages.js";
   import Modal from "./Modal.svelte";
-  import PageHeader, { type HeaderProps } from "./PageHeader.svelte";
+  import ConfirmDialog from "./ConfirmDialog.svelte";
+  import OverflowMenu from "./OverflowMenu.svelte";
+  import PageBar, { type HeaderProps } from "./PageBar.svelte";
 
   interface Props {
     config: AdminConfig;
@@ -15,6 +17,7 @@
   let { config, header, onReload }: Props = $props();
 
   let open = $state(false);
+  let removing = $state<{ id: string; label: string } | null>(null);
   let label = $state("");
   let apiKey = $state("");
   let busy = $state(false);
@@ -50,6 +53,7 @@
     error = "";
     try {
       await deleteFirecrawlKey(id);
+      removing = null;
       await onReload(m.webfetch_removed_notice({ label: keyLabel }));
     } catch (err) {
       error = err instanceof Error ? err.message : m.webfetch_remove_failed();
@@ -66,6 +70,7 @@
     error = "";
     try {
       await clearFirecrawlKey();
+      clearOpen = false;
       await onReload(m.webfetch_cleared_notice());
     } catch (err) {
       error = err instanceof Error ? err.message : m.webfetch_clear_failed();
@@ -75,16 +80,14 @@
   }
 </script>
 
-<PageHeader
+<PageBar
   title={m.webfetch_title()}
   description={m.webfetch_description()}
   {...header}
 >
   {#snippet actions()}
     {#if firecrawlKeys.some((k) => k.source === "encrypted")}
-      <button type="button" class="button quiet-danger" disabled={busy} onclick={() => { error = ""; clearOpen = true; }}>
-        {m.webfetch_clear_stored()}
-      </button>
+      <OverflowMenu label={m.webfetch_clear_stored()} action={() => { error = ""; clearOpen = true; }} />
     {/if}
     <button
       type="button"
@@ -99,7 +102,7 @@
       <Plus size={16} strokeWidth={1.5} aria-hidden="true" /> {m.webfetch_add_key()}
     </button>
   {/snippet}
-</PageHeader>
+</PageBar>
 
 <section class="workspace-section">
 
@@ -123,7 +126,7 @@
                 class="button quiet-danger"
                 disabled={busy}
                 aria-label={m.webfetch_remove_aria({ label: item.label })}
-                onclick={() => void handleRemoveOne(item.id, item.label)}
+                onclick={() => { error = ""; removing = item; }}
               >
                 <Trash2 size={16} strokeWidth={1.5} aria-hidden="true" /> {m.webfetch_remove()}
               </button>
@@ -173,18 +176,15 @@
 {/if}
 
 {#if clearOpen}
-  <Modal
+  <ConfirmDialog
     title={m.webfetch_clear_stored()}
-    description={m.webfetch_clear_confirm_desc({ count: firecrawlKeys.length })}
+    description={m.webfetch_clear_confirm_desc({ count: firecrawlKeys.filter(k => k.source === "encrypted").length })}
     {busy}
     {error}
     onClose={() => { clearOpen = false; }}
-  >
-    <div class="form-actions">
-      <button type="button" class="button quiet" disabled={busy} onclick={() => { clearOpen = false; }}>{m.common_cancel()}</button>
-      <button type="button" class="button danger" disabled={busy} onclick={() => { clearOpen = false; void handleClearAll(); }}>
-        {busy ? m.common_saving() : m.webfetch_clear_stored()}
-      </button>
-    </div>
-  </Modal>
+    onConfirm={handleClearAll} />
+{:else if removing}
+  {@const target = removing}
+  <ConfirmDialog title={m.webfetch_remove()} description={m.webfetch_remove_aria({ label: target.label })}
+    {busy} {error} onClose={() => { removing = null; }} onConfirm={() => handleRemoveOne(target.id, target.label)} />
 {/if}
