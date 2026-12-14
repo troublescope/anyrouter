@@ -343,7 +343,7 @@
           onRouteModel={(modelId) => { routeToModel = modelId; activePage = "combos"; }}
         />
       {:else if activePage === "combos"}
-        <CombosPage {config} {testResults} header={headerProps} onAgents={() => activePage = "setup"} routeModel={routeToModel} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        <CombosPage {config} {testResults} header={headerProps} routeModel={routeToModel} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "keys"}
         <KeysPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
       {:else if activePage === "webfetch"}

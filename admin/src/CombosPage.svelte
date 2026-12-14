@@ -5,11 +5,9 @@
   import ComboModal from "./ComboModal.svelte";
   import Modal from "./Modal.svelte";
   import PageBar, { type HeaderProps } from "./PageBar.svelte";
-  import Traffic from "./Traffic.svelte";
   import * as m from "./paraglide/messages.js";
 
   interface Props {
-    onAgents: () => void;
     config: AdminConfig;
     testResults: Record<string, AccountTestResult>;
     header: HeaderProps;
@@ -18,7 +16,7 @@
     onReload: (notice?: string) => Promise<void>;
   }
 
-  let { config, testResults, header, routeModel = "", onReload, onAgents }: Props = $props();
+  let { config, testResults, header, routeModel = "", onReload }: Props = $props();
 
   type Panel =
     | { type: "add" }
@@ -101,8 +99,6 @@
 
 <section class="workspace-section">
   {#if reorderError}<p class="form-error" role="alert">{reorderError}</p>{/if}
-
-  <Traffic {config} {onAgents} />
 
   {#if config.combos.length > 0}
     <ul class="rows">
