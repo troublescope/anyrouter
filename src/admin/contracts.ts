@@ -18,6 +18,7 @@ export interface CustomProviderModel {
   supports_tools?: boolean;
   supports_vision?: boolean;
   supports_reasoning?: boolean;
+  reasoning_efforts?: string[];
 }
 
 export interface CustomProviderSettings {
@@ -163,6 +164,8 @@ export interface ModelMetadata {
   supportsTools?: boolean;
   supportsVision?: boolean;
   supportsReasoning?: boolean;
+  reasoningEfforts?: string[];
+  reasoningInferred?: boolean;
   /** Image generation (upstream output_modalities or static table). */
   supportsImageGen?: boolean;
   /** Client-facing class for /v1/models filters and dashboard badges. */

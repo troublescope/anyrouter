@@ -85,6 +85,8 @@ function mapUsage(raw: unknown) {
   return {
     prompt_tokens: prompt,
     completion_tokens: completion,
+    ...(isRecord(raw.output_tokens_details) && typeof raw.output_tokens_details.reasoning_tokens === 'number'
+      ? { completion_tokens_details: { reasoning_tokens: raw.output_tokens_details.reasoning_tokens } } : {}),
     total_tokens: total,
     ...(typeof raw.cost === "number" ? { cost: raw.cost } : {}),
     ...(cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {}),

@@ -81,6 +81,7 @@ export interface ModelListEntry extends ListedModel {
   };
   top_provider?: { context_length?: number; max_completion_tokens?: number; is_moderated: boolean };
   supported_parameters?: string[];
+  reasoning?: { levels: string[]; inferred?: boolean };
   capabilities?: Partial<Record<"tools" | "vision" | "reasoning" | "image_gen", boolean>>;
   /** "free" | "paid" classification; omitted when unknown. */
   tier?: "free" | "paid";
@@ -133,6 +134,10 @@ export function toModelOutput(base: ListedModel, meta?: ModelMetadata): ModelLis
       ...(meta.supportsReasoning ? ["reasoning"] : []),
     ];
   }
+  if (meta?.supportsReasoning !== false && meta?.reasoningEfforts) {
+    out.reasoning = { levels: meta.reasoningEfforts, ...(meta.reasoningInferred ? { inferred: true } : {}) };
+    if (meta.reasoningEfforts.length) out.supported_parameters = [...new Set([...(out.supported_parameters ?? []), 'reasoning_effort'])];
+  }
   return out;
 }
 
@@ -149,6 +154,7 @@ export async function listModels(env: Env, routerHop?: RouterHop, scope?: string
   // targets that know it, supported_parameters intersected only while
   // every known-metadata target publishes a list.
   const mergedById = new Map<string, ModelMetadata>();
+  const incompleteParams = new Set<string>();
   const mergeInto = (id: string, meta?: ModelMetadata) => {
     if (!meta) return;
     let acc = mergedById.get(id);
@@ -166,7 +172,12 @@ export async function listModels(env: Env, routerHop?: RouterHop, scope?: string
     acc.supportsTools = and(acc.supportsTools, meta.supportsTools);
     acc.supportsVision = and(acc.supportsVision, meta.supportsVision);
     acc.supportsReasoning = and(acc.supportsReasoning, meta.supportsReasoning);
-    if (meta.supportedParameters?.length) {
+    if (meta.reasoningEfforts) {
+      acc.reasoningEfforts = acc.reasoningEfforts === undefined ? [...meta.reasoningEfforts]
+        : acc.reasoningEfforts.filter(level => meta.reasoningEfforts!.includes(level));
+      if (meta.reasoningInferred) acc.reasoningInferred = true;
+    }
+    if (!incompleteParams.has(id) && meta.supportedParameters?.length) {
       acc.supportedParameters = acc.supportedParameters === undefined
         ? [...meta.supportedParameters]
         : acc.supportedParameters.filter((p) => meta.supportedParameters!.includes(p));
@@ -174,6 +185,7 @@ export async function listModels(env: Env, routerHop?: RouterHop, scope?: string
       // A target with metadata but no published list voids the raw list;
       // toModelOutput then synthesizes parameters from merged capabilities.
       acc.supportedParameters = undefined;
+      incompleteParams.add(id);
     }
   };
   const byId = new Map<string, ListedModel>();
@@ -184,8 +196,10 @@ export async function listModels(env: Env, routerHop?: RouterHop, scope?: string
   }
   const combos = [...byId.values()].map((m) => toModelOutput(m, mergedById.get(m.id)));
   const comboIds = new Set(byId.keys());
+  const autoLevels = [...new Set(discovered.flatMap(({ id }) => modelMetadata[id]?.reasoningEfforts ?? []))];
   const autoEntry = !comboIds.has("auto") && discovered.length
-    ? [toModelOutput({ id: "auto", object: "model", created: Math.floor(Date.now() / 1000), owned_by: "anyrouter" })]
+    ? [toModelOutput({ id: "auto", object: "model", created: Math.floor(Date.now() / 1000), owned_by: "anyrouter" },
+      autoLevels.length ? { supportsReasoning: true, reasoningEfforts: autoLevels, reasoningInferred: true } : undefined)]
     : [];
   if (autoEntry.length) comboIds.add("auto");
   return [

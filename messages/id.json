@@ -262,6 +262,7 @@
   "custom_provider_auth_bearer": "Token Bearer",
   "custom_provider_auth_x_api_key": "Header x-api-key",
   "custom_provider_cap_reasoning": "Reasoning",
+  "custom_provider_efforts": "Level reasoning (pisahkan dengan koma, kosongkan untuk otomatis)",
   "custom_provider_cap_tools": "Tools",
   "custom_provider_cap_vision": "Vision",
   "custom_provider_context": "Panjang context (token)",

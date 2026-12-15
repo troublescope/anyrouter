@@ -297,18 +297,23 @@ export const anthropic: ProviderAdapter = {
       url: "https://api.anthropic.com/v1/messages",
       headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", ...(nativeMessages.beta ? { "anthropic-beta": nativeMessages.beta } : {}) },
       body: { ...nativeMessages.body, model: upstreamModel, max_tokens: maxTokens ?? nativeMessages.body.max_tokens,
+        output_config: supportsReasoning === false ? undefined : nativeMessages.body.output_config,
         thinking: supportsReasoning === false ? undefined : nativeMessages.body.thinking },
     };
     if (input.temperature != null && input.temperature > 1) throw new UpstreamError(400);
     const conversation = convertMessages(input);
+    const effort = supportsReasoning === false ? undefined : input.reasoning_effort;
+    const adaptive = effort && effort !== 'none' && effort !== 'default';
     const stop = typeof input.stop === "string" ? [input.stop] : input.stop ?? undefined;
     return {
       url: "https://api.anthropic.com/v1/messages",
       headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
       body: {
         model: upstreamModel, ...conversation, ...convertTools(input), stream: input.stream ?? false,
+        ...(adaptive ? { thinking: { type: 'adaptive' }, output_config: { effort } }
+          : effort === 'none' ? { thinking: { type: 'disabled' } } : {}),
         max_tokens: maxTokens ?? Math.min(1024, maxOutputTokens ?? Infinity),
-        temperature: input.temperature ?? undefined, top_p: input.top_p ?? undefined, stop_sequences: stop,
+        temperature: adaptive ? undefined : input.temperature ?? undefined, top_p: adaptive ? undefined : input.top_p ?? undefined, stop_sequences: stop,
       },
     };
   },

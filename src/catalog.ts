@@ -1,4 +1,5 @@
 import { counted } from './operations';
+import { acceptsEffort } from './reasoning';
 import { isCustomProviderType, type ModelMetadata } from "./admin/contracts";
 import { routedProviderHeaders, type RouterHop } from "./api/hop";
 import { decryptCredential } from "./credentials";
@@ -36,7 +37,7 @@ const CATALOG_FRESH_TTL_MS = 60 * 60 * 1000; // 1 hour fresh cache
 const CATALOG_KV_TTL_SECONDS = 7 * 24 * 60 * 60; // Keep stale fallback in KV for 7 days
 const ROUTING_METADATA_TTL_MS = 30_000;
 const ROUTING_METADATA_CACHE_SIZE = 512;
-const catalogKey = (provider: string, accountId: string) => `catalog:v2:${provider}:${accountId}`;
+const catalogKey = (provider: string, accountId: string) => `catalog:v3:${provider}:${accountId}`;
 const routingMetadata = new WeakMap<KVNamespace, Map<string, { value: RouteTarget["metadata"]; at: number }>>();
 
 type CatalogMetadata = Record<string, ModelMetadata>;
@@ -119,7 +120,15 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
     const inputMods = Array.isArray(arch?.input_modalities) ? arch.input_modalities : undefined;
     const supportsVision = capability(entry.supports_vision) ?? capability(capabilities?.image_input ?? capabilities?.vision) ?? inputMods?.includes("image");
     const reasoningParam = supportedParams?.some((param) => param === "reasoning" || param === "include_reasoning" || param === "reasoning_effort");
-    const supportsReasoning = capability(entry.supports_reasoning) ?? capability(capabilities?.thinking ?? capabilities?.reasoning) ?? (reasoningParam || undefined);
+    const controls = [entry.reasoning, capabilities?.reasoning, capabilities?.thinking].filter(isRecord);
+    const rawLevels = [entry.reasoning_efforts, entry.reasoning_levels, entry.reasoning_effort,
+      ...controls.flatMap(control => [control.levels, control.effort, control.efforts])].find(Array.isArray);
+    const levels = new Set(rawLevels?.filter((level): level is string => typeof level === 'string' &&
+      /^[a-z][a-z0-9_-]{0,31}$/.test(level) && level !== 'default').slice(0, 16));
+    if (controls.some(control => control.toggle === true)) levels.add('none');
+    const supportsReasoning = capability(entry.supports_reasoning) ?? capability(capabilities?.reasoning) ?? capability(capabilities?.thinking)
+      ?? capability(entry.reasoning) ?? (levels.size > 0 || reasoningParam || undefined);
+    const reasoningEfforts = supportsReasoning !== false && (rawLevels || levels.size) ? [...levels].slice(0, 16) : undefined;
     const name = typeof entry.name === "string" && entry.name ? entry.name : undefined;
     const description = typeof entry.description === "string" && entry.description ? entry.description : undefined;
     const topProvider = isRecord(entry.top_provider) ? entry.top_provider : undefined;
@@ -133,7 +142,7 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
       completionPricePerM !== undefined ||
       supportsTools !== undefined ||
       supportsVision !== undefined ||
-      supportsReasoning !== undefined ||
+      supportsReasoning !== undefined || reasoningEfforts !== undefined ||
       name !== undefined ||
       description !== undefined ||
       maxCompletion !== undefined ||
@@ -148,6 +157,7 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
         ...(supportsTools !== undefined ? { supportsTools } : {}),
         ...(supportsVision !== undefined ? { supportsVision } : {}),
         ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
+        ...(reasoningEfforts ? { reasoningEfforts } : {}),
         ...(name !== undefined ? { name } : {}),
         ...(description !== undefined ? { description } : {}),
         ...(maxCompletion !== undefined ? { maxCompletionTokens: maxCompletion } : {}),
@@ -308,7 +318,7 @@ export async function discoverPrefixedModelsWithMeta(
       const settings = defaultFilterSettings(env);
       const meta: CatalogMetadata = Object.create(null);
       for (const model of models) {
-        const enriched = classifyOffering(`${row.provider}/${model.alias ?? model.id}`, row.provider, customModelMetadata(model), settings);
+        const enriched = classifyOffering(`${row.provider}/${model.alias ?? model.id}`, row.provider, customModelMetadata(model), settings, model.id);
         if (enriched) meta[model.alias ?? model.id] = meta[model.id] = enriched;
       }
       accountMetadata.set(row.account_id, meta);
@@ -447,7 +457,7 @@ function pickAutoModelForAccount(provider: ProviderName, ids: string[]): string 
  * Resolves either the virtual `"auto"` combo (one top model per enabled account)
  * or an unprefixed model name matched across all enabled accounts' catalogs.
  */
-export async function findAutoTargets(env: Env, model: string, routerHop?: RouterHop): Promise<RouteTarget[] | null> {
+export async function findAutoTargets(env: Env, model: string, routerHop?: RouterHop, effort?: string | null): Promise<RouteTarget[] | null> {
   const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
@@ -462,7 +472,8 @@ export async function findAutoTargets(env: Env, model: string, routerHop?: Route
     if (isCustomProviderType(row.provider)) {
       const config = readCustomProvider(row.custom_config);
       if (!row.iv || !row.ciphertext || !config?.models?.length) return;
-      const matched = model === "auto" ? pickAutoModelForAccount(row.provider, config.models.map(({ id }) => id)) : model;
+      const matched = model === "auto" ? pickAutoModelForAccount(row.provider, config.models.filter(item =>
+        acceptsEffort(customModelMetadata(item), effort) && !/^gpt-image-/i.test(item.id)).map(({ id }) => id)) : model;
       const entry = matched && (findCustomModel(config, matched)
         ?? config.models.find(({ id, alias }) => (alias ?? id).endsWith(`/${matched}`)));
       if (entry) targets.push(accountTarget(row, entry.id, customModelMetadata(entry)));
@@ -481,7 +492,7 @@ export async function findAutoTargets(env: Env, model: string, routerHop?: Route
     if (!ids.length) return;
 
     const matched = model === "auto"
-      ? pickAutoModelForAccount(row.provider, ids)
+      ? pickAutoModelForAccount(row.provider, ids.filter(id => (!meta[id]?.kind || meta[id]?.kind === 'chat') && acceptsEffort(meta[id], effort)))
       : ids.find((id) => id === model) ?? ids.find((id) => id.endsWith(`/${model}`));
     if (!matched) return;
 

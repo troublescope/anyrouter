@@ -15,6 +15,7 @@ import { proxyLabel, readProxyConfig, type ProxyConfig } from "./net/proxy-confi
 import { resolveTargetProxy } from "./net/target-proxy";
 import { cloudflareSocketDial } from "./net/socket-dial";
 import { adapters } from "./providers";
+import { acceptsEffort } from './reasoning';
 import { customProviderAdapter, decryptCustomHeaders, readCustomProvider } from "./providers/custom";
 import { executeProvider } from "./providers/execute";
 import { INCOMPLETE_FRAME, sseResponse, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE, StreamIncompleteError } from "./providers/sse";
@@ -264,7 +265,7 @@ export async function routeChat(
   const combo = await findTargets(env.DB, input.model);
   const strategy = combo?.strategy ?? "priority";
   const targets = combo?.targets ?? await findPrefixedTargets(env.DB, input.model)
-    ?? await findAutoTargets(env, input.model, meta.routerHop);
+    ?? await findAutoTargets(env, input.model, meta.routerHop, input.reasoning_effort);
   if (!targets) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 404, errorCode: "model_not_found" });
     return errorResponse(404, "model_not_found", "Unknown model alias", { param: "model" });
@@ -281,6 +282,9 @@ export async function routeChat(
   const capable: RouteTarget[] = [];
   for (const target of targets) {
     if (requiresTools && target.metadata?.supportsTools === false) continue;
+    const native = meta.nativeMessages && (target.provider === 'anthropic' || target.provider === 'anthropic-compatible');
+    if (!native && !acceptsEffort(target.metadata, input.reasoning_effort)) continue;
+    if (target.provider === 'antigravity' && input.reasoning_effort && input.reasoning_effort !== 'none') continue;
     if (requiresVision && target.metadata?.supportsVision === false) continue;
     if (fitsContext(target, providerInput, promptTokens)) capable.push(target);
   }
@@ -445,7 +449,8 @@ export async function routeChat(
       } else {
         adapter = adapters[provider]!;
       }
-      const call: ProviderCall = { input: providerInput, upstreamModel: target.upstream_model, created, accountId: target.account_id,
+      const omitNone = providerInput.reasoning_effort === 'none' && target.metadata?.supportsReasoning === false;
+      const call: ProviderCall = { input: omitNone ? { ...providerInput, reasoning_effort: undefined } : providerInput, upstreamModel: target.upstream_model, created, accountId: target.account_id,
         routerHop: meta.routerHop, nativeMessages: adapter.nativeMessages ? meta.nativeMessages : undefined,
         supportsReasoning: target.metadata?.supportsReasoning,
       };

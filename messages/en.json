@@ -262,6 +262,7 @@
   "custom_provider_auth_bearer": "Bearer token",
   "custom_provider_auth_x_api_key": "x-api-key header",
   "custom_provider_cap_reasoning": "Reasoning",
+  "custom_provider_efforts": "Reasoning levels (comma-separated, blank for automatic)",
   "custom_provider_cap_tools": "Tools",
   "custom_provider_cap_vision": "Vision",
   "custom_provider_context": "Context length (tokens)",

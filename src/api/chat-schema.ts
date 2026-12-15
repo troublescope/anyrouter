@@ -78,6 +78,7 @@ export const chatSchema = z.object({
   seed: z.int().nullish(),
   user: z.string().max(256).nullish(),
   reasoning_effort: z.string().max(64).nullish(),
+  reasoning: z.object({ effort: z.string().max(64).nullish() }).nullish(),
   verbosity: z.string().max(64).nullish(),
   response_format: z.record(z.string(), z.unknown()).nullish(),
   store: z.boolean().nullish(),
@@ -99,7 +100,9 @@ export const chatSchema = z.object({
   }
 }).transform((input) => {
   if (input.max_completion_tokens !== undefined) delete input.max_tokens;
-  return input;
+  const { reasoning, ...chat } = input;
+  if (chat.reasoning_effort == null && reasoning?.effort) chat.reasoning_effort = reasoning.effort;
+  return chat;
 });
 
 export type ChatRequest = z.infer<typeof chatSchema>;

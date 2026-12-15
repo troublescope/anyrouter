@@ -22,7 +22,8 @@ export function publicCustomProvider(config: StoredCustomProvider) {
 export function customModelMetadata(model: CustomProviderModel): ModelMetadata {
   return {
     contextLength: model.context_length, supportsTools: model.supports_tools,
-    supportsVision: model.supports_vision, supportsReasoning: model.supports_reasoning,
+    supportsVision: model.supports_vision, supportsReasoning: model.supports_reasoning ?? (model.reasoning_efforts?.length ? true : undefined),
+    reasoningEfforts: model.reasoning_efforts,
   };
 }
 

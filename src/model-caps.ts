@@ -1,4 +1,5 @@
 import type { ModelMetadata } from "./admin/contracts";
+import { withEffortHints } from './reasoning';
 
 // Static LiteLLM-format capability table — source (2) after upstream metadata.
 // Only fields present on a row are applied; absent fields stay unknown.
@@ -50,7 +51,7 @@ export function classifyTier(id: string, provider: string, meta: ModelMetadata):
 function classifyKind(id: string, meta: ModelMetadata, staticRow?: (typeof STATIC_MODELS)[string]): "chat" | "image" | "embedding" {
   if (meta.kind) return meta.kind;
   if (staticRow?.mode === "embedding" || /embedding|embed\b|moderation|whisper|tts/i.test(id)) return "embedding";
-  if (staticRow?.mode === "image" || /dall-e|flux|sdxl|stable-diff|image-gen|-image$|imagen/i.test(id)) return "image";
+  if (staticRow?.mode === "image" || /dall-e|flux|sdxl|stable-diff|image-gen|-image$|imagen|(?:^|\/)gpt-image-/i.test(id)) return "image";
   return "chat";
 }
 
@@ -78,9 +79,10 @@ export function defaultFilterSettings(env: { BLOCK_PROVIDERS?: string; BLOCK_PAT
 /** Returns null when the offering must be discarded, else the enriched metadata. */
 export function classifyOffering(
   fullId: string, provider: string, meta: ModelMetadata | undefined, settings: CatalogFilterSettings,
+  actualId?: string,
 ): ModelMetadata | null {
   const [providerPrefix = "", ...rest] = fullId.split("/");
-  const upstreamId = rest.join("/") || fullId;
+  const upstreamId = actualId ?? (rest.join("/") || fullId);
   if (settings.blockProviders.has(providerPrefix) || settings.blockProviders.has(provider)) return null;
   for (const pattern of settings.blockPatterns) {
     try {
@@ -100,5 +102,6 @@ export function classifyOffering(
   if (enriched.kind === "embedding" && !settings.keepEmbedding) return null;
   enriched.tier = classifyTier(upstreamId, provider, enriched);
   if (settings.onlyFree && enriched.tier !== "free") return null;
-  return enriched;
+  if (provider === 'antigravity') return { ...enriched, reasoningEfforts: [] };
+  return withEffortHints(upstreamId, enriched);
 }

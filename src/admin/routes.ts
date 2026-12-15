@@ -696,6 +696,7 @@ admin.post("/api/accounts/fetch-models", async (c) => {
     if (redact(id, secrets) !== id) return [];
     const data = meta[id];
     const parsed = customModelSchema.safeParse({ id, context_length: data?.contextLength,
+      reasoning_efforts: data?.reasoningEfforts,
       supports_tools: data?.supportsTools, supports_vision: data?.supportsVision, supports_reasoning: data?.supportsReasoning });
     return parsed.success ? [parsed.data] : [];
   }).slice(0, MAX_CUSTOM_MODELS);
@@ -797,7 +798,7 @@ admin.put("/api/accounts/:id/models", async (c) => {
   const updates = new Map<string, boolean>();
   if (existingRows.length === 0 && disableSet.size > 0) {
     // First-time configuration with disabled models: preserve other catalog models as enabled.
-    const cached = await counted('kvReads',c.env.SEARCH_CACHE.get<{ ids?: unknown }>(`catalog:v2:${row.provider}:${id}`, "json")).catch(() => null);
+    const cached = await counted('kvReads',c.env.SEARCH_CACHE.get<{ ids?: unknown }>(`catalog:v3:${row.provider}:${id}`, "json")).catch(() => null);
     let catalogIds = Array.isArray(cached?.ids) ? cached.ids.filter((x): x is string => typeof x === "string") : [];
     if (!catalogIds.length) {
       const adapter = adapters[row.provider];

@@ -141,7 +141,12 @@ Export `ROUTER_KEY` before running `codex`. Responses is stateless here:
 - **`GET /v1/models`** lists active aliases with at least one active account.
   When the catalog provides metadata, combo aliases include the minimum known
   `context_length` and `capabilities` (`tools`, `vision`, `reasoning`);
-  unknown values are omitted. This is not an upstream health or credential check.
+  unknown values are omitted. `reasoning.levels` lists effort variants for
+  `reasoning_effort` (Chat) or `reasoning.effort` (Responses). `inferred: true`
+  marks model hints, not guaranteed levels. Explicit custom model `reasoning_efforts`
+  override hints. Combos intersect known levels; `auto` advertises potential levels
+  across routes. See [OpenCode variant mapping](examples/anyrouter-variants.mjs).
+  This is not an upstream health or credential check.
 - **`POST /v1/chat/completions`** supports JSON/SSE, a single choice, and
   function tool calls. Supported parameters: [`src/api/chat-schema.ts`](src/api/chat-schema.ts).
   Non-search tools are executed by the **client**, never the gateway.

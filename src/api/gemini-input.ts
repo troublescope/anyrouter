@@ -33,6 +33,7 @@ const generationConfig = z.looseObject({
   responseMimeType: z.string().optional(),
   thinkingConfig: z.looseObject({
     thinkingBudget: z.int().optional(),
+    thinkingLevel: z.string().min(1).max(64).optional(),
     includeThoughts: z.boolean().optional(),
   }).optional(),
 }).optional();
@@ -139,8 +140,8 @@ export function geminiToChat(input: GeminiInput, model: string): ChatRequest {
     stop: gen?.stopSequences?.length ? gen.stopSequences.slice(0, 4) : undefined,
     response_format: gen?.responseMimeType === "application/json" ? { type: "json_object" } : undefined,
     // thinkingBudget -1 means a dynamic budget; keep the provider default then.
-    reasoning_effort: gen?.thinkingConfig?.thinkingBudget !== undefined && gen.thinkingConfig.thinkingBudget >= 0
-      ? reasoningEffortFromBudget(gen.thinkingConfig.thinkingBudget) : undefined,
+    reasoning_effort: gen?.thinkingConfig?.thinkingLevel?.toLowerCase() ?? (gen?.thinkingConfig?.thinkingBudget !== undefined && gen.thinkingConfig.thinkingBudget >= 0
+      ? reasoningEffortFromBudget(gen.thinkingConfig.thinkingBudget) : undefined),
     tools: declarations.length ? declarations.map((d) => ({
       type: "function" as const,
       function: { name: d.name, description: d.description, parameters: d.parameters },

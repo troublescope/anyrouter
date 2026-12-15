@@ -46,6 +46,7 @@ export const countTokensSchema = z.object({
     z.object({ type: z.literal("none") }),
   ]).optional(),
   thinking,
+  output_config: z.object({ effort: z.string().min(1).max(64) }).optional(),
 });
 export const messagesSchema = countTokensSchema.extend({
   max_tokens: z.int().positive(),
@@ -145,7 +146,7 @@ export function messagesToChat(input: MessagesInput): ChatRequest {
     // Translated targets have no token budget knob: enabled maps onto the effort scale,
     // disabled turns reasoning off, and adaptive keeps the provider default.
     reasoning_effort: input.thinking?.type === "disabled" ? "none"
-      : input.thinking?.type === "enabled" ? reasoningEffortFromBudget(input.thinking.budget_tokens) : undefined,
+      : input.output_config?.effort ?? (input.thinking?.type === "enabled" ? reasoningEffortFromBudget(input.thinking.budget_tokens) : undefined),
   };
 }
 

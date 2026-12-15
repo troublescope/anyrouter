@@ -24,7 +24,8 @@ export const customModelSchema = z.strictObject({
   supports_tools: z.boolean().optional(),
   supports_vision: z.boolean().optional(),
   supports_reasoning: z.boolean().optional(),
-});
+  reasoning_efforts: z.array(z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/).refine(value => value !== 'default')).max(16).optional(),
+}).refine(model => !model.reasoning_efforts?.length || model.supports_reasoning !== false);
 const customModels = z.array(customModelSchema).max(MAX_CUSTOM_MODELS).refine((models) => {
   const names = models.flatMap(({ id, alias }) => alias && alias !== id ? [id, alias] : [id]);
   return new Set(names).size === names.length;

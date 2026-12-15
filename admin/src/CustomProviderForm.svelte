@@ -43,7 +43,7 @@
   let fetchController: AbortController | undefined;
   let nextRow = 0;
   function toDraft(model: CustomProviderModel) {
-    return { row: ++nextRow, open: !model.id, ...model, alias: model.alias ?? "" };
+    return { row: ++nextRow, open: !model.id, ...model, alias: model.alias ?? "", efforts: model.reasoning_efforts?.join(", ") ?? "" };
   }
   let models = $state((saved?.models ?? []).map(toDraft));
   let example = $derived.by(() => {
@@ -119,7 +119,9 @@
       await saveAccount(initial?.id, {
         ...connection(), ...(initial ? {} : { type }), name, enabled, models_source: source,
         ...(clearProxy ? { proxyUrl: "" } : trimmedProxy ? { proxyUrl: trimmedProxy } : {}),
-        models: models.map(({ row: _row, open: _open, alias, ...model }) => ({ ...model, alias: alias.trim() || undefined })),
+        models: models.map(({ row: _row, open: _open, alias, efforts, ...model }) => ({ ...model, alias: alias.trim() || undefined,
+          reasoning_efforts: model.supports_reasoning === false || !efforts.trim() ? undefined : [...new Set(efforts.split(",").map(value => value.trim()))],
+        })),
       });
       apiKey = "";
       extraHeaders = "";
@@ -237,6 +239,14 @@
               </select>
             </div>
           {/each}
+          {#if model.supports_reasoning !== false}
+            <div class="field">
+              <label for="{field}-efforts">{m.custom_provider_efforts()}</label>
+              <input id="{field}-efforts" name="{field}-efforts" bind:value={model.efforts} placeholder="low, medium, high"
+                pattern={'(?!default\\b)[a-z][a-z0-9_\\-]{0,31}(?:, *(?!default\\b)[a-z][a-z0-9_\\-]{0,31}){0,15}'}
+                autocapitalize="none" spellcheck="false" oninvalid={revealInvalidModel} />
+            </div>
+          {/if}
         </div>
         <button type="button" class="button quiet-danger remove-model" disabled={busy} onclick={() => { models = models.filter(({ row }) => row !== model.row); }}>
           {m.custom_provider_remove_model()}
