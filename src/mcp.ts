@@ -12,7 +12,7 @@ import { findRouterKey, listModels } from "./storage";
  * Anyrouter model as tools. No server-side sessions: initialize completes
  * in-line and notifications are accepted silently (202).
  */
-export const mcp = new Hono<{ Bindings: Env; Variables: { routerKeyId: string | null; routerKeyScope: string[] | null; routerHop: RouterHop } }>();
+export const mcp = new Hono<{ Bindings: Env; Variables: { routerKeyId: string | null; tokenName: string; budget: 'warn' | 'block' | null; routerKeyScope: string[] | null; routerHop: RouterHop } }>();
 
 const MAX_MCP_BYTES = 1024 * 1024;
 const PROTOCOL_VERSION = "2025-03-26";
@@ -139,6 +139,8 @@ mcp.use("*", async (c, next) => {
     });
   }
   c.set("routerKeyId", key.id);
+  c.set('tokenName', key.label);
+  c.set('budget', key.budget);
   c.set("routerKeyScope", key.allowedModels);
   const verdict = await checkFixedWindow(
     c.env.SEARCH_CACHE,
@@ -192,11 +194,15 @@ mcp.post("/", async (c) => {
       return c.json(rpcResult(id, { tools: TOOLS }));
     case "tools/call": {
       const name = typeof params.name === "string" ? params.name : "";
+      if (name === 'chat_completion' && c.var.budget) {
+        if (c.var.budget === 'block') return c.json(rpcError(id, -32001, 'Router API key budget reached'), 429);
+        c.header('X-AnyRouter-Budget', 'exceeded');
+      }
       const args = (params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
         ? params.arguments
         : {}) as Record<string, unknown>;
       const result = await handleToolCall(c.env, {
-        routerKeyId: c.var.routerKeyId, allowedModels: c.var.routerKeyScope, routerHop: c.var.routerHop,
+        routerKeyId: c.var.routerKeyId, tokenName:c.var.tokenName, allowedModels: c.var.routerKeyScope, routerHop: c.var.routerHop,
         waitUntil: (promise) => { try { c.executionCtx.waitUntil(promise); } catch {} },
       }, name, args, c.req.raw.signal);
       return c.json(rpcResult(id, result));

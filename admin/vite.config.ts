@@ -10,7 +10,7 @@ import { basename } from 'node:path';
 const [en,id] = ['en','id'].map(lang => JSON.parse(readFileSync(new URL(`../messages/${lang}.json`, import.meta.url), 'utf8')));
 const simple = (text:unknown) => typeof text === 'string' && !/[{}]/.test(text.replace(/\{\w+\}/g,''));
 const keys = Object.keys(en).filter(key => simple(en[key]) && simple(id[key]));
-const catalog = gzipSync(JSON.stringify(keys.map(key => [en[key],id[key]])), {level:9}).toString('base64');
+const catalog = gzipSync(JSON.stringify(keys.map(key => [en[key],id[key]])), {level:9});
 const styles = readFileSync(new URL('./src/styles.css', import.meta.url), 'utf8');
 const tokens = [...new Set(styles.match(/--[a-z][\w-]*(?=\s*:)/g))];
 const components = readdirSync(new URL('./src/',import.meta.url)).filter(name=>name.endsWith('.svelte')).sort();
@@ -52,10 +52,12 @@ export default defineConfig({
       apply: 'build',
       resolveId(id) { if (id === 'virtual:message-locale') return '\0message-locale'; },
       load(id) {
-        if (id === '\0message-locale') return `import { getLocale, experimentalStaticLocale } from '/src/paraglide/runtime.js';
+        if (id !== '\0message-locale') return;
+        const asset = this.emitFile({ type: 'asset', name: 'messages.bin', source: catalog });
+        return `import { getLocale, experimentalStaticLocale } from '/src/paraglide/runtime.js';
           export const localeFor = options => experimentalStaticLocale ?? options?.locale ?? getLocale();
-          const bytes = Uint8Array.from(atob('${catalog}'), c => c.charCodeAt(0));
-          const strings = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+          const response = await fetch(import.meta.ROLLUP_FILE_URL_${asset});
+          const strings = await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).json();
           export const message = index => (inputs,options) => strings[index][localeFor(options)==='id'?1:0]
             .replace(/\\{(\\w+)\\}/g, (_,key) => inputs?.[key]);
           export const compactMessages = strings.map((_,index) => message(index));`;

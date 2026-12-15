@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Copy, Plus } from "lucide-svelte";
   import type { AdminConfig, CreatedRouterKey, RouterKey } from "../../src/admin/contracts";
-  import { clearRevokedKeys, createKey, deleteKeyPermanently, remove, updateKeyScope } from "./api";
+  import { clearRevokedKeys, createKey, deleteKeyPermanently, remove, updateKeyBudget, updateKeyScope } from "./api";
   import { copyText } from "./clipboard";
   import Modal from "./Modal.svelte";
   import PageBar, { type HeaderProps } from "./PageBar.svelte";
@@ -23,6 +23,7 @@
     | { type: "revoke"; key: RouterKey }
     | { type: "delete"; key: RouterKey }
     | { type: "clearRevoked" }
+    | { type: 'budget'; key: RouterKey }
     | { type: "scope"; key: RouterKey };
 
   let panel = $state<Panel | null>(null);
@@ -64,6 +65,23 @@
     }
   }
   let busy = $state(false);
+  async function saveBudget(event: SubmitEvent, key: RouterKey) {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    error = '';
+    const form = new FormData(event.currentTarget as HTMLFormElement);
+    try {
+      await updateKeyBudget(key.id, {
+        dailyUsd: form.get('daily') ? Number(form.get('daily')) : null,
+        monthlyUsd: form.get('monthly') ? Number(form.get('monthly')) : null,
+        budgetAction: form.get('action') === 'block' ? 'block' : 'warn',
+      });
+      panel = null;
+      await onReload(m.token_saver_saved());
+    } catch (e) { error = String(e); }
+    finally { busy = false; }
+  }
   let error = $state("");
   let copiedSecret = $state(false);
   let keyInputEl: HTMLInputElement | undefined = $state();
@@ -220,6 +238,9 @@
           <span class={`badge ${!isRevoked(k) && status === m.keys_status_active() ? "active" : "warn"}`}>{status}</span>
           <div class="row-actions">
             {#if !isRevoked(k)}
+              <button type="button" class="button" onclick={() => { error = ''; panel = {type:'budget', key:k}; }}>
+                {m.budget_title()}
+              </button>
               <button
                 type="button"
                 class="button"
@@ -354,6 +375,20 @@
         {busy ? m.keys_clearing_revoked() : m.keys_clear_revoked_confirm()}
       </button>
     </div>
+  </Modal>
+{:else if panel?.type === 'budget'}
+  {@const target = panel.key}
+  <Modal title={`${m.budget_title()} · ${target.label}`} description={m.budget_hint()} {busy} {error} onClose={() => panel = null}>
+    <form class="editor" onsubmit={event => saveBudget(event, target)}>
+      <label class="field">{m.budget_daily()}<input name="daily" type="number" step="any" min="0.00000001" value={target.dailyUsd ?? ''} /></label>
+      <label class="field">{m.budget_monthly()}<input name="monthly" type="number" step="any" min="0.00000001" value={target.monthlyUsd ?? ''} /></label>
+      <label class="field">{m.budget_action()}
+        <select name="action" value={target.budgetAction ?? 'warn'}>
+          <option value="warn">{m.budget_warn()}</option><option value="block">{m.budget_block()}</option>
+        </select>
+      </label>
+      <button class="button primary" disabled={busy}>{m.custom_provider_save_changes()}</button>
+    </form>
   </Modal>
 {:else if panel?.type === "scope"}
   {@const target = panel.key}

@@ -17,6 +17,9 @@ import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from ".
 import { createProxyTransport } from "../net/proxy";
 import { parseProxyUrl, readProxyConfig, type ProxyConfig } from "../net/proxy-config";
 import { traffic } from "./traffic";
+import { costQuery, costStats, manualPrice, priceKey } from './costs';
+import { syncPrices } from '../pricing';
+import type { ModelPrice } from './contracts';
 import { cloudflareSocketDial } from "../net/socket-dial";
 import { resolveTargetProxy } from "../net/target-proxy";
 import { invalidateProviderCredentialCaches, readProviderKeys } from "../storage";
@@ -183,10 +186,37 @@ admin.get("/favicon-32.png", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.loc
 admin.get("/apple-touch-icon.png", (c) => c.env.ADMIN_ASSETS.fetch("https://assets.local/apple-touch-icon.png"));
 admin.get("/assets/:file", (c) => {
   const file = c.req.param("file");
-  if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2)$/.test(file)) return notFound("Asset not found");
+  if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2|bin)$/.test(file)) return notFound("Asset not found");
   return c.env.ADMIN_ASSETS.fetch(`https://assets.local/assets/${file}`);
 });
 admin.get('/api/operations', c=>c.json(operationCounts()));
+admin.get('/api/costs', async c => {
+  const query = costQuery.safeParse(c.req.query());
+  if (!query.success) throw new AdminError(400, 'invalid_request', 'Check the date range and filters');
+  return c.json(await costStats(c.env.DB, query.data));
+});
+admin.get('/api/pricing', async c => {
+  const rows = await c.env.DB.prepare(`SELECT * FROM model_pricing ORDER BY model_id,provider,is_override DESC,source`).all<ModelPrice>();
+  return c.json(rows.results);
+});
+admin.put('/api/pricing', async c => {
+  const p = await parseBody(c.req.raw, manualPrice);
+  await c.env.DB.prepare(`INSERT INTO model_pricing
+    (model_id,provider,input_per_m,output_per_m,cache_read_per_m,cache_write_per_m,source,is_override)
+    VALUES (?,?,?,?,?,?,'manual',1) ON CONFLICT(model_id,provider,source) DO UPDATE SET
+    input_per_m=excluded.input_per_m,output_per_m=excluded.output_per_m,cache_read_per_m=excluded.cache_read_per_m,
+    cache_write_per_m=excluded.cache_write_per_m,is_override=1,updated_at=unixepoch()`)
+    .bind(p.model_id,p.provider,p.input_per_m,p.output_per_m,p.cache_read_per_m,p.cache_write_per_m).run();
+  return c.body(null, 204);
+});
+admin.delete('/api/pricing', async c => {
+  const query = priceKey.safeParse(c.req.query());
+  if (!query.success) throw new AdminError(400, 'invalid_request', 'Check the model and provider');
+  await c.env.DB.prepare("DELETE FROM model_pricing WHERE model_id=? AND provider=? AND source='manual'")
+    .bind(query.data.model_id,query.data.provider).run();
+  return c.body(null, 204);
+});
+admin.post('/api/pricing/sync', async c => c.json(await syncPrices(c.env.DB, true)));
 admin.get("/api/traffic", async (c) => {
   const range = c.req.query("range") ?? "1h";
   if (range !== "1h" && range !== "24h" && range !== "7d") return errorResponse(400, "invalid_request", "Invalid traffic range");
@@ -349,6 +379,17 @@ admin.post("/api/keys/clear-revoked", async (c) => {
   // SET NULL, so historical usage rows survive with the reference cleared.
   const cleared = await c.env.DB.prepare("DELETE FROM router_keys WHERE revoked_at IS NOT NULL").run();
   return c.json({ deleted: cleared.meta.changes ?? 0 });
+});
+
+admin.put('/api/keys/:id/budget', async c => {
+  const limit = z.number().positive().max(1e9).nullable();
+  const body = await parseBody(c.req.raw, z.strictObject({
+    dailyUsd: limit, monthlyUsd: limit, budgetAction: z.enum(['warn','block']),
+  }));
+  const result = await c.env.DB.prepare(`UPDATE router_keys SET daily_usd=?,monthly_usd=?,budget_action=?
+    WHERE id=? AND revoked_at IS NULL`).bind(body.dailyUsd, body.monthlyUsd, body.budgetAction, c.req.param('id')).run();
+  if (!result.meta.changes) return notFound('Router key not found');
+  return c.body(null, 204);
 });
 
 admin.patch("/api/keys/:id", async (c) => {

@@ -63,6 +63,9 @@ export interface Combo {
 
 export interface RouterKey {
   id: string;
+  dailyUsd?: number | null;
+  monthlyUsd?: number | null;
+  budgetAction?: 'warn' | 'block';
   label: string;
   createdAt: number;
   expiresAt: number | null;
@@ -236,4 +239,39 @@ export interface AdminConfig {
 export interface CreatedRouterKey {
   key: RouterKey;
   secret: string;
+}
+export interface ModelPrice {
+  model_id: string;
+  provider: string;
+  input_per_m: number;
+  output_per_m: number;
+  cache_read_per_m: number | null;
+  cache_write_per_m: number | null;
+  source: 'litellm' | 'openrouter' | 'manual';
+  is_override: number;
+  updated_at: number;
+}
+
+export type PriceInput = Omit<ModelPrice, 'source' | 'is_override' | 'updated_at'>;
+export type SyncResult = { source: string; added: number; updated: number; failed: boolean };
+
+export interface CostGroup {
+  name: string;
+  cost: number | null;
+  tokens: number;
+  unknown: number;
+  requests: number;
+}
+export interface CostStats {
+  today: number | null;
+  week: number | null;
+  month: number | null;
+  daily: CostGroup[];
+  models: CostGroup[];
+  keys: CostGroup[];
+  recent: {
+    id: string; created_at: number; model: string; provider: string; token_name: string | null;
+    status: number; input_tokens: number; output_tokens: number; cached_tokens: number;
+    cache_write_tokens: number; cost_usd: number | null; estimated: number;
+  }[];
 }

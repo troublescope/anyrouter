@@ -44,6 +44,7 @@ console.warn = (...args: unknown[]) => { captured.push(args.map(String).join(" "
 installMockFetch();
 const ctx = createLocalContext();
 await ctx.seed();
+ctx.sqlite.exec('UPDATE pricing_sync SET next_sync=unixepoch()+86400');
 
 const authHeaders = { Authorization: `Bearer ${TEST_TOKEN}`, "Content-Type": "application/json" };
 const basic = `Basic ${btoa(`admin:${TEST_ADMIN_PASSWORD}`)}`;
@@ -302,6 +303,19 @@ await scenario("normal: non-stream chat rewrites model, uses server credential, 
   const rows = usageRows();
   assert(rows.length === 1 && rows[0].prompt_tokens === 11 && rows[0].completion_tokens === 7,
     `expected usage row 11/7, got ${JSON.stringify(rows)}`);
+});
+
+await scenario('costs: deferred streaming charges survive removal of manual rates', async () => {
+  const headers = { Authorization: basic, Origin: 'https://local.test', 'Content-Type': 'application/json' };
+  const rate = { model_id: 'OpenAI/Upstream-Openai', input_per_m: 2, output_per_m: 5 };
+  const saved = await ctx.fetch('/admin/api/pricing', { method:'PUT', headers, body:JSON.stringify(rate) });
+  assert(saved.status === 204, 'manual price was not saved');
+  await (await chat('openai-only', { stream:true })).text();
+  await ctx.flush();
+  const removed = await ctx.fetch('/admin/api/pricing?model_id=upstream-openai', { method:'DELETE', headers });
+  assert(removed.status === 204, 'manual price was not removed');
+  const stats = await (await ctx.fetch('/admin/api/costs?model=upstream-openai', { headers })).json();
+  assert(stats.today === 57e-6 && stats.recent[0].estimated === 0, 'expected 11 input and 7 output tokens at the saved rates');
 });
 
 await scenario("sse: OpenAI streaming passes through and records streamed usage", async () => {

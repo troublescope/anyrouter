@@ -144,6 +144,8 @@
   .cache { position:absolute; right:0; bottom:100%; white-space:nowrap; padding-inline:16px; border:1px solid var(--control-border); background:var(--surface); }
   @media (max-height: 680px) {
     .drawer :global(.nav-section) { margin-block-start:6px; }
+    .drawer :global(nav button) { block-size:44px; }
+    .drawer :global(.nav-section-label) { padding-block-end:2px; }
     footer { padding-block:4px 0; }
     small { margin-block:4px 0; }
   }

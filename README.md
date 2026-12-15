@@ -219,7 +219,30 @@ Export `ROUTER_KEY` before running `codex`. Responses is stateless here:
   returns `400`.
 - **Usage** is written to `usage_logs` (deferred batches): one final row per
   request with token counts, latency, and estimated cost — prompts are never
-  stored, unknown token/cost values stay `NULL`.
+  stored. Missing text counts use roughly four characters per token and carry
+  an `estimated` flag. Unknown prices stay `NULL` and are excluded from totals.
+
+### Cost & Usage
+
+Apply `0024_cost_tracking.sql` with `npx wrangler d1 migrations apply DB --local`
+for development or `npx wrangler d1 migrations apply DB --remote` before deployment.
+The first Worker request starts a background refresh. The existing five-minute
+cron checks the D1 schedule and refreshes prices every 24 hours, retrying after
+one hour on failure. Open **Cost & Usage → Manage prices → Sync now** to refresh
+immediately. Requests completed before prices arrive can have unknown cost.
+
+Local USD prices per million tokens take priority in the order manual, LiteLLM,
+OpenRouter. Each priced request stores the selected rates in `price_snapshot`.
+Deleting an override restores automatic pricing for future requests only.
+`GET /admin/api/costs` accepts inclusive `from` and `to` dates (YYYY-MM-DD, UTC),
+`model`, `provider`, and `token_name`. The three calendar cards always show
+today, the last seven days, and the current month. The exchange rate and
+display currency are preferences saved in this browser.
+
+Set daily or monthly USD limits under **Router keys → Budget**. Reaching either
+limit adds `X-AnyRouter-Budget: exceeded` in warning mode or returns HTTP 429 in
+blocking mode. Checks use already logged costs, so simultaneous requests can
+exceed the limit. Unpriced requests do not count toward budgets.
 
 Upstreams are fixed in the adapters; clients cannot pick a URL. A router key
 without scope can use every model in the database — restrict it with

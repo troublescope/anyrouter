@@ -31,6 +31,8 @@ const keyEncoder = new TextEncoder();
 
 export interface RouterKeyIdentity {
   id: string;
+  label: string;
+  budget: 'warn' | 'block' | null;
   /** null = unrestricted; array = client-visible model ids this key may use. */
   allowedModels: string[] | null;
 }
@@ -58,11 +60,18 @@ export async function findRouterKey(
   const token = bearer ?? headerKey;
   if (!token) return null;
   const hash = await hashRouterKey(token);
-  const row = await db.prepare(`SELECT id, allowed_models FROM router_keys
+  // CASE short-circuits: unlimited keys never scan usage history.
+  const row = await db.prepare(`SELECT id, label, allowed_models,
+    CASE WHEN daily_usd IS NOT NULL OR monthly_usd IS NOT NULL THEN (
+      SELECT CASE WHEN sum(cost_usd) FILTER (WHERE created_at>=unixepoch('now','start of day')) >= k.daily_usd
+        OR sum(cost_usd)>=k.monthly_usd THEN k.budget_action END
+      FROM usage_logs WHERE router_key_id=k.id AND created_at>=CASE WHEN k.monthly_usd IS NULL
+        THEN unixepoch('now','start of day') ELSE unixepoch('now','start of month') END
+    ) END AS budget FROM router_keys k
     WHERE key_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > unixepoch())`)
-    .bind(hash).first<{ id: string; allowed_models: string | null }>();
+    .bind(hash).first<{ id: string; label: string; allowed_models: string | null; budget: RouterKeyIdentity['budget'] }>();
   if (!row) return null;
-  return { id: row.id, allowedModels: parseAllowedModels(row.allowed_models) };
+  return { id: row.id, label: row.label, budget: row.budget, allowedModels: parseAllowedModels(row.allowed_models) };
 }
 
 /** One `/v1/models` entry: OpenAI-required fields plus the OpenRouter-style

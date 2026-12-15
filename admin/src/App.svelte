@@ -4,6 +4,7 @@
   import { copyText } from "./clipboard";
   import {
     Activity,
+    ChartColumn,
     Contrast,
     Globe,
     KeyRound,
@@ -183,6 +184,7 @@
   const navSections: { labelKey: string; label: string; items: NavItem[] }[] = $derived([
     { labelKey: "monitor", label: m.nav_section_monitor(), items: [
       { id: "dashboard", label: m.sidebar_dashboard(), icon: Activity },
+      { id: 'costs', label: m.cost_title(), icon: ChartColumn },
     ] },
     { labelKey: "setup", label: m.nav_section_setup(), items: [
       { id: "setup", label: m.sidebar_agent_setup(), icon: Wrench },
@@ -313,6 +315,10 @@
       {#if activePage === "dashboard"}
         <Dashboard {config} header={headerProps}
           onNavigate={(page) => { activePage = page; }} />
+      {:else if activePage === 'costs'}
+        {#await import('./CostsPage.svelte') then {default:CostsPage}}
+          <CostsPage header={headerProps} />
+        {/await}
       {:else if activePage === "tokensaver"}
         {#await import('./TokenSaverPage.svelte') then {default:TokenSaverPage}}
         <TokenSaverPage {config} header={headerProps}

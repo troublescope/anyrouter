@@ -1,5 +1,5 @@
-import type { UpstreamUsage } from "./providers/types";
-import type { ModelMetadata, TrafficAttempt } from "./admin/contracts";
+import type { ModelPrice, TrafficAttempt } from "./admin/contracts";
+import { aliases, calculateCost, selectPrice, type TokenCounts } from './cost';
 import { rejected, unavailable } from './admin/contracts';
 
 type Outcome = Pick<UsageLogInput, 'attempts'|'httpStatus'|'errorCode'|'provider'> & { accountId?:string|null };
@@ -13,6 +13,7 @@ export function failureReason(code:string|null, router:boolean) {
   switch (code) {
     case 'client_disconnected': return 'Client stopped the stream. Check client cancellation or timeout.';
     case 'no_provider': return 'Check enabled routes, credentials and cooldowns in Providers.';
+    case 'budget_exceeded': return 'API key budget reached. Check daily and monthly limits in Router Keys.';
     case 'invalid_api_key': return 'Check the router API key and its expiry.';
     case 'invalid_json': return 'Send a valid JSON request body.';
     case 'firecrawl_not_configured': return 'Configure Firecrawl or disable search.';
@@ -33,6 +34,7 @@ export interface UsageLogInput {
   attempts?: TrafficAttempt[];
   requestId: string;
   routerKeyId: string | null;
+  tokenName?: string;
   accountId: string | null;
   requestedModel: string;
   provider: string | null;
@@ -46,6 +48,10 @@ export interface UsageLogInput {
   completionTokens: number | null;
   cachedTokens: number | null;
   costUsdMicros: number | null;
+  cacheWriteTokens?: number;
+  estimated?: boolean;
+  priceSnapshot?: ModelPrice;
+  costUsd?: number | null;
   bodySizeBucket?: string | null;
   savedTokens?: number;
   savedChars?: number;
@@ -72,47 +78,37 @@ export function usageCounters(): { rejected_busy: number; large_requests: number
   return { ...counters, sizeBuckets: Object.fromEntries(sizeBuckets) };
 }
 
-export function extractUsageMetrics(
-  usage: UpstreamUsage | undefined,
-  upstreamModel: string | null,
-  rates?: ModelMetadata,
-): { promptTokens: number | null; completionTokens: number | null; cachedTokens: number | null; costUsdMicros: number | null } {
-  if (!usage) return { promptTokens: null, completionTokens: null, cachedTokens: null, costUsdMicros: null };
-  const tokens = (value:unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
-  const promptTokens = tokens(usage.prompt_tokens);
-  const completionTokens = tokens(usage.completion_tokens);
-  const rawCached = usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens;
-  const cachedTokens = tokens(rawCached);
-  const rawCreation = usage.prompt_tokens_details?.cache_creation_input_tokens ?? usage.cache_creation_input_tokens;
-  const cacheCreationTokens = tokens(rawCreation ?? 0);
+export function logTokens(tokens?: TokenCounts) {
+  return {
+    promptTokens: tokens ? tokens.inputTokens + tokens.cacheWriteTokens : null,
+    completionTokens: tokens?.completionTokens ?? null, cachedTokens: tokens?.cachedTokens ?? null,
+    cacheWriteTokens: tokens?.cacheWriteTokens, estimated: tokens?.estimated, costUsdMicros: null,
+  };
+}
 
-  let costUsdMicros: number | null = null;
-  if (typeof usage.buyer_cost_micro === "number" && Number.isFinite(usage.buyer_cost_micro) && usage.buyer_cost_micro >= 0) {
-    costUsdMicros = Math.round(usage.buyer_cost_micro);
-  } else if (typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
-    costUsdMicros = Math.round(usage.cost * 1_000_000);
-  } else if (upstreamModel?.toLowerCase().endsWith(':free') || rates?.tier === 'free') {
-    costUsdMicros = 0;
-  } else if (rates && promptTokens !== null && completionTokens !== null && promptTokens+completionTokens > 0
-    && cacheCreationTokens !== null && (rawCached == null || cachedTokens !== null)) {
-    const cached = cachedTokens ?? 0;
-    const free = rates.promptPricePerM === 0 && rates.completionPricePerM === 0;
-    // USD per million tokens is numerically micro-USD per token. Round once.
-    const charge = (tokens:number, rate?:number) => tokens === 0 ? 0 :
-      tokens > 0 && rate !== undefined && rate >= 0 ? tokens * rate : NaN;
-    const amount = charge(promptTokens-cached-cacheCreationTokens, rates.promptPricePerM)
-      + charge(cached,rates.cacheReadPricePerM ?? (free ? 0 : undefined))
-      + charge(cacheCreationTokens,rates.cacheWritePricePerM ?? (free ? 0 : undefined))
-      + charge(completionTokens,rates.completionPricePerM);
-    if (Number.isFinite(amount)) costUsdMicros = Math.round(amount);
-  }
-  return { promptTokens, completionTokens, cachedTokens, costUsdMicros:Number.isSafeInteger(costUsdMicros) ? costUsdMicros : null };
+async function priceBatch(db: D1Database, batch: UsageLogInput[]) {
+  const names = batch.map(row => row.upstreamModel && row.promptTokens != null
+    ? aliases(row.upstreamModel, row.requestedModel) : []);
+  const ids = [...new Set(names.flat())];
+  if (!ids.length) return;
+  const { results } = await db.prepare('SELECT * FROM model_pricing WHERE model_id IN (SELECT value FROM json_each(?))')
+    .bind(JSON.stringify(ids)).all<ModelPrice>();
+  batch.forEach((row, i) => {
+    if (!row.upstreamModel || row.promptTokens == null || row.completionTokens == null) return;
+    row.priceSnapshot = selectPrice(results, names[i]!, row.provider ?? '', row.upstreamModel);
+    row.costUsd = calculateCost({ inputTokens: row.promptTokens - (row.cacheWriteTokens ?? 0),
+      completionTokens: row.completionTokens, cachedTokens: row.cachedTokens ?? 0,
+      cacheWriteTokens: row.cacheWriteTokens ?? 0, estimated: !!row.estimated }, row.priceSnapshot);
+    const micros = row.costUsd === null ? null : Math.round(row.costUsd * 1e6);
+    row.costUsdMicros = Number.isSafeInteger(micros) ? micros : null;
+  });
 }
 
 const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   request_id, router_key_id, account_id, requested_model, provider, upstream_model,
   http_status, error_code, streamed, latency_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd_micros,
-  saved_tokens, saved_chars, compression_failures, endpoint_detail, attempts, error_reason, intended_target
+  saved_tokens, saved_chars, compression_failures, endpoint_detail, attempts, error_reason, intended_target,
+  token_name, cache_write_tokens, cost_usd, price_snapshot, estimated
 ) SELECT json_extract(entry.value, '$.requestId'),
   (SELECT id FROM router_keys WHERE id = json_extract(entry.value, '$.routerKeyId')),
   (SELECT id FROM provider_accounts WHERE id = json_extract(entry.value, '$.accountId')),
@@ -126,7 +122,10 @@ const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   COALESCE(json_extract(entry.value, '$.savedChars'), 0),
   COALESCE(json_extract(entry.value, '$.compressionFailures'), 0),
   json_extract(entry.value, '$.endpointDetail'), json_extract(entry.value, '$.attempts'),
-  json_extract(entry.value, '$.reason'), json_extract(entry.value, '$.intendedTarget') FROM json_each(?) entry`;
+  json_extract(entry.value, '$.reason'), json_extract(entry.value, '$.intendedTarget'),
+  json_extract(entry.value, '$.tokenName'),
+  json_extract(entry.value, '$.cacheWriteTokens'), json_extract(entry.value, '$.costUsd'),
+  json_extract(entry.value, '$.priceSnapshot'), coalesce(json_extract(entry.value, '$.estimated'),0) FROM json_each(?) entry`;
 
 const pendingUsage = new WeakMap<D1Database, UsageLogInput[]>();
 const MAX_BATCH_ROWS = 32;
@@ -147,6 +146,7 @@ export function enqueueUsageLog(db: D1Database, entry: UsageLogInput, waitUntil?
     await new Promise<void>((resolve) => setTimeout(resolve, BATCH_WINDOW_MS));
     if (pendingUsage.get(db) === batch) pendingUsage.delete(db);
     try {
+      await priceBatch(db, batch).catch(() => console.warn(JSON.stringify({ message: 'pricing_lookup_failed' })));
       await db.prepare(INSERT_USAGE).bind(JSON.stringify(batch)).run();
     } catch {
       console.warn(JSON.stringify({ message: "usage_batch_write_failed", rows: batch.length }));

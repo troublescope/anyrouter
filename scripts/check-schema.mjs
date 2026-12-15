@@ -14,7 +14,7 @@ for (const path of readdirSync('src',{recursive:true}).filter(path => path.endsW
   const source = ts.createSourceFile(file,readFileSync(file,'utf8'),ts.ScriptTarget.Latest,true);
   function visit(node) {
     if (ts.isVariableDeclaration(node) && node.initializer && ts.isStringLiteralLike(node.initializer)) {
-      if (['keyFields','logQuery','INSERT_USAGE'].includes(node.name.getText())) fragments.set(node.name.getText(),node.initializer.text);
+      if (['keyFields','logQuery','INSERT_USAGE','costFilter','costPeriod','costMeasures'].includes(node.name.getText())) fragments.set(node.name.getText(),node.initializer.text);
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'prepare') {
       queries.push(node.arguments[0]);

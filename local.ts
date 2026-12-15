@@ -57,6 +57,10 @@ class LocalPrepared {
     return { results: rows, success: true, meta: {} };
   }
 
+  executeBatchStatement() {
+    return /^\s*SELECT\b/i.test(this.sql) ? this.all() : this.run();
+  }
+
   async run(): Promise<{ success: boolean; meta: { changes: number; last_row_id: number } }> {
     const info = this.db.prepare(this.sql).run(...this.params);
     return {
@@ -75,7 +79,7 @@ export class LocalD1 {
     this.db.exec("BEGIN");
     try {
       const out: unknown[] = [];
-      for (const stmt of statements) out.push(await stmt.run());
+      for (const stmt of statements) out.push(await stmt.executeBatchStatement());
       this.db.exec("COMMIT");
       return out;
     } catch (error) {

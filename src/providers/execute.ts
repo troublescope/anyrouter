@@ -1,5 +1,6 @@
 import { createParser, type EventSourceMessage } from "eventsource-parser";
 import type { ChatOutput } from "../api/chat-output";
+import { outputLength } from '../cost';
 import type { ProxiedFetchInit } from "../net/proxy";
 import { routedProviderHeaders } from "../api/hop";
 import { readJson, readText } from "../api/json";
@@ -26,7 +27,7 @@ interface ExecutionOptions {
   transport?: (url: string, init: ProxiedFetchInit) => Promise<Response>;
   output?: ChatOutput;
   onTtfb?: (ms: number) => void;
-  onUsage?: (usage: UpstreamUsage | undefined) => void;
+  onUsage?: (usage: UpstreamUsage | undefined, chars: number) => void;
   onSanitizedRequestBody?: (body: string) => void;
   onUpstreamResponse?: (status: number, errorBody?: string) => void;
   onEndpointMismatch?: (detail: string) => void;
@@ -34,7 +35,7 @@ interface ExecutionOptions {
   stream?: {
     metrics?: StreamMetrics;
     keepAliveMs: number;
-    onFinish: (usage: UpstreamUsage | undefined, failure?: UpstreamError) => void;
+    onFinish: (usage: UpstreamUsage | undefined, failure?: UpstreamError, chars?: number) => void;
   };
 }
 
@@ -219,7 +220,7 @@ export async function executeProvider(
         options?.onTtfb?.(headerTtfb);
         const completion = await collectStreamCompletion(adapter, call, response.body, signal, () => clearTimeout(timeout));
         const collectedUsage = (completion as { usage?: unknown }).usage;
-        options?.onUsage?.(isRecord(collectedUsage) ? collectedUsage as UpstreamUsage : undefined);
+        options?.onUsage?.(isRecord(collectedUsage) ? collectedUsage as UpstreamUsage : undefined, outputLength(completion));
         return Response.json(options?.output?.completion(completion, call.input) ?? completion);
       }
       if (mediaType !== "application/json") throw new UpstreamError();
@@ -227,12 +228,12 @@ export async function executeProvider(
       options?.onTtfb?.(headerTtfb);
       if (nativeMessages) {
         const completion = nativeMessages(body, call);
-        options?.onUsage?.(completion.usage);
+        options?.onUsage?.(completion.usage, outputLength(completion.body));
         return Response.json(completion.body);
       }
       const completion = adapter.completion(body, call);
       const usage = (completion as { usage?: unknown }).usage;
-      options?.onUsage?.(isRecord(usage) ? usage as UpstreamUsage : undefined);
+      options?.onUsage?.(isRecord(usage) ? usage as UpstreamUsage : undefined, outputLength(completion));
       return Response.json(options?.output?.completion(completion, call.input) ?? completion);
     }
     if (!response.body || mediaType !== "text/event-stream") {
@@ -249,7 +250,7 @@ export async function executeProvider(
       metrics, onFailure: classify,
       onFinish: options?.stream?.onFinish,
     };
-    const stream = nativeMessages ? await passthroughStream(response.body, streamOptions, adapter.inspectNativeStream?.())
+    const stream = nativeMessages ? await passthroughStream(response.body, streamOptions, adapter.inspectNativeStream?.(), adapter.observeNativeStream?.())
       : await normalizeStream(response.body, adapter.stream({ input, created: call.created, upstreamModel: call.upstreamModel }), streamOptions);
     options?.onTtfb?.(Date.now() - upstreamStartedAt);
     return sseResponse(stream);

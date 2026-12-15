@@ -11,7 +11,10 @@ export default defineConfig(async () => ({
         ADMIN_CREDENTIALS_KEY: "FhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhY=",
         ADMIN_USERNAME: "admin",
         ADMIN_PASSWORD: "test-admin-password",
-        TEST_MIGRATIONS: await readD1Migrations("./migrations"),
+        // Keep startup feed fetches separate from mocked provider requests.
+        TEST_MIGRATIONS: [...await readD1Migrations("./migrations"), {
+          name: 'test_pricing_clock', queries: ['UPDATE pricing_sync SET next_sync=unixepoch()+86400'],
+        }],
       },
     },
   })],

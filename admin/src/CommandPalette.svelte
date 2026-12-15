@@ -4,7 +4,7 @@
   import type { AdminConfig } from "../../src/admin/contracts";
   import * as m from "./paraglide/messages.js";
 
-  export type PageId = "dashboard" | "accounts" | "models" | "combos" | "keys" | "webfetch" | "tokensaver" | "setup";
+  export type PageId = "dashboard" | "costs" | "accounts" | "models" | "combos" | "keys" | "webfetch" | "tokensaver" | "setup";
 
   interface CommandItem {
     id: string;
@@ -45,6 +45,7 @@
     const pages: CommandItem[] = [
       { id: "page-dashboard", group: m.command_palette_group_pages(), title: m.sidebar_dashboard(), meta: m.command_palette_page_dashboard_meta(), icon: "page", action: () => onNavigate("dashboard") },
       { id: "page-setup", group: m.command_palette_group_pages(), title: m.sidebar_agent_setup(), meta: m.command_palette_page_setup_meta(), icon: "page", action: () => onNavigate("setup") },
+      { id: 'page-costs', group: m.command_palette_group_pages(), title: m.cost_title(), meta: m.cost_prices(), icon: 'page', action: () => onNavigate('costs') },
       { id: "page-accounts", group: m.command_palette_group_pages(), title: m.sidebar_providers(), meta: m.command_palette_page_accounts_meta({ count: config?.accounts.length ?? 0 }), icon: "page", action: () => onNavigate("accounts") },
       { id: "page-models", group: m.command_palette_group_pages(), title: m.sidebar_models(), meta: m.command_palette_page_models_meta({ count: config?.discoveredModels.length ?? 0 }), icon: "page", action: () => onNavigate("models") },
       { id: "page-combos", group: m.command_palette_group_pages(), title: m.combos_title(), meta: m.command_palette_page_combos_meta({ count: config?.combos.length ?? 0 }), icon: "page", action: () => onNavigate("combos") },

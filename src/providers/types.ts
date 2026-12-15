@@ -22,6 +22,9 @@ export interface ProviderCall {
 }
 
 export interface UpstreamUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  input_tokens_details?: { cached_tokens?: number };
   prompt_tokens?: number;
   completion_tokens?: number;
   total_tokens?: number;
@@ -44,7 +47,7 @@ export interface StreamPacket {
 }
 
 export type EventMapper = (event: EventSourceMessage) => StreamPacket | undefined;
-export type NativeFrameInspector = (event: EventSourceMessage) => { usage?: UpstreamUsage; terminal?: boolean } | undefined;
+export type NativeFrameInspector = (event: EventSourceMessage) => { usage?: UpstreamUsage; terminal?: boolean; chars?: number } | undefined;
 
 export interface ProviderModelsRequest {
   url: string;
@@ -75,6 +78,8 @@ export interface ProviderAdapter {
   nativeMessages?(body: unknown, call: ProviderCall): { body: object; usage: UpstreamUsage };
   /** Inspect native frames for protocol errors and usage without rewriting their bytes. */
   inspectNativeStream?(): NativeFrameInspector;
+  /** Observe usage while relaying trusted native chunks immediately. */
+  observeNativeStream?(): NativeFrameInspector;
   stream(call: ProviderCall): EventMapper;
 }
 

@@ -1,4 +1,5 @@
 import type { StreamOutput } from "../api/chat-output";
+import { outputLength } from '../cost';
 import type { StreamMetrics } from '../admin/contracts';
 import { createParser, type EventSourceMessage } from "eventsource-parser";
 import { isRecord, UpstreamError } from "./types";
@@ -32,7 +33,7 @@ interface StreamOptions {
   keepAliveMs?: number;
   output?: StreamOutput;
   onFailure: (error: unknown) => UpstreamError;
-  onFinish?: (usage: UpstreamUsage | undefined, failure?: UpstreamError) => void;
+  onFinish?: (usage: UpstreamUsage | undefined, failure?: UpstreamError, chars?: number) => void;
 }
 
 interface WirePacket { data?: string | Uint8Array; done?: boolean }
@@ -155,6 +156,7 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
   options.signal.addEventListener("abort", abortRead, { once: true });
   const { includeUsage, output } = options;
   let lastUsage: UpstreamUsage | undefined;
+  let chars = 0;
   let terminal = false;
   let started = false;
   let envelope: Record<string, unknown> | undefined;
@@ -207,6 +209,7 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
       if (packet.done && !terminal) throw new StreamIncompleteError(lastUsage, 'missing_terminal');
       let data = "";
       for (const chunk of packet.chunks) {
+        chars += outputLength(chunk);
         if (packet.chatCompletion) {
           const {id,object,created,model,choices} = chunk;
           envelope = {id,object,created,model};
@@ -234,7 +237,7 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
     options.signal.removeEventListener("abort", abortRead);
     return releaseReader(reader);
   }, options, () => lastActivity,
-    (failure) => options.onFinish?.(lastUsage, failure));
+    (failure) => options.onFinish?.(lastUsage, failure, chars));
 }
 
 /** Inspect complete frames from custom endpoints before committing or forwarding them. */
@@ -245,10 +248,12 @@ function inspectedPassthrough(body: ReadableStream<Uint8Array>, options: StreamO
   let lineStart = 0, offset = 0;
   let ready = false, started = false, terminal = false, eof = false;
   let usage: UpstreamUsage | undefined;
+  let chars = 0;
   let lastActivity = Date.now();
   const parser = createParser({ maxBufferSize: MAX_SSE_BUFFER, onEvent(event) {
     const packet = inspect(event);
     if (!packet) return;
+    chars += packet.chars ?? 0;
     ready = true;
     terminal ||= packet.terminal === true;
     if (packet.usage) usage = { ...usage, ...packet.usage };
@@ -291,12 +296,22 @@ function inspectedPassthrough(body: ReadableStream<Uint8Array>, options: StreamO
         buffer += value;
       }
     }
-  }, () => releaseReader(reader), options, () => lastActivity, (failure) => options.onFinish?.(usage, failure));
+  }, () => releaseReader(reader), options, () => lastActivity, (failure) => options.onFinish?.(usage, failure, chars));
 }
 
-/** Preserve native SSE bytes. Without an inspector, only watch delimiters for safe idle pings. */
-export function passthroughStream(body: ReadableStream<Uint8Array>, options: StreamOptions, inspect?: NativeFrameInspector) {
+/** Native usage observation must never delay, rewrite or reject a chunk. */
+export function passthroughStream(body: ReadableStream<Uint8Array>, options: StreamOptions, inspect?: NativeFrameInspector, observe?: NativeFrameInspector) {
   if (inspect) return inspectedPassthrough(body, options, inspect);
+  let usage: UpstreamUsage | undefined;
+  let chars = 0;
+  const decoder = new TextDecoder();
+  const parser = observe && createParser({ maxBufferSize: MAX_SSE_BUFFER, onEvent(event) {
+    try {
+      const packet = observe(event);
+      if (packet?.usage) usage = packet.usage;
+      chars += packet?.chars ?? 0;
+    } catch { /* Forward unrecognized frames unchanged. */ }
+  } });
   const reader = body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal: options.signal }).getReader();
   let lastActivity = Date.now();
   let tail = 0;
@@ -306,10 +321,12 @@ export function passthroughStream(body: ReadableStream<Uint8Array>, options: Str
       if (done) return { done: true };
       if (!value.byteLength) continue;
       lastActivity = Date.now();
+      try { parser?.feed(decoder.decode(value, { stream: true })); }
+      catch { parser?.reset(); } // An oversized event only affects metering.
       for (let i = Math.max(0, value.byteLength - 4); i < value.byteLength; i++) tail = (tail << 8) | value[i]!;
       return { data: value };
     }
   }, () => releaseReader(reader), options, () => lastActivity,
-    (failure) => options.onFinish?.(undefined, failure),
+    (failure) => options.onFinish?.(usage, failure, chars),
     () => (tail & 0xffff) === 0x0a0a || (tail & 0xffffff) === 0x0a0d0a || tail === 0x0d0a0d0a);
 }

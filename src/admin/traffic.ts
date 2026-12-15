@@ -4,7 +4,7 @@ import { failureReason, terminalId } from '../usage';
 
 export type LogRow = Omit<UsageLogEntry, "streamed"> & { streamed: number; attemptsJson: string | null };
 export const logQuery = `SELECT request_id AS requestId, account_id AS accountId, router_key_id AS routerKeyId,
-  (SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id) AS keyName,
+  coalesce(token_name,(SELECT label FROM router_keys WHERE router_keys.id = usage_logs.router_key_id)) AS keyName,
   requested_model AS requestedModel, provider, upstream_model AS upstreamModel, error_reason AS reason, intended_target AS intendedTarget,
   attempts AS attemptsJson, http_status AS httpStatus, error_code AS errorCode, endpoint_detail AS endpointDetail, streamed, latency_ms AS latencyMs,
   prompt_tokens AS promptTokens, completion_tokens AS completionTokens, cached_tokens AS cachedTokens,

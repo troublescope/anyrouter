@@ -59,6 +59,51 @@ async function config() {
 }
 
 describe("admin dashboard", () => {
+  it('validates, saves and clears key budgets without changing model scope', async () => {
+    const created = await admin('/api/keys', {method:'POST',body:{label:'team',allowedModels:['chat']}});
+    const { key } = await created.json<CreatedRouterKey>();
+    const path = `/api/keys/${key.id}/budget`;
+    const body = {dailyUsd:0.25,monthlyUsd:3,budgetAction:'block'};
+    expect((await admin(path,{method:'PUT',body:{...body,dailyUsd:-1}})).status).toBe(400);
+    expect((await admin(path,{method:'PUT',body})).status).toBe(204);
+    expect((await config()).keys[0]).toMatchObject({...body,allowedModels:['chat']});
+    const cleared = {dailyUsd:null,monthlyUsd:null,budgetAction:'warn'};
+    expect((await admin(path,{method:'PUT',body:cleared})).status).toBe(204);
+    expect((await config()).keys[0]).toMatchObject(cleared);
+  });
+
+  it('protects manual prices through sync, updates changed rows and keeps stale prices on network errors', async () => {
+    expect((await admin('/api/pricing',{auth:''})).status).toBe(401);
+    const body = {model_id:'OpenAI/GPT-4o',input_per_m:1,output_per_m:7};
+    expect((await admin('/api/pricing',{method:'PUT',body})).status).toBe(204);
+    let rate = 2;
+    fetchMock.mockImplementation(async url => String(url).includes('githubusercontent')
+      ? Response.json({'gpt-4o':{input_cost_per_token:rate/1e6,output_cost_per_token:0.000005,cache_creation_input_token_cost:0.000003}})
+      : Response.json({data:[{id:'openai/gpt-4o',pricing:{prompt:'0.000002',completion:'0.000005',input_cache_read:'0.000001'}}]}));
+    const sync = async () => (await admin('/api/pricing/sync',{method:'POST',body:{}})).json();
+    expect(await sync()).toMatchObject([{added:1,failed:false},{added:1,failed:false}]);
+    rate = 4;
+    expect(await sync()).toMatchObject([{updated:1},{updated:0}]);
+    fetchMock.mockRejectedValue(new Error('Offline'));
+    expect(await sync()).toMatchObject([{failed:true},{failed:true}]);
+    expect(await (await admin('/api/pricing')).json()).toMatchObject([
+      {model_id:'gpt-4o',source:'manual',input_per_m:1}, {source:'litellm',input_per_m:4,cache_write_per_m:3},
+      {source:'openrouter',cache_read_per_m:1},
+    ]);
+    expect((await admin('/api/pricing?model_id=gpt-4o',{method:'DELETE'})).status).toBe(204);
+    expect(await (await admin('/api/pricing')).json()).toHaveLength(2);
+  });
+
+  it('filters UTC cost groups and preserves unknown prices', async () => {
+    await env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,provider,http_status,streamed,latency_ms,prompt_tokens,completion_tokens,token_name,cost_usd)
+      VALUES ('one','model','openai',200,0,0,1,2,'team',0.1),('two','model','openai',200,0,0,2,3,'team',NULL),
+      ('three','model','openai',200,0,0,1,3,'other',1)`).run();
+    expect(await (await admin('/api/costs?token_name=team&model=model&provider=openai')).json()).toMatchObject({
+      today:0.1,week:0.1,month:0.1,daily:[{tokens:8,unknown:1}],keys:[{name:'team',cost:0.1}],models:[{name:'model',requests:2}],
+    });
+    expect(await (await admin('/api/costs?from=2020-01-01&to=2020-01-02')).json()).toMatchObject({daily:[],recent:[]});
+    expect((await admin('/api/costs?from=invalid')).status).toBe(400);
+  });
   it.each(["1h", "24h", "7d"] as const)("serves valid traffic contracts for legacy-null, empty and populated rows (%s)", async range => {
     const empty = await (await exports.default.fetch(`${origin}/admin/api/traffic?range=${range}`, {
       headers: { Authorization: validAuth, "X-Traffic-Cursor": "0" },

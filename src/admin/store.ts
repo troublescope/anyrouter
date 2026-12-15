@@ -21,14 +21,10 @@ type AccountRow = Pick<ProviderAccount, "id" | "label" | "provider"> & {
   proxy_url: string | null;
 };
 
-export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt, allowed_models AS allowedModelsText`;
+export const keyFields = `id, label, created_at AS createdAt, expires_at AS expiresAt, revoked_at AS revokedAt, allowed_models AS allowedModelsText,
+  daily_usd AS dailyUsd, monthly_usd AS monthlyUsd, budget_action AS budgetAction`;
 
-export interface RouterKeyRow {
-  id: string;
-  label: string;
-  createdAt: number;
-  expiresAt: number | null;
-  revokedAt: number | null;
+export interface RouterKeyRow extends Omit<RouterKey, 'allowedModels'> {
   allowedModelsText: string | null;
 }
 

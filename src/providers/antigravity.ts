@@ -218,7 +218,7 @@ function mapResponse(payload: unknown, call: ProviderCall): object {
       });
     }
   }
-  const usage = isRecord(payload.usageMetadata) ? payload.usageMetadata : {};
+  const usage = geminiUsage(response.usageMetadata ?? payload.usageMetadata);
   return {
     id: `chatcmpl-${crypto.randomUUID().slice(0, 8)}`,
     object: "chat.completion",
@@ -229,11 +229,18 @@ function mapResponse(payload: unknown, call: ProviderCall): object {
       message: { role: "assistant", content: text || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
       finish_reason: toolCalls.length ? "tool_calls" : finishReason(candidate.finishReason),
     }],
-    usage: {
-      prompt_tokens: Number(usage.promptTokenCount ?? 0),
-      completion_tokens: Number(usage.candidatesTokenCount ?? 0),
-      total_tokens: Number(usage.totalTokenCount ?? (Number(usage.promptTokenCount ?? 0) + Number(usage.candidatesTokenCount ?? 0))),
-    },
+    usage,
+  };
+}
+
+function geminiUsage(raw: unknown) {
+  if (!isRecord(raw)) return undefined;
+  const thoughts = typeof raw.thoughtsTokenCount === 'number' ? raw.thoughtsTokenCount : 0;
+  return {
+    ...(typeof raw.promptTokenCount === 'number' ? { prompt_tokens: raw.promptTokenCount } : {}),
+    ...(typeof raw.candidatesTokenCount === 'number' ? { completion_tokens: raw.candidatesTokenCount + thoughts } : {}),
+    ...(typeof raw.totalTokenCount === 'number' ? { total_tokens: raw.totalTokenCount } : {}),
+    ...(typeof raw.cachedContentTokenCount === 'number' ? { prompt_tokens_details: { cached_tokens: raw.cachedContentTokenCount } } : {}),
   };
 }
 
@@ -294,11 +301,7 @@ function mapStreamChunk(payload: unknown, call: ProviderCall, state: StreamState
   if (text) delta.content = text;
   if (toolCalls.length) delta.tool_calls = toolCalls;
   const rawUsage = isRecord(response.usageMetadata) ? response.usageMetadata : payload.usageMetadata;
-  const usage = isRecord(rawUsage) ? {
-    ...(typeof rawUsage.promptTokenCount === "number" ? { prompt_tokens: rawUsage.promptTokenCount } : {}),
-    ...(typeof rawUsage.candidatesTokenCount === "number" ? { completion_tokens: rawUsage.candidatesTokenCount } : {}),
-    ...(typeof rawUsage.totalTokenCount === "number" ? { total_tokens: rawUsage.totalTokenCount } : {}),
-  } : undefined;
+  const usage = geminiUsage(rawUsage);
   const finish = terminal ? (state.nextTool && candidate.finishReason === "STOP" ? "tool_calls" : finishReason(candidate.finishReason)) : null;
   const chunks = text || toolCalls.length || terminal ? [{
     id: state.id, object: "chat.completion.chunk", created: call.created, model: call.input.model,

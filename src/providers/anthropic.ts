@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { outputLength } from '../cost';
 import type { ChatRequest } from "../api/chat-schema";
 import { checkPayloadError, isRecord, UpstreamError } from "./types";
 import type { EventMapper, NativeFrameInspector, ProviderAdapter, ProviderCall } from "./types";
@@ -125,7 +126,8 @@ const usageSchema = z.object({
   cache_creation_input_tokens: tokenCount.nullish(),
   cache_read_input_tokens: tokenCount.nullish(),
 });
-const messageStart = z.object({ id: z.string().min(1), usage: usageSchema });
+const partialUsage = usageSchema.partial();
+const messageStart = z.object({ id: z.string().min(1), usage: partialUsage.nullish().transform(value => value ?? {}) });
 const blockSchema = z.looseObject({ type: z.string() });
 const toolUseSchema = z.object({ id: z.string(), name: z.string(), input: z.record(z.string(), z.unknown()) });
 const textSchema = z.object({ text: z.string() });
@@ -140,18 +142,18 @@ const blockDelta = z.object({ index: z.int().nonnegative(), delta: blockSchema }
 const blockStop = z.object({ index: z.int().nonnegative() });
 const messageDelta = z.object({
   delta: z.object({ stop_reason: z.string().nullish() }),
-  usage: usageSchema.partial().optional(),
+  usage: partialUsage.nullish(),
 });
 const jsonDelta = z.object({ partial_json: z.string() });
 
-type AnthropicUsage = z.infer<typeof usageSchema>;
+type AnthropicUsage = Partial<z.infer<typeof usageSchema>>;
 
 function tokenUsage(usage: AnthropicUsage) {
-  const prompt_tokens = usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
+  const prompt_tokens = usage.input_tokens == null ? undefined : usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
   const completion_tokens = usage.output_tokens;
   const hasCacheDetails = usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null;
   return {
-    prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens,
+    prompt_tokens, completion_tokens, total_tokens: prompt_tokens == null || completion_tokens == null ? undefined : prompt_tokens + completion_tokens,
     ...(hasCacheDetails ? {
       prompt_tokens_details: {
         ...(usage.cache_read_input_tokens != null ? { cached_tokens: usage.cache_read_input_tokens } : {}),
@@ -270,20 +272,21 @@ export function inspectAnthropicStream(): NativeFrameInspector {
     switch (payload.type ?? event) {
       case "ping": return;
       case "message_start":
-        usage = usageSchema.safeParse(isRecord(payload.message) ? payload.message.usage : undefined).data;
+        usage = partialUsage.safeParse(isRecord(payload.message) ? payload.message.usage : undefined).data ?? {};
         break;
       case "message_delta": {
-        const delta = usageSchema.partial().safeParse(payload.usage).data;
-        if (usage && delta) usage = { ...usage, ...delta };
+        const delta = partialUsage.safeParse(payload.usage).data;
+        if (delta) usage = { ...usage, ...delta };
         break;
       }
       case "message_stop": return { terminal: true };
     }
-    return { usage: usage && tokenUsage(usage) };
+    return { usage: usage && tokenUsage(usage), chars: outputLength(payload.delta ?? payload.content_block) };
   };
 }
 
 export const anthropic: ProviderAdapter = {
+  observeNativeStream: inspectAnthropicStream,
   models(apiKey) {
     return {
       url: "https://api.anthropic.com/v1/models",

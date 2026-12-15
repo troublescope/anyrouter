@@ -20,6 +20,7 @@ import type { FirecrawlEnv } from "./firecrawl";
 import { mcp } from "./mcp";
 import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
 import { routeChat, type RouteChatMeta } from "./router";
+import { autoSyncPrices } from './pricing';
 import { findRouterKey, listModels } from "./storage";
 import { refreshCatalogBatch } from "./catalog";
 import { bumpCounter, bumpSizeBucket, enqueueUsageLog } from "./usage";
@@ -40,7 +41,7 @@ async function scheduledCatalogRefresh(env: Env, ctx: ExecutionContext): Promise
 }
 
 const MAX_CHAT_BYTES = 1024 * 1024;
-type GatewayEnv = { Bindings: Env; Variables: { rejection?:string; requestId: string; routerKeyId: string | null; routerKeyScope: string[] | null; routerHop: RouterHop } };
+type GatewayEnv = { Bindings: Env; Variables: { rejection?:string; requestId: string; routerKeyId: string | null; tokenName?: string; routerKeyScope: string[] | null; routerHop: RouterHop } };
 const app = new Hono<GatewayEnv>();
 
 function routingMeta(c: Context<GatewayEnv>): RouteChatMeta {
@@ -48,6 +49,7 @@ function routingMeta(c: Context<GatewayEnv>): RouteChatMeta {
   try { ctx = c.executionCtx; } catch { /* Direct app.fetch without a runtime context. */ }
   return {
     routerKeyId: c.var.routerKeyId ?? null,
+    tokenName: c.var.tokenName,
     allowedModels: c.var.routerKeyScope ?? null,
     routerHop: c.var.routerHop,
     noCompress: c.req.header("x-anyrouter-no-compress") === "1",
@@ -85,7 +87,7 @@ const v1Cors = cors({
   },
   allowMethods: ["GET", "HEAD", "POST", "OPTIONS"],
   allowHeaders: ["authorization", "x-api-key", "content-type", "anthropic-version", "anthropic-beta", "x-anyrouter-no-compress", "x-goog-api-key"],
-  exposeHeaders: ["x-anyrouter-saved-tokens"],
+  exposeHeaders: ["x-anyrouter-saved-tokens", "x-anyrouter-budget"],
   maxAge: 600,
 });
 app.use("/v1/*", v1Cors);
@@ -103,7 +105,7 @@ const logRejection = async (c:Context<GatewayEnv>,next:Next) => {
   const errorCode = c.var.rejection;
   if (c.req.method !== 'POST' || !errorCode) return;
   const httpStatus = c.res.status;
-  enqueueUsageLog(c.env.DB, {requestId:c.var.requestId,routerKeyId:c.var.routerKeyId ?? null,requestedModel:'—',
+  enqueueUsageLog(c.env.DB, {requestId:c.var.requestId,routerKeyId:c.var.routerKeyId ?? null,tokenName:c.var.tokenName,requestedModel:'—',
     attempts:[],accountId:null,provider:null,upstreamModel:null,httpStatus,errorCode,streamed:false,
     latencyMs:Date.now()-start,promptTokens:null,completionTokens:null,cachedTokens:null,costUsdMicros:null},routingMeta(c).waitUntil);
 };
@@ -124,6 +126,11 @@ const v1Auth = async (c: Context<GatewayEnv>, next: Next) => {
     });
   }
   c.set("routerKeyId", key.id);
+  c.set('tokenName', key.label);
+  if (key.budget && c.req.method === 'POST') {
+    if (key.budget === 'block') return reject(c)(429, 'budget_exceeded', 'Router API key budget reached');
+    c.header('X-AnyRouter-Budget', 'exceeded');
+  }
   c.set("routerKeyScope", key.allowedModels);
   if (c.req.method === "POST" && Number(c.req.header("content-length")) > MAX_CHAT_BYTES) {
     return reject(c)(413, "body_too_large", "Maximum request body is 1 MiB");
@@ -382,7 +389,17 @@ app.onError((_error, c) => {
 
 // Named export: tests call app.request directly; default serves fetch + cron.
 export { app };
+let started = false;
 export default {
-  fetch: (request, env, ctx) => app.fetch(request, env, ctx),
-  scheduled: (_controller, env, ctx) => scheduledCatalogRefresh(env, ctx),
+  fetch(request, env, ctx) {
+    if (!started) {
+      started = true;
+      ctx.waitUntil(autoSyncPrices(env.DB));
+    }
+    return app.fetch(request, env, ctx);
+  },
+  scheduled(_controller, env, ctx) {
+    ctx.waitUntil(autoSyncPrices(env.DB));
+    return scheduledCatalogRefresh(env, ctx);
+  },
 } satisfies ExportedHandler<Env>;

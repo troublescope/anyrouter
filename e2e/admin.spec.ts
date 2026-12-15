@@ -43,19 +43,26 @@ for (const width of [360, 390, 768, 1280]) for (const theme of ["light", "dark"]
     }, { theme, lang });
     await page.route("**/admin/api/**", route => route.fulfill({ json: populated }));
     await page.route("**/admin/api/traffic*", route => route.fulfill({ json: traffic }));
+    await page.route('**/admin/api/costs*', route => route.fulfill({json: {
+      today: 0.012, week: 0.36, month: 1.21,
+      daily: [{name:'2026-12-14',tokens:4500,cost:0.012,unknown:1}],
+      models: [{name:'openai/gpt-4o',tokens:4500,cost:0.012}], keys: [{name:'Development',tokens:4500,cost:0.012}],
+      recent: [{id:'req',created_at:1797310000,model:'openai/gpt-4o',provider:'openrouter',status:200,token_name:'Development',
+        input_tokens:4500,output_tokens:10,cache_write_tokens:0,cost_usd:null,estimated:1}],
+    }}));
     await page.goto("./");
     await page.locator(".traffic").waitFor();
     await page.addScriptTag({ path: axe });
     await expect(page.locator("html")).toHaveAttribute("lang", lang);
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 9; i++) {
       if (width < 768) {
         await page.locator(".rail-menu-btn").click();
         if (!i) {
           const drawer = page.locator("dialog.drawer");
           await expect(drawer).toHaveAttribute("aria-modal", "true");
-          await expect(drawer.locator("nav button")).toHaveCount(8);
-          expect(await drawer.locator("nav button").evaluateAll(items => items.map(item => item.clientHeight))).toEqual(Array(8).fill(48));
+          await expect(drawer.locator("nav button")).toHaveCount(9);
+          expect(await drawer.locator("nav button").evaluateAll(items => items.map(item => item.clientHeight))).toEqual(Array(9).fill(48));
           expect(await drawer.locator("nav").evaluate(nav => nav.scrollHeight-nav.clientHeight)).toBe(0);
           await audit(page);
           if (width === 390) await page.screenshot({path:info.outputPath("drawer.png")});
@@ -84,6 +91,35 @@ for (const width of [360, 390, 768, 1280]) for (const theme of ["light", "dark"]
     expect(errors).toEqual([]);
   });
 }
+
+test('costs use the selected currency and manual edits keep USD rates', async ({ page }) => {
+  await page.route('**/admin/api/**', route => route.fulfill({ json: populated }));
+  await page.route('**/admin/api/traffic*', route => route.fulfill({ json: traffic }));
+  await page.route('**/admin/api/costs*', route => route.fulfill({json: {
+    today:1,week:2,month:3,daily:[],models:[],keys:[],recent:[],
+  }}));
+  let price = { model_id:'chat', provider:'', source:'litellm', input_per_m:1, output_per_m:5, is_override:0 };
+  await page.route('**/admin/api/pricing', route => {
+    if (route.request().method() === 'PUT') {
+      price = {...route.request().postDataJSON(),source:'manual',is_override:1};
+      return route.fulfill({ status:204 });
+    }
+    return route.fulfill({json:[price]});
+  });
+  await page.goto('./');
+  await page.getByRole('button',{name:'Cost & Usage'}).click();
+  await page.getByRole('button',{name:'IDR'}).click();
+  await page.getByLabel('IDR per USD').fill('15000');
+  await page.getByLabel('IDR per USD').blur();
+  await expect(page.locator('.stat-value').first()).toContainText('15,000');
+  await page.getByRole('button',{name:'Manage prices'}).click();
+  await page.getByRole('button',{name:'Edit',exact:true}).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Input',{exact:true}).fill('2.5');
+  await dialog.getByRole('button',{name:'Save changes'}).click();
+  await expect(page.getByRole('cell',{name:'manual'})).toBeVisible();
+  expect(price).toMatchObject({model_id:'chat', input_per_m:2.5,output_per_m:5,cache_read_per_m:null,cache_write_per_m:null});
+});
 
 async function attached(page:Page) {
   const endpoints = await page.locator('.flow').evaluate(flow => {
@@ -255,18 +291,19 @@ test.describe('touch grip',()=>{
   });
 });
 
-test('switches EN to ID and back across all eight production pages without missing translations', async ({page}) => {
+test('switches EN to ID and back across all production pages without missing translations', async ({page}) => {
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.setViewportSize({width:1280,height:900});
   await page.route('**/admin/api/**', route => route.fulfill({json:populated}));
   await page.route('**/admin/api/traffic*', route => route.fulfill({json:traffic}));
+  await page.route('**/admin/api/costs*', route => route.fulfill({json:{today:null,week:null,month:null,daily:[],models:[],keys:[],recent:[]}}));
   await page.goto('./');
   for (const lang of ['id','en']) {
     await page.getByRole('button',{name:lang.toUpperCase(),exact:true}).click();
     await expect(page.locator('html')).toHaveAttribute('lang',lang);
     const catalog = createRequire(import.meta.url)(`../messages/${lang}.json`);
-    const titles = ['sidebar_dashboard','sidebar_agent_setup','sidebar_providers','sidebar_models',
+    const titles = ['sidebar_dashboard','cost_title','sidebar_agent_setup','sidebar_providers','sidebar_models',
       'sidebar_combos','sidebar_router_keys','sidebar_webfetch','token_saver_title'];
     for (const key of titles) {
       await page.locator('nav:visible button').filter({hasText:catalog[key]}).click();

@@ -19,7 +19,9 @@ import { decryptCustomHeaders, readCustomProvider, validateCustomBaseUrl } from 
 import { OPENAI_COMPATIBLE_BASES } from "./providers/openai";
 import { redactUpstreamError } from "./redact";
 import { findTargets, readProviderKeys, type RouteTarget } from "./storage";
-import { enqueueUsageLog } from "./usage";
+import { enqueueUsageLog, logTokens } from "./usage";
+import { tokenCounts, type TokenCounts } from './cost';
+import type { UpstreamUsage } from './providers/types';
 import type { TrafficAttempt } from "./admin/contracts";
 
 export type PassthroughKind = "embeddings" | "images";
@@ -27,6 +29,7 @@ const PASSTHROUGH_TIMEOUT_MS = 10 * 60_000;
 
 export interface PassthroughMeta {
   routerKeyId?: string | null;
+  tokenName?: string;
   allowedModels?: string[] | null;
   waitUntil?: (promise: Promise<unknown>) => void;
   /** Worker origin, for the custom base-URL self-reference guard. */
@@ -75,12 +78,13 @@ export async function routePassthrough(
   const attempts: TrafficAttempt[] = [];
   const record = (fields: {
     accountId: string | null; provider: string | null; upstreamModel: string | null;
-    httpStatus: number; errorCode: string | null; promptTokens?: number | null;
+    httpStatus: number; errorCode: string | null; tokens?: TokenCounts;
   }) => {
     enqueueUsageLog(env.DB, {
       attempts,
       requestId,
       routerKeyId: meta.routerKeyId ?? null,
+      tokenName: meta.tokenName,
       accountId: fields.accountId,
       requestedModel: model,
       provider: fields.provider,
@@ -89,10 +93,7 @@ export async function routePassthrough(
       errorCode: fields.errorCode,
       streamed: false,
       latencyMs: Date.now() - startedAt,
-      promptTokens: fields.promptTokens ?? null,
-      completionTokens: null,
-      cachedTokens: null,
-      costUsdMicros: null,
+      ...logTokens(fields.tokens),
       savedTokens: 0,
       savedChars: 0,
       compressionFailures: 0,
@@ -185,15 +186,16 @@ export async function routePassthrough(
       headers: { "Content-Type": response.headers.get("content-type") ?? "application/json" },
     });
     if (response.ok) {
-      let promptTokens: number | null = null;
+      let usage: UpstreamUsage | undefined;
       try {
-        const parsed: unknown = JSON.parse(text);
-        const usage = parsed && typeof parsed === "object" ? (parsed as { usage?: { prompt_tokens?: unknown } }).usage : undefined;
-        if (typeof usage?.prompt_tokens === "number") promptTokens = usage.prompt_tokens;
+        usage = JSON.parse(text)?.usage;
       } catch { /* non-JSON success body: usage stays unknown */ }
+      const input = body.input ?? body.prompt ?? '';
+      const chars = typeof input === 'string' ? input.length : JSON.stringify(input).length;
+      const tokens = tokenCounts(kind === 'embeddings' ? { completion_tokens: 0, ...usage } : usage, Math.ceil(chars / 4), 0);
       record({
         accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model,
-        httpStatus: response.status, errorCode: null, promptTokens,
+        httpStatus: response.status, errorCode: null, tokens,
       });
       return relay;
     }

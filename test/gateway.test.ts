@@ -87,6 +87,7 @@ beforeEach(async () => {
   anthropicId = crypto.randomUUID();
   await env.DB.batch([
     env.DB.prepare("DELETE FROM provider_models"),
+    env.DB.prepare('DELETE FROM model_pricing'),
     env.DB.prepare("DELETE FROM models"),
     env.DB.prepare("DELETE FROM provider_accounts"),
     env.DB.prepare("DELETE FROM router_keys"),
@@ -99,6 +100,80 @@ beforeEach(async () => {
       ('openai-only', 1, ?, 'upstream-openai'), ('claude-only', 1, ?, 'upstream-claude'),
       ('disabled', 1, ?, 'upstream-openai')`).bind(openaiId, anthropicId, openaiId, anthropicId, openaiId),
   ]);
+});
+
+it('warns or blocks only after recorded usage reaches a key budget', async () => {
+  await env.DB.prepare(`INSERT INTO usage_logs(request_id,router_key_id,requested_model,http_status,streamed,latency_ms,cost_usd)
+    VALUES ('budget-test','client','openai-only',200,0,0,0.5)`).run();
+  await env.DB.prepare(`UPDATE router_keys SET daily_usd=0.5 WHERE id='client'`).run();
+  upstream.mockImplementationOnce(async () => openaiCompletion());
+  const warning = await chat('openai-only');
+  expect(warning.status).toBe(200);
+  expect(warning.headers.get('X-AnyRouter-Budget')).toBe('exceeded');
+  await env.DB.prepare(`UPDATE router_keys SET daily_usd=NULL,monthly_usd=0.3,budget_action='block' WHERE id='client'`).run();
+  expect((await chat('openai-only')).status).toBe(429);
+  expect(upstream).toHaveBeenCalledTimes(1);
+});
+
+it('prices OpenAI usage internally, hides unsolicited usage and freezes the snapshot', async () => {
+  await env.DB.prepare(`INSERT INTO model_pricing(model_id,source,input_per_m,output_per_m,cache_read_per_m)
+    VALUES('upstream-openai','litellm',2,5,0.5)`).run();
+  upstream.mockImplementationOnce(async () => sse(openaiFrame({ content: 'Hello' }), openaiFrame({}, 'stop'),
+    `data: ${JSON.stringify({object:'chat.completion.chunk', id:'chatcmpl_test', choices:[],
+      usage:{prompt_tokens:20,completion_tokens:4,prompt_tokens_details:{cached_tokens:10},cost:50,buyer_cost_micro:0}})}\n\n`, 'data: [DONE]\n\n'));
+  const ctx = createExecutionContext();
+  const response = await app.request('/v1/chat/completions', { method:'POST', headers,
+    body: JSON.stringify({ model:'openai-only', messages, stream:true }) }, env, ctx);
+  expect(await response.text()).not.toContain('usage');
+  expect(requestBody(0).stream_options.include_usage).toBe(true);
+  await waitOnExecutionContext(ctx);
+  await env.DB.prepare('UPDATE model_pricing SET input_per_m=15').run();
+  expect(await env.DB.prepare(`SELECT cost_usd,estimated,token_name,json_extract(price_snapshot,'$.input_per_m') AS rate
+    FROM usage_logs WHERE id=?`).bind(response.headers.get('x-request-id')).first()).toEqual({
+    cost_usd:45e-6, estimated:0, token_name:'test client', rate:2,
+  });
+});
+
+it.each([false,true])('logs locally priced Anthropic cache reads and writes (stream=%s)', async stream => {
+  await env.DB.prepare(`INSERT INTO model_pricing(model_id,source,input_per_m,output_per_m,cache_read_per_m,cache_write_per_m)
+    VALUES('upstream-claude','manual',2,8,0.5,3)`).run();
+  upstream.mockImplementationOnce(async () => stream ? sse(
+    claudeFrame('message_start',{message:{id:'msg_test',usage:{input_tokens:4, cache_creation_input_tokens:2, cache_read_input_tokens:3}}}),
+    claudeFrame('message_delta',{delta:{stop_reason:'end_turn'},usage:{output_tokens:5}}),claudeFrame('message_stop')) : claudeCompletion());
+  const ctx = createExecutionContext();
+  const response = await app.request('/v1/chat/completions', {method:'POST',headers,
+    body:JSON.stringify({model:'claude-only',messages,stream})}, env, ctx);
+  await response.text();
+  await waitOnExecutionContext(ctx);
+  expect(await env.DB.prepare(`SELECT cost_usd,estimated,input_tokens,output_tokens,cached_tokens,cache_write_tokens
+    FROM usage_logs WHERE id=?`).bind(response.headers.get('x-request-id')).first()).toEqual({
+    cost_usd:55.5e-6, estimated:0, input_tokens:7, output_tokens:5, cached_tokens:3, cache_write_tokens:2,
+  });
+});
+
+it('reads native Anthropic stream usage while preserving wire bytes', async () => {
+  const wire = claudeFrame('message_start',{message:{id:'msg_native',usage:{input_tokens:100,cache_read_input_tokens:24}}})
+    + claudeFrame('content_block_delta',{delta:{type:'text_delta',text:'Hello π'}})
+    + claudeFrame('message_delta',{usage:{output_tokens:7}}) + claudeFrame('message_stop');
+  upstream.mockImplementationOnce(async () => sse(wire));
+  const ctx = createExecutionContext();
+  const response = await app.request('/v1/messages', {method:'POST',headers,
+    body:JSON.stringify({model:'claude-only',messages,max_tokens:32,stream:true})}, env, ctx);
+  expect(await response.text()).toBe(wire);
+  await waitOnExecutionContext(ctx);
+  expect(await env.DB.prepare('SELECT estimated,input_tokens,output_tokens,cached_tokens FROM usage_logs WHERE id=?')
+    .bind(response.headers.get('x-request-id')).first()).toEqual({estimated:0,input_tokens:124,output_tokens:7,cached_tokens:24});
+});
+
+it.each([false,true])('estimates usage for unknown models without assigning a price (stream=%s)', async stream => {
+  upstream.mockImplementationOnce(async () => stream ? sse(openaiFrame({content:'hell'}),openaiFrame({content:'o'},'stop'),'data: [DONE]\n\n') : openaiCompletion());
+  const ctx = createExecutionContext();
+  const response = await app.request('/v1/chat/completions', {method:'POST',headers,
+    body:JSON.stringify({model:'openai-only',messages,stream})}, env, ctx);
+  await response.text();
+  await waitOnExecutionContext(ctx);
+  expect(await env.DB.prepare('SELECT cost_usd,estimated,input_tokens,output_tokens FROM usage_logs WHERE id=?')
+    .bind(response.headers.get('x-request-id')).first()).toEqual({cost_usd:null,estimated:1,input_tokens:2,output_tokens:2});
 });
 
 afterEach(() => vi.unstubAllGlobals());

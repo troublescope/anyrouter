@@ -99,9 +99,15 @@ Translators (src/providers/{openai,anthropic,agentrouter,freepi,antigravity}.ts,
 Usage logging (src/usage.ts, src/router.ts)
   - Final rows are collected for 25 ms (up to 32 per batch) and inserted by one
     D1 statement via `ctx.waitUntil`. There is no request-path D1 telemetry write.
-  - Metrics come from the parsed completion or stream. Only built-in Anthropic's
-    native Messages SSE path records status and latency without reading usage frames.
-  - Cost uses provider usage when available, otherwise the existing model-rate estimate.
+  - Completion and stream adapters report token counts. A passive parser observes native
+    Anthropic SSE usage while forwarding the original bytes. Missing text counts are
+    estimated at four characters per token and marked `estimated`.
+  - Each batch looks up local prices once. `src/cost.ts` charges input, cache reads,
+    cache writes and output in USD. Provider-reported charges are ignored. A missing
+    rate leaves cost null. Priced rows retain a JSON snapshot of the selected rates.
+  - `src/pricing.ts` refreshes LiteLLM and OpenRouter on the first fetch and when due
+    on cron. A D1 lease coordinates isolates. Manual overrides have highest priority.
+  - Auth checks recorded USD spend for keys with daily or monthly UTC budgets.
   - MCP also passes waitUntil to routeChat for usage and routing health writes.
 
 Admin (src/admin/{access,routes,store,schema,contracts}.ts)
@@ -116,6 +122,9 @@ Admin (src/admin/{access,routes,store,schema,contracts}.ts)
     with encrypted extra headers and an editable, saved model catalog (see below).
   - GET /api/config aggregates accounts/combos/keys + full-table usage summary + recent logs +
     per-account metrics + catalog discovery (store.ts:17-110).
+  - GET /api/costs returns filtered usage groups and recent charges. /api/pricing
+    lists and edits rates, POST /api/pricing/sync triggers an immediate refresh, and
+    PUT /api/keys/:id/budget sets or clears limits.
 
 Catalog discovery (src/catalog.ts)
   - Per enabled account: decrypt key → adapter.models() → GET/POST with 5 s timeout →
@@ -147,8 +156,8 @@ Firecrawl (src/firecrawl.ts)
 | `ANTIGRAVITY_CLIENT_SECRET` | secret (optional, NOT in wrangler.toml required list) | — | Read only from env bindings via `resolveAntigravityClientSecret(env)` (antigravity-oauth.ts), threaded from admin login (admin/routes.ts) and provider `models()` call sites (catalog.ts, admin/routes.ts); missing secret fails login clearly and logs on refresh. RATE_LIMIT_RPM var (wrangler.toml [vars], default 300) tunes the per-router-key limit in src/rate-limit.ts. |
 | (none) | — | `compatibility_flags=["fetch_redirect_error"]`, observability logs+traces on | Redirects on provider fetch become errors (execute.ts uses redirect:"error") |
 
-D1 schema (migrations 0001–0014): provider_accounts (including custom_config), models, model_routes,
-router_keys, usage_logs, provider_credentials, gateway_settings, provider_models.
+Core D1 tables include provider_accounts (including custom_config), models, model_routes,
+router_keys, usage_logs, provider_credentials, gateway_settings, provider_models, model_pricing and pricing_sync.
 Indexes: model_routes_account(account_id), usage_logs_time(created_at DESC),
 usage_logs_key_time(router_key_id, created_at DESC), usage_logs_account(account_id);
 PKs double as lookup indexes for router_keys.key_hash (UNIQUE), provider_models

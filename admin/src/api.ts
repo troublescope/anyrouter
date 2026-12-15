@@ -1,6 +1,14 @@
 import type { AdminConfig, CreatedRouterKey, CustomProviderModel, RouterKey, TokenSaverSettings } from "../../src/admin/contracts";
 import { clearAdminCache } from "./cache";
 import type { TrafficData, TrafficRange } from "../../src/admin/contracts";
+import type { CostStats, ModelPrice, PriceInput, SyncResult } from '../../src/admin/contracts';
+
+export const loadCosts = (params: URLSearchParams) => request<CostStats>(`/costs?${params}`);
+export const loadPrices = () => request<ModelPrice[]>('/pricing');
+export const savePrice = (body: PriceInput) => request<void>('/pricing', { method: 'PUT', body });
+export const removePrice = ({model_id,provider}: ModelPrice) =>
+  request<void>(`/pricing?${new URLSearchParams({model_id,provider})}`, { method: 'DELETE' });
+export const syncPrices = () => request<SyncResult[]>('/pricing/sync', { method: 'POST', body: {} });
 
 export const loadTraffic = (range: TrafficRange, signal: AbortSignal, cursor?: number) =>
   request<TrafficData>(`/traffic?range=${range}`, { signal, cursor });
@@ -109,6 +117,8 @@ export interface AntigravitySession {
 
 export const createKey = (body: object) => request<CreatedRouterKey>("/keys", { method: "POST", body });
 export const updateKeyScope = (id: string, body: { allowedModels: string[] | null }) => request<{ key: RouterKey }>(`/keys/${encodeURIComponent(id)}`, { method: "PATCH", body });
+export const updateKeyBudget = (id: string, body: Pick<RouterKey,'dailyUsd'|'monthlyUsd'|'budgetAction'>) =>
+  request<void>(`/keys/${encodeURIComponent(id)}/budget`, {method:'PUT', body});
 // Hard-delete of an already-revoked key (server answers 409 for active keys).
 export const deleteKeyPermanently = (id: string) => request<void>(`/keys/${encodeURIComponent(id)}?permanent=true`, { method: "DELETE" });
 export const clearRevokedKeys = () => request<{ deleted: number }>("/keys/clear-revoked", { method: "POST", body: {} });

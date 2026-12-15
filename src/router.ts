@@ -23,7 +23,8 @@ import { UpstreamError, type ProviderAdapter, type ProviderCall, type UpstreamUs
 import { routingHealth, routingKeyId } from "./routing-health";
 import { findTargets, readProviderKeys, type RouteTarget } from "./storage";
 import { applyTokenSaver, readTokenSaverSettings } from "./token-saver";
-import { enqueueUsageLog, extractUsageMetrics } from "./usage";
+import { enqueueUsageLog, logTokens } from "./usage";
+import { tokenCounts, type TokenCounts } from './cost';
 import type { StreamMetrics, TrafficAttempt } from "./admin/contracts";
 
 function retryAfterUntil(value: string | null): number {
@@ -176,6 +177,7 @@ async function runSearchLoop(
 
 export interface RouteChatMeta {
   routerKeyId?: string | null;
+  tokenName?: string;
   /** null/undefined = unrestricted; array = only these client-visible models. */
   allowedModels?: string[] | null;
   routerHop?: RouterHop;
@@ -228,15 +230,13 @@ export async function routeChat(
     upstreamModel: string | null;
     httpStatus: number;
     errorCode: string | null;
-    promptTokens?: number | null;
-    completionTokens?: number | null;
-    cachedTokens?: number | null;
-    costUsdMicros?: number | null;
+    tokens?: TokenCounts;
   }) => {
     enqueueUsageLog(env.DB, {
       attempts,
       requestId,
       routerKeyId: routerKeyId ?? null,
+      tokenName: meta.tokenName,
       accountId: fields.accountId,
       requestedModel,
       provider: fields.provider,
@@ -248,10 +248,7 @@ export async function routeChat(
       endpointDetail: fields.accountId === endpointAccount ? endpointDetail : undefined,
       streamed: Boolean(streamed),
       latencyMs: Date.now() - startedAt,
-      promptTokens: fields.promptTokens ?? null,
-      completionTokens: fields.completionTokens ?? null,
-      cachedTokens: fields.cachedTokens ?? null,
-      costUsdMicros: fields.costUsdMicros ?? null,
+      ...logTokens(fields.tokens),
       savedTokens,
       savedChars,
       compressionFailures,
@@ -472,7 +469,7 @@ export async function routeChat(
           stream: {
             metrics,
             keepAliveMs: Number(env.SSE_KEEP_ALIVE_MS),
-            onFinish: (usage, failure) => {
+            onFinish: (usage, failure, outputChars) => {
               finished = true;
               if (tracking) health.track(requestId,null);
               finishAttempt(failure?.status ?? 200);
@@ -483,19 +480,31 @@ export async function routeChat(
                 ...account,
                 httpStatus: failure?.status ?? 200,
                 errorCode: failure ? (failure.status === 499 ? "client_disconnected" : STREAM_INCOMPLETE) : null,
-                ...extractUsageMetrics(usage, target.upstream_model, target.metadata),
+                tokens: tokenCounts(usage, promptTokens, outputChars ?? 0),
               });
             },
           },
         }));
       }
-      let usage: UpstreamUsage | undefined;
-      const onUsage = (value: UpstreamUsage | undefined) => { usage = value; };
+      let totals: TokenCounts | undefined;
+      let estimate = promptTokens;
+      const onUsage = (value: UpstreamUsage | undefined, chars: number) => {
+        const next = tokenCounts(value, estimate, chars);
+        if (!totals) totals = next;
+        else {
+          totals.inputTokens += next.inputTokens;
+          totals.completionTokens += next.completionTokens;
+          totals.cachedTokens += next.cachedTokens;
+          totals.cacheWriteTokens += next.cacheWriteTokens;
+          totals.estimated ||= next.estimated;
+        }
+      };
       let response: Response;
       if (input.search === "auto") {
         const searchCall = call;
         response = await runSearchLoop(env as FirecrawlEnv, providerInput, new Set(searchTools.map((tool) => tool.function.name)), signal, (current) => {
           const tokens = current === searchCall.input ? promptTokens : promptRequirements(current).promptTokens;
+          estimate = tokens;
           if (!fitsContext(target, current, tokens)) throw new UpstreamError(400, null, "context_length_exceeded");
           return executeProvider(adapter, limitCall({ ...searchCall, input: current }, target, tokens), apiKey, signal, { transport, onTtfb, onUsage, onEndpointMismatch, onSend });
         });
@@ -504,7 +513,7 @@ export async function routeChat(
       }
       finishAttempt(response.status);
       success();
-      record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model, target.metadata) });
+      record({ ...account, httpStatus: response.status, errorCode: null, tokens: totals });
       return withSavedHeader(response);
     } catch (error) {
       if (signal.aborted) {
@@ -546,7 +555,7 @@ export async function routeChat(
     const { target, usage } = incomplete;
     record({
       accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model,
-      httpStatus: 502, errorCode: STREAM_INCOMPLETE, ...extractUsageMetrics(usage, target.upstream_model, target.metadata),
+      httpStatus: 502, errorCode: STREAM_INCOMPLETE, tokens: usage && tokenCounts(usage, promptTokens, 0),
     });
     return meta.output ? errorResponse(502, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE) : withSavedHeader(sseResponse(INCOMPLETE_FRAME));
   }
