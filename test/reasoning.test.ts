@@ -34,13 +34,13 @@ it('treats fallback levels as hints and distinguishes images and unknowns', () =
   expect(classifyOffering('fp/unknown','freepi',undefined,settings)?.reasoningEfforts).toBeUndefined();
 });
 
-it('does not advertise Jarvis effort choices its live Responses API reports as high', () => {
-  const meta = classifyOffering('ja/gpt-6.1-sol', 'jarvis', undefined, settings);
-  expect(meta?.reasoningEfforts).toEqual(['high']);
+it('keeps all selectable effort choices for Jarvis models even when metadata reports high', () => {
+  const meta = classifyOffering('ja/gpt-6.1-sol', 'jarvis', { reasoningEfforts: ['high'], supportsReasoning: true }, settings);
+  expect(meta?.reasoningEfforts).toEqual(['low', 'medium', 'high']);
   expect(meta?.reasoningInferred).toBe(true);
-  expect(acceptsEffort(meta ?? undefined, 'low')).toBe(false);
+  expect(acceptsEffort(meta ?? undefined, 'low')).toBe(true);
   expect(acceptsEffort(meta ?? undefined, 'high')).toBe(true);
-  expect(classifyOffering('ja/gpt-6.3-astra', 'jarvis', undefined, settings)?.reasoningEfforts).toEqual(['high']);
+  expect(classifyOffering('ja/gpt-6.3-astra', 'jarvis', undefined, settings)?.reasoningEfforts).toEqual(['low', 'medium', 'high']);
 });
 
 it('translates nested chat effort and preserves Responses reasoning token usage', () => {

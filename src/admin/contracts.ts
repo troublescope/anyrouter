@@ -166,7 +166,6 @@ export interface ModelMetadata {
   supportsReasoning?: boolean;
   reasoningEfforts?: string[];
   reasoningInferred?: boolean;
-  strictReasoningEfforts?: boolean;
   /** Image generation (upstream output_modalities or static table). */
   supportsImageGen?: boolean;
   /** Client-facing class for /v1/models filters and dashboard badges. */
