@@ -201,11 +201,34 @@ describe("gateway", () => {
     ]);
   });
 
-  it.each([400,413,422])('avoids replaying a rejected stream (%i)',async status=>{
+  it.each([413,422])('avoids replaying a rejected stream (%i)',async status=>{
     upstream.mockImplementation(async()=>Response.json({error:{message:'Invalid parameter'}},{status}));
     const response=await chat('combo',{stream:true});
     expect(response.status).toBe(status);
     expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes stream options once on 400 and preserves tool definitions and limits',async()=>{
+    upstream.mockImplementation(async()=>Response.json({error:{message:'Invalid parameter'}},{status:400}));
+    const response=await chat('combo',{stream:true,temperature:0,max_completion_tokens:120,tools:[{type:'function',function:{name:'lookup'}}]});
+    expect(response.status).toBe(400);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(requestBody(1)).toMatchObject({stream:true,tools:[{function:{name:'lookup'}}],max_completion_tokens:120});
+    expect(requestBody(1)).not.toHaveProperty('stream_options');
+    expect(await loggedAttempts(response)).toMatchObject([{status:400,upstreamError:'Invalid parameter'},
+      {status:400,strippedParameters:['temperature','stream_options']}]);
+  });
+
+  it('counts a relay outage once, stays closed and retries before falling back to a streaming provider',async()=>{
+    const unavailable = async () => new Response('No available channel for model', {status:404});
+    upstream.mockImplementationOnce(unavailable).mockImplementationOnce(unavailable).mockImplementationOnce(async()=>sse(
+      claudeFrame('message_start',{message:{id:'msg_ok',usage:{input_tokens:2,output_tokens:0}}}),
+      claudeFrame('content_block_delta',{index:0,delta:{type:'text_delta',text:'recovered'}}),claudeFrame('message_stop')));
+    const response=await chat('combo',{stream:true});
+    expect(await response.text()).toContain('recovered');
+    expect(upstream.mock.calls.map(([url])=>url)).toEqual([openaiUrl,openaiUrl,anthropicUrl]);
+    expect(await loggedAttempts(response)).toMatchObject([{status:404},{status:404},{status:200}]);
+    expect(await health(openaiKey())).toMatchObject({state:'closed',consecutive_failures:1,open_until:0});
   });
 
   it('distinguishes missing and non-SSE bodies before any output',async()=>{
@@ -345,21 +368,21 @@ describe("gateway", () => {
     await breaker.claimProbe(openaiKey(), 'prior', true);
     await breaker.recordOutcome(openaiKey(), {...fail,probeId:'prior'});
     await breaker.recordOutcome([anthropicId,'upstream-claude'], fail);
-    upstream.mockImplementationOnce(async()=>new Response(null,{status:503})).mockImplementationOnce(async()=>openaiCompletion());
+    upstream.mockImplementationOnce(async()=>new Response(null,{status:503})).mockImplementationOnce(async()=>new Response(null,{status:503})).mockImplementationOnce(async()=>openaiCompletion());
     const result = await chat('combo');
     expect(result.status).toBe(200);
-    expect(upstream.mock.calls.map(([url])=>url)).toEqual([anthropicUrl,openaiUrl]);
+    expect(upstream.mock.calls.map(([url])=>url)).toEqual([anthropicUrl,anthropicUrl,openaiUrl]);
     await vi.waitFor(async()=>{
       const attempts = await env.DB.prepare('SELECT attempts FROM usage_logs WHERE request_id=?').bind(result.headers.get('x-request-id')).first<string>('attempts');
-      expect(JSON.parse(attempts ?? '[]')).toMatchObject([{status:503,cooldownOverride:true},{status:200,cooldownOverride:true}]);
+      expect(JSON.parse(attempts ?? '[]')).toMatchObject([{status:503,cooldownOverride:true},{status:503,cooldownOverride:true},{status:200,cooldownOverride:true}]);
     });
   });
 
   it('tries a cooling fallback after the ready provider fails', async()=>{
     await coordinator().recordOutcome([anthropicId,'upstream-claude'],{startedAt:Date.now(),probeId:null,outcome:{kind:'transient',status:429,retryUntil:0}});
-    upstream.mockImplementationOnce(async()=>new Response(null,{status:502})).mockImplementationOnce(async()=>claudeCompletion());
+    upstream.mockImplementationOnce(async()=>new Response(null,{status:502})).mockImplementationOnce(async()=>new Response(null,{status:502})).mockImplementationOnce(async()=>claudeCompletion());
     expect((await chat('combo')).status).toBe(200);
-    expect(upstream.mock.calls.map(([url])=>url)).toEqual([openaiUrl,anthropicUrl]);
+    expect(upstream.mock.calls.map(([url])=>url)).toEqual([openaiUrl,openaiUrl,anthropicUrl]);
   });
 
   it('records the reason when Retry-After blocks the only candidate',async()=>{
@@ -504,12 +527,11 @@ describe("gateway", () => {
   });
 
   it("falls back on 5xx without exposing the provider error", async () => {
-    upstream.mockImplementationOnce(async () => new Response("raw-upstream-secret", { status: 503 }))
-      .mockImplementationOnce(async () => new Response("raw-upstream-secret", { status: 502 }));
+    upstream.mockImplementation(async url => new Response("raw-upstream-secret", { status: url === openaiUrl ? 503 : 502 }));
     const result = await chat("combo");
     expect(result.status).toBe(502);
     expect(await result.text()).not.toContain("raw-upstream-secret");
-    expect(upstream.mock.calls.map(([url]) => url)).toEqual([openaiUrl, anthropicUrl]);
+    expect(upstream.mock.calls.map(([url]) => url)).toEqual([openaiUrl, openaiUrl, anthropicUrl, anthropicUrl]);
   });
 
   it("translates function definitions, calls and grouped tool results for Anthropic", async () => {

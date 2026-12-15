@@ -7,6 +7,7 @@ export const MAX_CUSTOM_MODELS = 1000;
 export const DEFAULT_CUSTOM_TIMEOUT_MS = 25_000;
 export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 export const CUSTOM_PROVIDER_TYPES = ["openai-compatible", "anthropic-compatible"] as const;
+export const selectableApiProviders = ['xingchi', 'openai', 'openrouter', 'opencode', 'fortytwo', 'megaseek', 'nvidia', 'numes', 'pirouter'];
 export type CustomProviderType = (typeof CUSTOM_PROVIDER_TYPES)[number];
 export const isCustomProviderType = (type: string): type is CustomProviderType =>
   CUSTOM_PROVIDER_TYPES.some((value) => value === type);
@@ -33,6 +34,8 @@ export interface CustomProviderSettings {
 }
 
 export interface ProviderAccount {
+  upstreamApiType?: CustomProviderSettings['upstreamApiType'];
+  stripUnsupportedParameters?: boolean;
   degraded?: boolean;
   prefix?: string;
   id: string;
@@ -110,7 +113,11 @@ export interface StreamMetrics {
   abortSide?: 'client' | 'upstream' | 'worker';
   subtype?: string;
 }
-export interface TrafficAttempt { accountId: string; latencyMs: number; status: number; cooldownOverride?: boolean; stream?: StreamMetrics; free?:boolean }
+export interface TrafficAttempt {
+  accountId: string; latencyMs: number; status: number; cooldownOverride?: boolean; stream?: StreamMetrics; free?:boolean;
+  upstreamError?: string;
+  strippedParameters?: string[];
+}
 export const unavailable = '@no-provider';
 export const rejected = '@router';
 export const terminal = (id:string) => id === unavailable || id === rejected;

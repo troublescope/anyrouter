@@ -135,7 +135,7 @@ export interface AccountTestResult {
   latencyMs: number;
   modelCount: number;
   error?: string;
-  details?: { requestBodies: string[] };
+  details?: { requestBodies: string[]; strippedParameters?: string[]; errors?: string[] };
 }
 
 export const saveTokenSaverSettings = (body: TokenSaverSettings) =>
@@ -153,7 +153,7 @@ export const addFirecrawlKey = (label: string, apiKey: string) =>
 export const deleteFirecrawlKey = (id: string) =>
   request<void>(`/settings/firecrawl/keys/${encodeURIComponent(id)}`, { method: "DELETE" });
 export const clearFirecrawlKey = () => request<void>("/settings/firecrawl", { method: "DELETE" });
-export const testAccount = (id: string) => request<AccountTestResult>(`/accounts/${encodeURIComponent(id)}/test`, { method: "POST", body: {} });
+export const testAccount = (id: string, exact?: object) => request<AccountTestResult>(`/accounts/${encodeURIComponent(id)}/test`, { method: "POST", body: { request: exact } });
 export interface ProviderModelSelection { id: string; enabled: boolean; custom: boolean }
 export const fetchAccountModels = (id: string, signal?: AbortSignal, options?: { refresh?: boolean }) =>
   request<{ models: ProviderModelSelection[]; configured: boolean; catalogOk: boolean }>(

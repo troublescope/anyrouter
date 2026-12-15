@@ -13,8 +13,10 @@ export const alias = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/);
 const proxyUrl = z.string().trim().max(2048);
 
 const prefix = z.string().trim().toLowerCase().regex(/^(?:[a-z][a-z0-9_-]{0,31})?$/).optional();
-export const createAccountSchema = z.strictObject({ label, provider, prefix, apiKey, enabled: z.boolean().default(true), proxyUrl: proxyUrl.optional() });
-export const updateAccountSchema = z.strictObject({ label, prefix, apiKey, enabled: z.boolean(), proxyUrl }).partial()
+const upstreamApiType = z.enum(['chat_completions', 'responses']).optional();
+const stripUnsupportedParameters = z.boolean().optional();
+export const createAccountSchema = z.strictObject({ label, provider, prefix, apiKey, upstreamApiType, stripUnsupportedParameters, enabled: z.boolean().default(true), proxyUrl: proxyUrl.optional() });
+export const updateAccountSchema = z.strictObject({ label, prefix, apiKey, upstreamApiType, stripUnsupportedParameters, enabled: z.boolean(), proxyUrl }).partial()
   .refine((value) => Object.keys(value).length > 0);
 
 export const customModelSchema = z.strictObject({
@@ -36,12 +38,13 @@ const customConnectionSchema = z.strictObject({
   base_url: z.string().trim().min(1).max(2048),
   apiKey,
   auth_style: z.enum(["bearer", "x-api-key"]).optional(),
-  upstreamApiType: z.enum(["chat_completions", "responses"]).optional(),
+  upstreamApiType,
   anthropic_version: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   extra_headers: z.record(z.string(), z.string()).refine(validCustomHeaders).optional(),
   request_timeout_ms: z.int().min(1).max(300_000).optional(),
 });
 export const createCustomProviderSchema = customConnectionSchema.extend({
+  stripUnsupportedParameters,
   name: label,
   enabled: z.boolean().optional(),
   models: customModels.optional(),

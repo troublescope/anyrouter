@@ -21,6 +21,7 @@
   let { type, account, busy = $bindable(), error = $bindable(), onClose, onSaved }: Props = $props();
   const initial = untrack(() => account);
   const saved = initial?.custom;
+  let stripUnsupportedParameters = $state(initial?.stripUnsupportedParameters ?? false);
   const prefix = $props.id();
   let isAnthropic = $derived(type === "anthropic-compatible");
   let name = $state(initial?.label ?? "");
@@ -118,6 +119,7 @@
       const trimmedProxy = proxyUrl.trim();
       await saveAccount(initial?.id, {
         ...connection(), ...(initial ? {} : { type }), name, enabled, models_source: source,
+        ...(stripUnsupportedParameters || initial?.stripUnsupportedParameters ? { stripUnsupportedParameters } : {}),
         ...(clearProxy ? { proxyUrl: "" } : trimmedProxy ? { proxyUrl: trimmedProxy } : {}),
         models: models.map(({ row: _row, open: _open, alias, efforts, ...model }) => ({ ...model, alias: alias.trim() || undefined,
           reasoning_efforts: model.supports_reasoning === false || !efforts.trim() ? undefined : [...new Set(efforts.split(",").map(value => value.trim()))],
@@ -140,6 +142,7 @@
     <input id="{prefix}-name" name="name" bind:value={name} maxlength="100" required />
   </div>
   <ModelPrefix bind:value={modelPrefix} fallback={customPrefix(type)} model={example} />
+  <label class="check" for="{prefix}-strip"><input id="{prefix}-strip" type="checkbox" bind:checked={stripUnsupportedParameters} /> {m.provider_strip()}</label>
   <div class="field">
     <label for="{prefix}-url">{m.custom_provider_url()}</label>
     <input id="{prefix}-url" name="base_url" type="url" bind:this={baseUrlInput} bind:value={baseUrl} required maxlength="2048"

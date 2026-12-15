@@ -7,6 +7,8 @@ import { customModelMetadata, findCustomModel, readCustomProvider } from "./prov
 import type { ProviderName } from "./providers/types";
 
 export interface RouteTarget {
+  upstream_api_type?: import('./admin/contracts').CustomProviderSettings['upstreamApiType'] | null;
+  strip_unsupported?: number;
   account_id: string;
   provider: ProviderName;
   secret_ref: string;
@@ -220,7 +222,7 @@ export async function listModels(env: Env, routerHop?: RouterHop, scope?: string
 
 export async function findTargets(db: D1Database, model: string): Promise<{ strategy: ComboStrategy; targets: RouteTarget[] } | null> {
   const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, r.upstream_model,
-    r.priority, r.weight, m.strategy, k.iv, k.ciphertext, a.custom_config, a.proxy_url
+    r.priority, r.weight, m.strategy, k.iv, k.ciphertext, a.custom_config, a.proxy_url, a.upstream_api_type, a.strip_unsupported
     FROM models m
     LEFT JOIN model_routes r ON r.model_id = m.id
     LEFT JOIN provider_accounts a ON a.id = r.account_id AND a.enabled = 1
@@ -228,7 +230,7 @@ export async function findTargets(db: D1Database, model: string): Promise<{ stra
     WHERE m.id = ? AND m.enabled = 1 ORDER BY a.id IS NULL, r.priority, a.id, r.upstream_model LIMIT 8`).bind(model).all<RouteRow>();
   if (!results.length) return null;
   const seen = new Set<string>();
-  const targets: RouteTarget[] = results.flatMap(({ account_id, provider, secret_ref, upstream_model, priority, weight, iv, ciphertext, custom_config, proxy_url }) => {
+  const targets: RouteTarget[] = results.flatMap(({ account_id, provider, secret_ref, upstream_model, priority, weight, iv, ciphertext, custom_config, proxy_url, upstream_api_type, strip_unsupported }) => {
     if (!account_id || !provider || !secret_ref || !upstream_model || priority === null || weight === null) return [];
     const model = custom_config && findCustomModel(readCustomProvider(custom_config), upstream_model);
     const resolvedModel = model ? model.id : upstream_model;
@@ -236,7 +238,7 @@ export async function findTargets(db: D1Database, model: string): Promise<{ stra
     if (seen.has(key)) return []; // A combo could contain both a model ID and its custom alias.
     seen.add(key);
     return [{
-      account_id, provider, secret_ref, upstream_model: resolvedModel, priority, weight, custom_config,
+      account_id, provider, secret_ref, upstream_model: resolvedModel, priority, weight, custom_config, upstream_api_type, strip_unsupported: strip_unsupported ?? 0,
       metadata: model ? customModelMetadata(model) : undefined,
       credential: iv && ciphertext ? { iv, ciphertext } : null,
       proxy: proxy_url,

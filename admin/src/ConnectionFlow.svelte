@@ -102,7 +102,6 @@
   let expanded = $state<Side>();
   let picked = $state<string>();
   let anchor = $state<Element>();
-  let pill = $state<string>();
   const graph = $derived(connectionFlow(data,width || 320,filter,drag?.at ? {...saved,[drag.node.key]:drag.at} : saved,pending));
   const current = $derived(graph.curves.find(l => l.id === picked));
   function failure(id:string,key?:string) {
@@ -125,7 +124,7 @@
     expanded = undefined;
     filter = filter?.side === side && filter.id === id ? null : {side,id};
   }
-  function inspect(id:string,element:Element) { anchor=element; pill=undefined; picked = picked === id ? undefined : id; }
+  function inspect(id:string,element:Element) { anchor=element; picked = picked === id ? undefined : id; }
   const description = $derived(`${filter ? m.traffic_filtered()+' · ' : ''}${m.traffic_links()} · ${m.router_count({count:report.total})}`);
   const selectedSources = $derived(report.groups.find(group=>group.code===filter?.code)?.sources);
 </script>
@@ -134,7 +133,7 @@
 <span class="visually-hidden" aria-live="polite">{announce}</span>
 <span class="visually-hidden" id="flow-help">{m.traffic_move()}</span>
 {#if import.meta.env.DEV && new URLSearchParams(location.search).get('debug')==='1'}<aside bind:this={debug}></aside>{/if}
-<div class="flow" bind:clientWidth={width} style:height={`${graph.curves.length?graph.height:0}px`}>
+<div class="flow" bind:clientWidth={width} style:min-height={`${graph.curves.length?graph.height:0}px`}>
   <button class="background" aria-label={m.traffic_clear()} onclick={() => { picked = undefined; filter = null; }}></button>
   {#each sides as side}
     {@const provider = side === "providerId"}
@@ -156,7 +155,7 @@
           onblur={() => { if (drag?.node.key===node.key && drag.pointer===undefined) finish(true); }}
           onkeydown={e => keyboard(e,node,side,node.id)}
           aria-pressed={node.id === other ? undefined : filter?.side === side && filter.id === node.id}
-          aria-haspopup={node.id === other ? "dialog" : undefined} onclick={e => { if (!suppress || !e.detail) { choose(side,node.id); anchor=e.currentTarget; pill=filter && node.id!==other ? title : undefined; } }}>
+          aria-haspopup={node.id === other ? "dialog" : undefined} onclick={e => { if (!suppress || !e.detail) choose(side,node.id); }}>
           <span class="grip" aria-hidden="true">⠿</span>
           <span class="heading">
             {#if provider}<i class:failing class:slow title={status}></i>{/if}
@@ -202,8 +201,6 @@
         <Detail title={pair(current)} text={details(current)} target={info.target} reason={current.errors ? info.reason : ''} close={() => picked=undefined} {onManage}/>
       </Popover>
     {/await}
-  {:else if filter && pill && anchor && !drag}
-    <Popover {anchor} close={()=>pill=undefined}>{pill}</Popover>
   {/if}
 </div>
 <ul class="visually-hidden" aria-label={description}>
@@ -228,6 +225,7 @@
   .grip { float:right; display:grid; place-items:center; width:24px; height:36px; margin-right:-5px; touch-action:none; user-select:none; cursor:grab; color:var(--muted); font-size:17px; }
   aside { position:absolute; z-index:5; background:var(--surface); font:12px var(--font-mono); pointer-events:none; }
   .nodes button:is(:hover,[aria-pressed=true]) { background:var(--accent-pale); color:var(--accent-text); border-color:var(--accent); }
+  .nodes button[aria-pressed=true] { outline:2px solid var(--accent-text); outline-offset:2px; }
   .heading { display:flex; gap:4px; align-items:center; }
   .heading span { min-width:0; max-width:18ch; line-height:15px; overflow:hidden; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; }
   .dim { opacity:.35; }

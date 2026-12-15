@@ -48,7 +48,7 @@ interface CachedCatalogEntry {
   fetchedAt: number;
 }
 
-interface AccountCredentialRow {
+interface AccountCredentialRow extends Pick<RouteTarget, 'upstream_api_type' | 'strip_unsupported'> {
   account_id: string;
   provider: ProviderName;
   secret_ref: string;
@@ -61,6 +61,7 @@ interface AccountCredentialRow {
 function accountTarget(row: AccountCredentialRow, upstreamModel: string, metadata?: ModelMetadata): RouteTarget {
   const { account_id, provider, secret_ref, iv, ciphertext, custom_config, proxy_url } = row;
   return { account_id, provider, secret_ref, custom_config, upstream_model: upstreamModel, priority: 0, weight: 1,
+    upstream_api_type: row.upstream_api_type, strip_unsupported: row.strip_unsupported,
     credential: iv && ciphertext ? { iv, ciphertext } : null, metadata, proxy: proxy_url };
 }
 
@@ -370,7 +371,7 @@ export async function findPrefixedTargets(db: D1Database, model: string): Promis
   if (short && !/^[a-z][a-z0-9_-]{0,31}$/.test(prefix)) return null;
   const upstreamModel = model.slice(slash + 1);
 
-  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
+  const { results } = await db.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url, a.upstream_api_type, a.strip_unsupported
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 AND ${short ? `(a.model_prefix = ?1 OR (a.custom_config IS NOT NULL AND
@@ -458,7 +459,7 @@ function pickAutoModelForAccount(provider: ProviderName, ids: string[]): string 
  * or an unprefixed model name matched across all enabled accounts' catalogs.
  */
 export async function findAutoTargets(env: Env, model: string, routerHop?: RouterHop, effort?: string | null): Promise<RouteTarget[] | null> {
-  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url
+  const { results } = await env.DB.prepare(`SELECT a.id AS account_id, a.provider, a.secret_ref, k.iv, k.ciphertext, a.custom_config, a.proxy_url, a.upstream_api_type, a.strip_unsupported
     FROM provider_accounts a
     LEFT JOIN provider_credentials k ON k.account_id = a.id
     WHERE a.enabled = 1 ORDER BY a.created_at, a.id`).all<AccountCredentialRow>();

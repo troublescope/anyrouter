@@ -97,6 +97,8 @@
             {@const s = attempt.stream}
             <div>{labels.get(attempt.accountId) ?? attempt.accountId} · {attempt.status} · {formatLatency(attempt.latencyMs)} {attempt.cooldownOverride ? m.traffic_override() : ''}
               {#if s}<br/>{s.abortSide ?? 'SSE'} {s.subtype ?? ''} · ↑{s.requestBytes} B (~{s.estimatedPromptTokens} tokens) · ↓{s.bytesStreamed} B · {s.durationMs} ms{/if}
+              {#if attempt.strippedParameters?.length}<div>{m.provider_stripped()}: {attempt.strippedParameters.join(', ')}</div>{/if}
+              {#if attempt.upstreamError}<details><summary>{m.provider_upstream_error()}</summary><code>{attempt.upstreamError}</code></details>{/if}
             </div>
           {/each}
           <button class="button quiet" onclick={() => trace = null}>{m.dashboard_clear_trace()}</button>
@@ -110,8 +112,7 @@
 </div>
 <style>
   .dashboard-stack { font-variant-numeric: tabular-nums; }
-  @media (width < 768px) { .dashboard-stack .scope-chip { top:64px; } }
-  .scope-chip { position:sticky; top:8px; z-index:4; justify-self:start; align-self:flex-start; max-width:100%; background:var(--accent-pale); color:var(--accent-pale-ink); }
+  .scope-chip { flex:none; justify-self:start; align-self:flex-start; max-width:100%; white-space:normal; overflow-wrap:anywhere; background:var(--accent-pale); color:var(--accent-pale-ink); }
   .stats-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
   .scope { color: var(--muted); font-size: 13px; }
   .panel-card { min-height: 0; flex: none; }

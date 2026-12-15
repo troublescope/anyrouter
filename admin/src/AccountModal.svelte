@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { Copy } from "lucide-svelte";
-  import { isCustomProviderType, type ProviderAccount } from "../../src/admin/contracts";
+  import { isCustomProviderType, selectableApiProviders, type ProviderAccount } from "../../src/admin/contracts";
   import {
     pollAntigravityAuth,
     pollFreePiAuth,
@@ -29,6 +29,8 @@
   let { account, providers, onClose, onSaved }: Props = $props();
 
   let provider = $state(untrack(() => account?.provider ?? (providers[0] || "openai")));
+  let upstreamApiType = $state(untrack(() => account?.upstreamApiType ?? (account?.provider === 'xingchi' ? 'responses' : 'chat_completions')));
+  let stripUnsupportedParameters = $state(untrack(() => account?.stripUnsupportedParameters ?? false));
   let label = $state(untrack(() => account?.label ?? ""));
   let prefix = $state(untrack(() => account?.prefix ?? ""));
   let apiKey = $state("");
@@ -138,6 +140,10 @@
 
     const trimmedProxy = proxyUrl.trim();
     const proxyPayload = clearProxy ? { proxyUrl: "" } : trimmedProxy ? { proxyUrl: trimmedProxy } : {};
+    const settings = {
+      ...(selectableApiProviders.includes(provider) ? { upstreamApiType } : {}),
+      ...(stripUnsupportedParameters || account?.stripUnsupportedParameters ? { stripUnsupportedParameters } : {}),
+    };
 
     busy = true;
     error = "";
@@ -149,10 +155,11 @@
           enabled,
           ...(trimmedKey ? { apiKey: trimmedKey } : {}),
           ...proxyPayload,
+          ...settings,
         });
         onSaved(account ? m.account_modal_saved_updated() : m.account_modal_saved_added());
       } else {
-        await saveAccount(undefined, { label: trimmedLabel, provider, prefix, enabled, apiKey: trimmedKey, ...proxyPayload });
+        await saveAccount(undefined, { label: trimmedLabel, provider, prefix, enabled, apiKey: trimmedKey, ...proxyPayload, ...settings });
         onSaved(m.account_modal_saved_added());
       }
     } catch (err) {
@@ -290,6 +297,7 @@
         disabled={busy || Boolean(account) || Boolean(oauthConnected)}
         onSelect={(id) => {
           provider = id;
+          upstreamApiType = id === 'xingchi' ? 'responses' : 'chat_completions';
           error = "";
         }}
       />
@@ -312,6 +320,17 @@
     </div>
 
     <ModelPrefix bind:value={prefix} fallback={provider} />
+    {#if selectableApiProviders.includes(provider)}
+      <div class="field">
+        <label for="acc-api">{m.provider_api_type()}</label>
+        <select id="acc-api" bind:value={upstreamApiType} aria-describedby="acc-api-hint">
+          <option value="chat_completions">Chat Completions</option>
+          <option value="responses">Responses</option>
+        </select>
+        <p class="hint" id="acc-api-hint">{m.provider_api_hint()}</p>
+      </div>
+    {/if}
+    <label class="check" for="acc-strip"><input id="acc-strip" type="checkbox" bind:checked={stripUnsupportedParameters} /> {m.provider_strip()}</label>
     {#if provider === "freepi"}
       <div class="device-auth-box">
         <div class="device-auth-header">

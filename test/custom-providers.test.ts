@@ -135,6 +135,62 @@ it("discovers Xingchi models and uses Responses for both JSON and streaming chat
   }
 });
 
+it('retries a large Xingchi stream once and records the redacted failure and stripped fields', async () => {
+  const id = await add({ provider: 'xingchi', prefix: 'xc', label: 'Xingchi-1', apiKey });
+  const model = 'xc/gpt-6.3-astra';
+  const params = { messages: [{role:'user', content:'x'.repeat(307828)}], stream:true, reasoning_effort:'high',
+    temperature:0.2, tools, parallel_tool_calls:true, max_completion_tokens:2048, stream_options:{include_usage:true} };
+  upstream.mockImplementationOnce(async () => Response.json({error:{message:`No available channel for model ${apiKey}`}}, {status:503}))
+    .mockImplementationOnce(async () => sse(frame('response.output_text.delta', {delta:'ok'}) + frame('response.completed', {response:{}})));
+  const result = await chat(model, params);
+  expect(await result.text()).toContain('data: [DONE]');
+  expect(upstream).toHaveBeenCalledTimes(2);
+  expect(call(0).body).toMatchObject({reasoning:{effort:'high'},temperature:0.2,parallel_tool_calls:true});
+  expect(call(1).url).toBe('https://api.xingchiapi.com/v1/responses');
+  expect(call(1).body).toEqual({model:'gpt-6.3-astra',stream:true,input:params.messages,store:false,max_output_tokens:2048,
+    tools:[{type:'function',name:'lookup',parameters:{type:'object'}}]});
+  await vi.waitFor(async () => {
+    const raw = await env.DB.prepare('SELECT attempts FROM usage_logs WHERE request_id=?').bind(result.headers.get('x-request-id')).first<string>('attempts');
+    expect(JSON.parse(raw ?? '[]')).toMatchObject([{accountId:id,status:503,upstreamError:'No available channel for model [REDACTED]'},
+      {accountId:id,status:200,strippedParameters:['reasoning','temperature','parallel_tool_calls']}]);
+  });
+});
+
+it('checks exact Responses probes through the terminal frame and redacts HTTP 200 failures', async () => {
+  const id = await add({provider:'xingchi',label:'Xingchi-1',apiKey,prefix:'xc'});
+  const probe = () => admin(`/accounts/${id}/test`, 'POST', {request:{model:'xc/astro',input:'Hi',stream:true}});
+  const delta = frame('response.output_text.delta', {delta:'partial'});
+  const error = {message:`no available channel ${apiKey}`};
+  upstream.mockImplementationOnce(async () => Response.json({error}))
+    .mockImplementationOnce(async () => sse(delta + frame('response.failed', {response:{error}})))
+    .mockImplementationOnce(async () => sse(delta))
+    .mockImplementationOnce(async () => sse(delta + frame('response.completed')));
+  expect(await (await probe()).json()).toMatchObject({ok:false,status:503,details:{errors:Array(2).fill('HTTP 200: no available channel [REDACTED]')}});
+  expect(upstream).toHaveBeenCalledTimes(2);
+  expect(call(0).body).toMatchObject({model:'astro',input:messages,stream:true});
+  expect(await (await probe()).json()).toMatchObject({ok:false,status:502});
+  expect(await (await probe()).json()).toMatchObject({ok:true,status:200});
+});
+
+it('switches Xingchi to chat on an explicit hint and persists only after a valid completion', async () => {
+  const id = await add({provider:'xingchi',label:'Xingchi-1',apiKey});
+  const path = `/accounts/${id}`;
+  const hint = async () => new Response('Use /v1/chat/completions', {status:404});
+  upstream.mockImplementationOnce(hint).mockImplementationOnce(async()=>Response.json({}))
+    .mockImplementationOnce(hint).mockImplementation(async()=>completion());
+  const model = 'xingchi/gpt-6.3-astra';
+  expect((await chat(model)).status).toBe(502);
+  expect(await (await admin(path)).json()).not.toHaveProperty('upstreamApiType');
+  expect(await (await chat(model)).json()).toMatchObject({model,choices:[{message:{content:'ok'}}]});
+  expect(call(2).url).toMatch(/\/responses$/);
+  expect(await (await admin(path)).json()).toMatchObject({upstreamApiType:'chat_completions'});
+  expect((await admin(path,'PATCH',{stripUnsupportedParameters:true})).status).toBe(200);
+  const test = await admin(`${path}/test`, 'POST', {request:{model,messages,temperature:0.3,tools,max_tokens:8}});
+  expect(await test.json()).toMatchObject({ok:true,details:{strippedParameters:['temperature']}});
+  expect(call(4).url).toMatch(/\/chat\/completions$/);
+  expect(call(4).body).toEqual({model:'gpt-6.3-astra',messages,tools,max_tokens:8});
+});
+
 it("discovers Jarvis models, forces Responses streaming and collects JSON completions", async () => {
   await add({ provider: "jarvis", label: "Jarvis AI", apiKey });
   const model = "jarvis/gpt-6.1-sol";
@@ -173,9 +229,9 @@ it("discovers Jarvis models, forces Responses streaming and collects JSON comple
 
 it("falls back when Jarvis pauses a model instead of rejecting the request", async () => {
   const jarvisId = await add({ provider: "jarvis", label: "Jarvis AI", apiKey });
-  const paused = () => Response.json({ error: { code: "invalid_request_error",
+  const paused = async () => Response.json({ error: { code: "invalid_request_error",
     message: "gpt-6.3-astra is paused for about two days; please switch to gpt-6.1-sol." } }, { status: 400 });
-  upstream.mockImplementationOnce(async () => paused());
+  upstream.mockImplementationOnce(paused).mockImplementationOnce(paused);
   const single = await chat("jarvis/gpt-6.3-astra", { stream: true });
   expect(single.status).toBe(502);
   expect(await single.json()).toMatchObject({ error: { code: "upstream_unavailable" } });
@@ -185,12 +241,12 @@ it("falls back when Jarvis pauses a model instead of rejecting the request", asy
     routes: [{ accountId: jarvisId, upstreamModel: "gpt-6.3-astra" }, { accountId: fallbackId, upstreamModel: "short" }] });
   expect(created.status).toBe(201);
   await created.text();
-  upstream.mockImplementationOnce(async () => paused()).mockImplementationOnce(async () => completion());
+  upstream.mockImplementationOnce(paused).mockImplementationOnce(paused).mockImplementationOnce(async () => completion());
   const response = await chat("jarvis-fallback");
   expect(response.status).toBe(200);
   expect(await response.json()).toMatchObject({ model: "jarvis-fallback", choices: [{ message: { content: "ok" } }] });
-  expect(call(1).url).toBe("https://jarvisai.to/v1/responses");
-  expect(call(2).url).toBe(`${openaiBase}/chat/completions`);
+  expect([0,1,2,3].map(i => call(i).url)).toEqual(Array(4).fill('https://jarvisai.to/v1/responses'));
+  expect(call(4).url).toBe(`${openaiBase}/chat/completions`);
 });
 
 it.each([[400, "/v1/chat/completions is disabled upstream and /v1/responses (Responses API) must be used instead"],
@@ -245,6 +301,21 @@ it("detects a disabled endpoint during an admin probe and exposes the preference
   expect(await (await admin("/config")).json()).toMatchObject({ accounts: expect.arrayContaining([
     expect.objectContaining({ id, custom: expect.objectContaining({ upstreamApiType: "responses" }) }),
   ]) });
+});
+
+it('keeps the custom Responses preference until the suggested Chat endpoint works', async () => {
+  const id = await add({...openaiConfig, upstreamApiType:'responses'});
+  const path = `/accounts/${id}`;
+  const hint = async () => new Response('Use /v1/chat/completions', {status:400});
+  upstream.mockImplementationOnce(hint).mockImplementationOnce(async () => Response.json({}))
+    .mockImplementationOnce(hint).mockImplementationOnce(async () => completion());
+  const probe = () => admin(`${path}/test`, 'POST', {request:{model:'short',messages}});
+  expect(await (await probe()).json()).toMatchObject({ok:false});
+  expect(await (await admin(path)).json()).toMatchObject({upstreamApiType:'responses'});
+  expect(await (await probe()).json()).toMatchObject({ok:true});
+  expect(call(3).url).toBe(`${openaiBase}/chat/completions`);
+  expect(call(3).body.model).toBe('vendor/real-model');
+  expect(await (await admin(path)).json()).toMatchObject({upstreamApiType:'chat_completions'});
 });
 
 it("never replays an already translated Responses request", async () => {
@@ -616,14 +687,13 @@ describe("custom providers", () => {
     const first = await add(anthropicConfig);
     const second = await add(openaiConfig);
     await combo(first, second);
-    upstream.mockImplementationOnce(async () => sse((started ? claudeStart : frame("ping")) +
-      frame("error", { error: { type: "overloaded_error", message: `do not expose ${apiKey}` } })))
-      .mockImplementation(async () => openaiStream());
+    upstream.mockImplementation(async url => url === `${anthropicBase}/v1/messages` ? sse((started ? claudeStart : frame("ping")) +
+      frame("error", { error: { type: "overloaded_error", message: `do not expose ${apiKey}` } })) : openaiStream());
     const result = await gateway("/messages", { model: "failover", max_tokens: 8, messages, stream: true });
     const text = await result.text();
     expect(result.status).toBe(200);
     expect(text).not.toContain(apiKey);
     expect(text).toContain(started ? "upstream stream ended early" : "event: message_stop");
-    expect(upstream).toHaveBeenCalledTimes(started ? 1 : 2);
+    expect(upstream).toHaveBeenCalledTimes(started ? 1 : 3);
   });
 });

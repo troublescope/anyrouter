@@ -11,8 +11,12 @@ import { FIRECRAWL_CREDENTIAL_ID, readStoredFirecrawlKeys, type FirecrawlEnv } f
 import { adapters, providerNames } from "../providers";
 import { customPrefix, parseEndpoint } from "../custom-models";
 import { FREEPI_CLI_VERSION } from "../providers/freepi";
-import { customProviderAdapter, decryptCustomHeaders, publicCustomProvider, readCustomProvider, validateCustomBaseUrl, type StoredCustomProvider } from "../providers/custom";
+import { customProviderAdapter, decryptCustomHeaders, findCustomModel, publicCustomProvider, readCustomProvider, validateCustomBaseUrl, type StoredCustomProvider } from "../providers/custom";
 import { executeProvider } from "../providers/execute";
+import { accountAdapter } from '../providers/compatibility';
+import { chatSchema } from '../api/chat-schema';
+import { responsesSchema, responsesToChat } from '../api/responses';
+import { selectableApiProviders } from './contracts';
 import { checkPayloadError, isRecord, UpstreamError, type ProviderName } from "../providers/types";
 import { createProxyTransport } from "../net/proxy";
 import { parseProxyUrl, readProxyConfig, type ProxyConfig } from "../net/proxy-config";
@@ -274,10 +278,11 @@ admin.post("/api/accounts", async (c) => {
   }
   const db = c.env.DB;
   await checkAccountPrefix(db, provider, body.prefix);
+  if (!config && body.upstreamApiType && !selectableApiProviders.includes(provider)) throw new AdminError(400, 'invalid_api_type', 'This provider uses a fixed API');
   const credential = await secureCredential(c.env, id, apiKey);
   await db.batch([
-    db.prepare("INSERT INTO provider_accounts (id, label, provider, secret_ref, enabled, custom_config, model_prefix) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .bind(id, label, provider, id, Number(enabled), config, config ? null : body.prefix || null),
+    db.prepare("INSERT INTO provider_accounts (id, label, provider, secret_ref, enabled, custom_config, model_prefix, upstream_api_type, strip_unsupported) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(id, label, provider, id, Number(enabled), config, config ? null : body.prefix || null, config ? null : body.upstreamApiType ?? null, Number(!!body.stripUnsupportedParameters)),
     replaceCredential(db, id, credential),
   ]);
   await applyProxyUpdate(c.env, id, proxyUrl);
@@ -291,6 +296,7 @@ admin.get("/api/accounts/:id", async (c) => {
   const custom = readCustomProvider(row.custom_config);
   return c.json({ id: row.id, name: row.label ?? row.id, type: row.provider, enabled: row.enabled === 1,
     hasProxy: row.proxy_url !== null,
+    upstreamApiType: row.upstream_api_type ?? undefined, stripUnsupportedParameters: row.strip_unsupported === 1 || undefined,
     ...(custom ? publicCustomProvider(custom) : { prefix: row.model_prefix ?? undefined }) });
 });
 
@@ -302,7 +308,7 @@ admin.patch("/api/accounts/:id", async (c) => {
   if (!existing) return notFound("Provider account not found");
   const { provider } = existing;
   const custom = isCustomProviderType(provider);
-  let changes: { label?: string; enabled?: boolean; apiKey?: string; proxyUrl?: string; prefix?: string };
+  let changes: z.infer<typeof updateAccountSchema>;
   let config: string | null = null;
   if (custom) {
     const body = await parseBody(c.req.raw, updateCustomProviderSchema, maxModelsBodyBytes);
@@ -312,13 +318,16 @@ admin.patch("/api/accounts/:id", async (c) => {
     changes = { ...body, label: body.name };
   } else {
     changes = await parseBody(c.req.raw, updateAccountSchema);
+    if (changes.upstreamApiType && !selectableApiProviders.includes(provider)) throw new AdminError(400, 'invalid_api_type', 'This provider uses a fixed API');
   }
   const { label, enabled, apiKey, proxyUrl } = changes;
   await checkAccountPrefix(db, provider, changes.prefix);
   assertValidProxyUrl(proxyUrl);
   const statements = [db.prepare(`UPDATE provider_accounts SET label = COALESCE(?, label), enabled = COALESCE(?, enabled),
-    model_prefix = NULLIF(COALESCE(?, model_prefix), ''), custom_config = COALESCE(?, custom_config) WHERE id = ?`)
-    .bind(label ?? null, enabled === undefined ? null : Number(enabled), custom ? null : changes.prefix ?? null, config, id)];
+    model_prefix = NULLIF(COALESCE(?, model_prefix), ''), custom_config = COALESCE(?, custom_config),
+    upstream_api_type = COALESCE(?, upstream_api_type), strip_unsupported = COALESCE(?, strip_unsupported) WHERE id = ?`)
+    .bind(label ?? null, enabled === undefined ? null : Number(enabled), custom ? null : changes.prefix ?? null, config,
+      custom ? null : changes.upstreamApiType ?? null, changes.stripUnsupportedParameters === undefined ? null : Number(changes.stripUnsupportedParameters), id)];
   if (apiKey) statements.push(replaceCredential(db, id, await secureCredential(c.env, id, apiKey)));
   const [updated] = await db.batch(statements);
   if (updated?.meta.changes) {
@@ -686,9 +695,10 @@ async function loadAccountRow({ env, req }: { env: Env; req: { param: (name: str
 }
 
 function findAccountRow(env: Env, id: string) {
-  return env.DB.prepare(`SELECT a.id, a.label, a.provider, a.enabled, a.secret_ref, a.custom_config, a.model_prefix, a.proxy_url, k.iv, k.ciphertext
+  return env.DB.prepare(`SELECT a.id, a.label, a.provider, a.enabled, a.secret_ref, a.custom_config, a.model_prefix, a.proxy_url, a.upstream_api_type, a.strip_unsupported, k.iv, k.ciphertext
     FROM provider_accounts a LEFT JOIN provider_credentials k ON k.account_id = a.id WHERE a.id = ?`)
     .bind(id).first<{ id: string; label: string | null; provider: ProviderName; enabled: number; secret_ref: string;
+      upstream_api_type: CustomProviderSettings['upstreamApiType'] | null; strip_unsupported: number;
       custom_config: string | null; model_prefix: string | null; proxy_url: string | null; iv: string | null; ciphertext: string | null }>();
 }
 
@@ -881,9 +891,11 @@ function extractUpstreamErrorMessage(status: number, bodyText: string, knownSecr
   return `HTTP ${status}${detail ? `: ${detail}` : ""}`;
 }
 
+const testRequest = z.strictObject({ request: z.union([chatSchema, responsesSchema.transform(responsesToChat)]).optional() });
 admin.post("/api/accounts/:id/test", async (c) => {
   const { id, row } = await loadAccountRow(c);
   if (!row) return notFound("Provider account not found");
+  const exact = c.req.raw.body ? (await parseBody(c.req.raw, testRequest, 4 * 1024 * 1024)).request : undefined;
   const apiKey = await loadAccountKey(c.env, id, row);
   if (!apiKey) return errorResponse(400, "missing_key", "No API key is configured for this account");
   // Test through the same egress the chat path uses, so a broken proxy
@@ -891,43 +903,57 @@ admin.post("/api/accounts/:id/test", async (c) => {
   const proxy = await resolveAccountProxy(c.env, row);
   const transport = proxy ? createProxyTransport(proxy, cloudflareSocketDial) : undefined;
 
-  if (isCustomProviderType(row.provider)) {
+  if (exact || isCustomProviderType(row.provider)) {
     const config = readCustomProvider(row.custom_config);
-    const model = config?.models?.[0]?.id;
-    if (!config || !model) throw new AdminError(400, "missing_model", "Add a model before testing this provider", "models");
+    const prefix = (row.model_prefix || config?.prefix || (isCustomProviderType(row.provider) ? customPrefix(row.provider) : row.provider)) + '/';
+    const requested = exact?.model.startsWith(prefix) ? exact.model.slice(prefix.length) : exact?.model;
+    const model = requested === undefined ? config?.models[0]?.id : findCustomModel(config, requested)?.id ?? requested;
+    if (!model) throw new AdminError(400, "missing_model", "Add a model before testing this provider", "models");
+    const modelCount = config?.models.length ?? 1;
     const startedAt = Date.now();
     const routerHop = c.var.routerHop;
-    const details = { requestBodies: [] as string[] };
+    const details = { requestBodies: [] as string[], strippedParameters: [] as string[], errors: [] as string[] };
     let status = 200;
     let upstreamError: string | undefined;
+    let streamFailure: UpstreamError | undefined;
     try {
-      const extraHeaders = await decryptCustomHeaders(c.env, id, config);
-      const adapter = customProviderAdapter(row.provider, config, extraHeaders, routerHop.origin, c.env);
+      const adapter = await accountAdapter(c.env, id, row, routerHop.origin);
       const probe = (field: "max_tokens" | "max_completion_tokens") => {
         upstreamError = undefined;
         return executeProvider(adapter, {
-          input: { model, messages: [{ role: "user", content: "hi" }], [field]: 16, stream: false },
+          input: exact ?? { model, messages: [{ role: "user", content: "hi" }], [field]: 16, stream: false },
           upstreamModel: model, created: Math.floor(startedAt / 1000), accountId: id, routerHop,
         }, apiKey, c.req.raw.signal, {
           transport,
-          onSanitizedRequestBody(body) { details.requestBodies.push(body); },
-          onUpstreamResponse(code, detail) { status = code; upstreamError = detail; },
+          stripUnsupportedParameters: !!row.strip_unsupported,
+          stream: { keepAliveMs: Number(c.env.SSE_KEEP_ALIVE_MS), onFinish(_usage, failure) { streamFailure = failure; } },
+          onRetry() { upstreamError = undefined; },
+          onStripped(fields) { details.strippedParameters.push(...fields); },
+          onSanitizedRequestBody(body) { details.requestBodies.push(body.slice(0, 65536)); },
+          onUpstreamResponse(code, detail) {
+            status = code;
+            upstreamError = detail;
+            if (detail) details.errors.push(`HTTP ${code}: ${detail}`);
+          },
         });
       };
       const response = await probe("max_tokens").catch((error: unknown) => {
-        if (row.provider === "openai-compatible" && error instanceof UpstreamError && error.code === "unsupported_max_tokens") {
+        if (!exact && row.provider === "openai-compatible" && error instanceof UpstreamError && error.code === "unsupported_max_tokens") {
           return probe("max_completion_tokens");
         }
         throw error;
       });
-      await response.body?.cancel();
-      return c.json({ ok: true, status, latencyMs: Date.now() - startedAt, modelCount: config.models.length, details });
+      if (exact?.stream) {
+        await response.body?.pipeTo(new WritableStream());
+        if (streamFailure) throw streamFailure;
+      } else await response.body?.cancel();
+      return c.json({ ok: true, status, latencyMs: Date.now() - startedAt, modelCount, details });
     } catch (error) {
       const status = error instanceof UpstreamError ? error.status : 502;
       const detail = upstreamError !== undefined ? `HTTP ${status}${upstreamError ? `: ${upstreamError}` : ""}`
         : status === 504 ? "The provider request timed out"
         : error instanceof UpstreamError ? sanitizeErrorText(error.message, [apiKey]) : "Could not complete a test request";
-      return c.json({ ok: false, status, latencyMs: Date.now() - startedAt, modelCount: config.models.length, error: detail, details });
+      return c.json({ ok: false, status, latencyMs: Date.now() - startedAt, modelCount, error: detail, details });
     }
   }
 
@@ -945,7 +971,7 @@ admin.post("/api/accounts/:id/test", async (c) => {
     const res = transport ? await transport(url, init) : await fetch(url, { ...init, redirect: "error" });
     const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
-      const rawBody = await res.text().catch(() => "");
+      const rawBody = await readText(res.body, 65536).catch(() => "");
       const errorMsg = extractUpstreamErrorMessage(res.status, rawBody, [apiKey]);
       console.error(JSON.stringify({
         message: "provider_test_failed",

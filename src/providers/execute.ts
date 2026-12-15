@@ -8,10 +8,12 @@ import { redact, redactUpstreamError } from "../redact";
 import { normalizeStream, passthroughStream, sseResponse, StreamIncompleteError } from "./sse";
 import type { StreamMetrics } from '../admin/contracts';
 const encoder = new TextEncoder();
-import { isRecord, providerErrorCode, UpstreamError } from "./types";
+import { checkPayloadError, isRecord, PayloadError, providerErrorCode, UpstreamError } from "./types";
 import type { ProviderAdapter, ProviderCall, UpstreamUsage } from "./types";
 
-const START_TIMEOUT_MS = 25_000;
+export function startTimeoutMs(ttfb?: number | null) {
+  return Math.min(90_000, Math.max(25_000, Math.ceil((ttfb ?? 0) * 3)));
+}
 const STREAM_TIMEOUT_MS = 5 * 60_000;
 const MAX_COMPLETION_BYTES = 8 * 1024 * 1024;
 const MAX_ERROR_BYTES = 64 * 1024;
@@ -23,6 +25,10 @@ function upstreamError(error: unknown, signal: AbortSignal): UpstreamError {
 }
 
 interface ExecutionOptions {
+  recentTtfbMs?: number | null;
+  stripUnsupportedParameters?: boolean;
+  onStripped?: (fields: string[]) => void;
+  onRetry?: (status: number) => void;
   /** Egress override (proxy dial + userspace TLS) when the account has a proxy configured. */
   transport?: (url: string, init: ProxiedFetchInit) => Promise<Response>;
   output?: ChatOutput;
@@ -39,10 +45,14 @@ interface ExecutionOptions {
   };
 }
 
-// Keep this outside executeProvider so the relay cannot retain send's closure
-// (provider credentials, request body, transport and full call).
-function streamFailure(signal: AbortSignal, client: AbortSignal, metrics?: StreamMetrics) {
+// Retain only the values needed for redaction, not the request body or transport.
+function streamFailure(signal: AbortSignal, client: AbortSignal, secrets: string[],
+  report: ExecutionOptions['onUpstreamResponse'], metrics?: StreamMetrics) {
   return (error: unknown) => {
+    if (error instanceof PayloadError) {
+      if (error.detail) report?.(200, redactUpstreamError(error.detail, secrets));
+      error = new UpstreamError(error.status, null, error.code);
+    }
     const failure = upstreamError(error, signal);
     if (metrics) {
       metrics.abortSide = client.aborted ? 'client' : signal.aborted ? 'worker' : 'upstream';
@@ -146,11 +156,24 @@ async function collectStreamCompletion(
 }
 
 function errorCode(status: number, raw: string | null) {
-  if ((status !== 400 && status !== 404) || !raw) return;
+  if (!raw) return;
   let body: unknown = raw;
   try { body = JSON.parse(raw); } catch { /* Keep plain-text error bodies for classification. */ }
   return providerErrorCode(status, body);
 }
+
+// Keep tool contracts, output limits, stop conditions and storage preferences intact.
+const optional = ['reasoning_effort', 'reasoning', 'temperature', 'top_p', 'frequency_penalty', 'presence_penalty',
+  'seed', 'stream_options', 'parallel_tool_calls', 'verbosity', 'metadata', 'user', 'n'];
+
+export function stripOptional(body: object) {
+  const copy: Record<string, unknown> = { ...body };
+  const stripped = optional.filter(name => copy[name] !== undefined);
+  for (const name of stripped) delete copy[name];
+  return { body: copy, stripped };
+}
+
+class HttpRejection extends UpstreamError {}
 
 export async function executeProvider(
   adapter: ProviderAdapter,
@@ -159,15 +182,46 @@ export async function executeProvider(
   clientSignal: AbortSignal,
   options?: ExecutionOptions,
 ): Promise<Response> {
+  let strip = !call.nativeMessages && !!options?.stripUnsupportedParameters;
+  for (let attempt = 0; ; attempt++) {
+    const upstream = adapter.request(call, apiKey);
+    if (strip) {
+      const result = stripOptional(upstream.body);
+      upstream.body = result.body;
+      if (result.stripped.length) options?.onStripped?.(result.stripped);
+    }
+    try {
+      const response = await executeOnce(adapter, call, upstream, apiKey, clientSignal, attempt === 0, options);
+      await adapter.persistEndpoint?.().catch(() => console.warn('endpoint_preference_update_failed'));
+      return response;
+    } catch (error) {
+      if (attempt || !(error instanceof UpstreamError) || error instanceof StreamIncompleteError ||
+          clientSignal.aborted || error.retryAfter || options?.stream?.metrics?.bytesStreamed) throw error;
+      const transient = error.code === 'model_unavailable' || error.status === 529 ||
+        error instanceof HttpRejection && error.status >= 500 && error.status !== 508;
+      const simplify = !strip && !call.nativeMessages && (error.code === 'model_unavailable' || error.status === 400 && !error.code)
+        && stripOptional(upstream.body).stripped.length > 0;
+      if (!simplify && !transient && error.code !== 'endpoint_mismatch') throw error;
+      strip ||= simplify;
+      if (transient) await new Promise(resolve => setTimeout(resolve, 100 + Math.random() * 150));
+      clientSignal.throwIfAborted();
+      options?.onRetry?.(error.status);
+    }
+  }
+}
+
+async function executeOnce(adapter: ProviderAdapter, call: ProviderCall, upstream: ReturnType<ProviderAdapter['request']>,
+  apiKey: string, clientSignal: AbortSignal, canRecover: boolean, options?: ExecutionOptions): Promise<Response> {
   const controller = new AbortController();
   const signals = [clientSignal, controller.signal];
   if (call.input.stream || adapter.forceStream) signals.push(AbortSignal.timeout(STREAM_TIMEOUT_MS));
   const signal = AbortSignal.any(signals);
   const metrics = options?.stream?.metrics;
-  const classify = streamFailure(signal,clientSignal,metrics);
-  const timeout = setTimeout(() => controller.abort(), adapter.requestTimeoutMs ?? START_TIMEOUT_MS);
   const secrets = [apiKey, ...(adapter.errorSecrets ?? [])];
-  const send = (upstream: ReturnType<ProviderAdapter["request"]>) => {
+  const classify = streamFailure(signal, clientSignal, secrets, options?.onUpstreamResponse, metrics);
+  const timeout = setTimeout(() => controller.abort(), adapter.requestTimeoutMs ?? startTimeoutMs(options?.recentTtfbMs));
+  try {
+    const upstreamStartedAt = Date.now();
     const headers = routedProviderHeaders(upstream, adapter.isRouter, call.routerHop);
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     if (!headers.has("Accept")) headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
@@ -176,13 +230,8 @@ export async function executeProvider(
     options?.onSanitizedRequestBody?.(redact(body, secrets));
     const init: ProxiedFetchInit = { method: "POST", headers, signal, body };
     options?.onSend?.();
-    return options?.transport ? options.transport(upstream.url, init) : fetch(upstream.url, { ...init, redirect: "error" });
-  };
-  try {
-    let upstream = adapter.request(call, apiKey);
-    const upstreamStartedAt = Date.now();
-    let response = await send(upstream);
-    for (let attempt = 0; !response.ok; attempt++) {
+    const response = await (options?.transport ? options.transport(upstream.url, init) : fetch(upstream.url, { ...init, redirect: "error" }));
+    if (!response.ok) {
       const errorBody = await readText(response.body, MAX_ERROR_BYTES).catch(() => null);
       const code = errorCode(response.status, errorBody);
       const sanitized = redactUpstreamError(errorBody ?? "", secrets);
@@ -195,21 +244,16 @@ export async function executeProvider(
         status: response.status,
         body: sanitized,
       }));
-      // A wrong AgentRouter endpoint is recoverable; client rejections are not replayed.
       // FreePi can release an obsolete session lease, but the 429 still counts and falls back.
-      const endpointMismatch = (response.status === 400 || response.status === 404) && /\/v1\/responses|responses api/i.test(errorBody ?? "");
+      const endpointMismatch = !code && (response.status === 400 || response.status === 404) && !response.headers.has('Retry-After');
       const recoverable = response.status === 400 || response.status === 404
         ? endpointMismatch
         : (response.status === 409 || response.status === 429 && !response.headers.has("Retry-After")) && errorBody?.includes("concurrent_session");
-      const recovered = attempt === 0 && recoverable && adapter.recover
+      const recovered = canRecover && recoverable && adapter.recover
         ? await adapter.recover(call, apiKey, response.status, errorBody).catch(() => false)
         : false;
-      if (!endpointMismatch || !recovered) throw new UpstreamError(response.status, response.headers.get("Retry-After"), code);
-      options?.onEndpointMismatch?.(sanitized);
-      // Stream retries belong to the router: never hide a third send or replay the same account.
-      if (call.input.stream) throw new UpstreamError(response.status, response.headers.get('Retry-After'), code);
-      upstream = adapter.request(call, apiKey);
-      response = await send(upstream);
+      if (endpointMismatch && recovered) options?.onEndpointMismatch?.(sanitized);
+      throw new HttpRejection(response.status, response.headers.get('Retry-After'), endpointMismatch && recovered ? 'endpoint_mismatch' : code);
     }
     options?.onUpstreamResponse?.(response.status);
     const headerTtfb = Date.now() - upstreamStartedAt;
@@ -237,6 +281,9 @@ export async function executeProvider(
       return Response.json(options?.output?.completion(completion, call.input) ?? completion);
     }
     if (!response.body || mediaType !== "text/event-stream") {
+      if (mediaType === 'application/json') {
+        checkPayloadError(await readJson(response.body, MAX_ERROR_BYTES).catch(() => null));
+      }
       throw new StreamIncompleteError(undefined, response.body ? 'unexpected_content_type' : 'empty_body');
     }
     // Only scalar request metadata is needed after the upload.

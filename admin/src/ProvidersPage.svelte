@@ -28,9 +28,12 @@
     | { type: "add" }
     | { type: "edit"; account: ProviderAccount }
     | { type: "models"; account: ProviderAccount }
+    | { type: 'exact'; account: ProviderAccount }
     | { type: "delete" | "retry"; account: ProviderAccount };
 
   let panel = $state<Panel | null>(null);
+  let payload = $state('');
+  let payloadError = $state('');
   let testingId = $state<string | null>(null);
   let testingAll = $state(false);
   let busy = $state(false);
@@ -49,13 +52,24 @@
     missing: m.providers_credential_missing(),
   });
 
-  async function runTest(accountId: string) {
+  function submitExact(event: SubmitEvent, id: string) {
+    event.preventDefault();
+    try {
+      const request = JSON.parse(payload);
+      if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError();
+      panel = null;
+      payload = '';
+      void runTest(id, request);
+    } catch { payloadError = m.provider_invalid_json(); }
+  }
+
+  async function runTest(accountId: string, exact?: object) {
     if (testingId) return;
     testingId = accountId;
     try {
-      const result = await testAccount(accountId);
+      const result = await testAccount(accountId, exact);
       onTestResult(accountId, result);
-      if (!testingAll && config.accounts.find(account => account.id === accountId)?.custom) await onReload();
+      if (!testingAll && (exact || config.accounts.find(account => account.id === accountId)?.custom)) await onReload();
     } catch (err) {
       onTestResult(accountId, {
         ok: false,
@@ -135,7 +149,7 @@
         {@const isCooling = remaining>0}
         <li class="row">
           <div class="row-content">
-            <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><StatusDot {...status}/>{account.label} {#if account.custom?.upstreamApiType === "responses"}<span class="badge">Responses</span>{/if}</h3>
+            <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><StatusDot {...status}/>{account.label} {#if (account.custom?.upstreamApiType ?? account.upstreamApiType) === 'responses' || (!account.upstreamApiType && account.provider === 'xingchi')}<span class="badge">Responses</span>{/if}</h3>
             <p aria-live="polite">
               {#if status.health === "off"}{status.label} · {/if}
               {providerLabels[account.provider] ?? account.provider}
@@ -149,10 +163,14 @@
               {#if probe}
                 <span class="meta-divider"></span>
                 {m.providers_probe_http({ status: formatNumber(probe.status), latency: formatNumber(probe.latencyMs) })}
-                {probe.ok ? (account.custom ? m.providers_probe_connected() : m.providers_probe_models({ count: probe.modelCount })) : m.providers_test_failed()}
+                {probe.ok ? (probe.details ? m.providers_probe_connected() : m.providers_probe_models({ count: probe.modelCount })) : m.providers_test_failed()}
               {/if}
             </p>
             {#if isCooling}<p>{account.needsReauth ? m.providers_rejected() : m.status_cooldown()} · HTTP {account.cooldownStatus} · {remaining}s</p>{/if}
+            {#if probe?.details?.strippedParameters?.length}<p>{m.provider_stripped()}: {probe.details.strippedParameters.join(', ')}</p>{/if}
+            {#each probe?.details?.errors ?? [] as detail}
+              {#if detail !== probe?.error}<details><summary>{m.provider_upstream_error()}</summary><code>{detail}</code></details>{/if}
+            {/each}
             {#if probe?.error}
               <details><summary>{(/responses api|\/v1\/responses/i).test(probe.error) ? m.endpoint_disabled() : m.providers_probe_error({ error: String(probe.status) })}</summary>{probe.error}</details>
             {/if}
@@ -168,6 +186,11 @@
             <button type="button" class="button" disabled={testingId === account.id} onclick={() => void runTest(account.id)}>
               {testingId === account.id ? m.providers_testing() : m.providers_test_connection()}
             </button>
+            <button type="button" class="button" disabled={!!testingId || testingAll} onclick={() => {
+              payloadError = '';
+              payload = JSON.stringify({ model: account.custom?.models[0]?.id ?? '', messages: [{ role: 'user', content: 'hi' }] }, null, 2);
+              panel = { type: 'exact', account };
+            }}>{m.provider_exact()}</button>
             {#if !account.custom}
               <button type="button" class="button" onclick={() => { panel = { type: "models", account }; }}>
                 {m.providers_models_button()}
@@ -214,6 +237,15 @@
     onClose={() => { panel = null; }}
     onSaved={(msg) => { panel = null; void onReload(msg); }}
   />
+{:else if panel?.type === 'exact'}
+  {@const target = panel.account}
+  <Modal title={m.provider_exact()} description={target.label} error={payloadError} onClose={() => { panel = null; payload = ''; }}>
+    <form class="field" onsubmit={event => submitExact(event, target.id)}>
+      <label for="probe-request">{m.provider_payload()}</label>
+      <textarea id="probe-request" name="request" rows="12" spellcheck="false" required bind:value={payload}></textarea>
+      <button type="submit" class="button primary">{m.provider_exact()}</button>
+    </form>
+  </Modal>
 {:else if panel}
   {@const target = panel.account}
   {@const retry = panel.type==='retry'}

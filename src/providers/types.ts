@@ -73,6 +73,7 @@ export interface ProviderAdapter {
    * Return true when recovery succeeds; only endpoint mismatches are replayed.
    */
   recover?(call: ProviderCall, apiKey: string, status: number, errorBody: string | null): Promise<boolean>;
+  persistEndpoint?(): Promise<void>;
   completion(body: unknown, call: ProviderCall): object;
   /** Direct Messages response, without translating to Chat Completions. Also opts in to native SSE. */
   nativeMessages?(body: unknown, call: ProviderCall): { body: object; usage: UpstreamUsage };
@@ -83,7 +84,7 @@ export interface ProviderAdapter {
   stream(call: ProviderCall): EventMapper;
 }
 
-type UpstreamErrorCode = "content_blocked" | "model_not_found" | "model_unavailable" | "context_length_exceeded" | "unsupported_max_tokens";
+type UpstreamErrorCode = "content_blocked" | "model_not_found" | "model_unavailable" | "context_length_exceeded" | "unsupported_max_tokens" | "endpoint_mismatch";
 
 const CONTEXT_OVERFLOW_CODES = new Set([
   "context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded", "context_overflow", "prompt_too_long", "input_too_long",
@@ -93,6 +94,11 @@ export class UpstreamError extends Error {
   constructor(readonly status = 502, readonly retryAfter: string | null = null, readonly code?: UpstreamErrorCode) {
     super(`Upstream failure (${status})`);
   }
+}
+
+export function alternateEndpointHint(responses: boolean, body: string | null) {
+  const hint = responses ? /chat\/completions|chat completions api/i : /\/responses|responses api/i;
+  return hint.test(body ?? '');
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -113,6 +119,9 @@ export function providerErrorCode(status: number, body: unknown): UpstreamErrorC
   const error = payloadError(body);
   const labels = payloadErrorLabels(error);
   const message = typeof body === "string" ? body : [error.message, error.error, error.detail].find((text) => typeof text === "string") ?? "";
+  if ([400, 404, 502, 503].includes(status) && !labels.includes('content_blocked') &&
+      (labels.some(label => ['model_not_available', 'no_available_channel', 'model_unavailable'].includes(label)) ||
+       /\b(?:no available (?:channels?|models?)|no (?:models?|channels?) available|model\b.{0,128}\bnot available)\b|无可用渠道/i.test(message))) return 'model_unavailable';
   if (status === 400) {
     if (labels.includes("content_blocked")) return "content_blocked";
     // A paused/temporarily unavailable model must fall back, not fail the request as a client error.
@@ -137,22 +146,32 @@ export function providerErrorCode(status: number, body: unknown): UpstreamErrorC
   }
 }
 
+export class PayloadError extends UpstreamError {
+  constructor(status: number, readonly detail: string, code?: UpstreamErrorCode) {
+    super(status, null, code);
+  }
+}
+
 // HTTP 200 can still contain a provider error, particularly on SSE connections.
 export function checkPayloadError(body: unknown, event?: string): void {
   const record = isRecord(body) ? body : {};
   if (event !== "error" && record.type !== "error" && !record.error) return;
-  const labels = payloadErrorLabels(payloadError(body));
+  const error = payloadError(body);
+  const detail = typeof record.error === 'string' ? record.error : typeof error.message === 'string' ? error.message : '';
+  const labels = payloadErrorLabels(error);
   if (labels.some((label) => label === "rate_limit_error" || label === "rate_limit_exceeded" || label === "insufficient_quota")) {
-    throw new UpstreamError(429);
+    throw new PayloadError(429, detail);
   }
-  if (labels.includes("overloaded_error")) throw new UpstreamError(529);
-  if (labels.includes("content_blocked")) throw new UpstreamError(400, null, "content_blocked");
-  if (labels.includes("authentication_error") || labels.includes("invalid_api_key")) throw new UpstreamError(401);
-  if (labels.includes("permission_error")) throw new UpstreamError(403);
+  if (labels.includes("overloaded_error")) throw new PayloadError(529, detail);
+  if (labels.includes("content_blocked")) throw new PayloadError(400, detail, "content_blocked");
+  if (labels.includes("authentication_error") || labels.includes("invalid_api_key")) throw new PayloadError(401, detail);
+  if (labels.includes("permission_error")) throw new PayloadError(403, detail);
   const missingModel = providerErrorCode(404, body);
-  if (missingModel || labels.includes("not_found_error") || labels.includes("not_found")) throw new UpstreamError(404, null, missingModel);
-  if (labels.includes("request_too_large")) throw new UpstreamError(413);
+  if (missingModel === 'model_unavailable') throw new PayloadError(503, detail, missingModel);
+  if (missingModel || labels.includes("not_found_error") || labels.includes("not_found")) throw new PayloadError(404, detail, missingModel);
+  if (labels.includes("request_too_large")) throw new PayloadError(413, detail);
   const badRequest = providerErrorCode(400, body);
-  if (badRequest === "context_length_exceeded" || labels.includes("invalid_request_error")) throw new UpstreamError(400, null, badRequest);
-  throw new UpstreamError();
+  if (badRequest === 'model_unavailable') throw new PayloadError(503, detail, badRequest);
+  if (badRequest === "context_length_exceeded" || labels.includes("invalid_request_error")) throw new PayloadError(400, detail, badRequest);
+  throw new PayloadError(502, detail);
 }

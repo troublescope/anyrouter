@@ -546,7 +546,7 @@ await scenario("500: all providers fail → generic 502, no upstream body or sec
   assert(res.status === 502, `expected 502, got ${res.status}`);
   const text = await res.text();
   assert(!text.includes("raw-upstream-secret"), "upstream body leaked into response");
-  assert(mockProvider.calls.length === 2, `expected 2 attempts, got ${mockProvider.calls.length}`);
+  assert(mockProvider.calls.length === 4, `expected two sends per provider, got ${mockProvider.calls.length}`);
   await ctx.flush();
   const allLogs = captured.join("\n");
   for (const secret of ["fake-openai-secret", "fake-anthropic-secret", TEST_TOKEN]) {
@@ -677,12 +677,12 @@ await scenario("upstream status: 413 and 422 retained; 408 mapped to sanitized 5
 await scenario("breaker: transient failures open it, a failed probe backs off, and exactly one half-open probe recovers", async () => {
   await withClock(async (advance) => {
     mockProvider.plan = (call) => call.body.model === openaiKey[1] ? "500" : "normal";
-    assert(await accepted() === "openai,anthropic", "first failure should fall back");
+    assert(await accepted() === "openai,openai,anthropic", "first failure should retry then fall back");
     const first = targetHealth();
     assert(first?.state === "closed" && first.consecutive_failures === 1, "first failure should count without opening");
-    for (let i=1;i<4;i++) assert(await accepted() === 'openai,anthropic' && targetHealth()?.state === 'closed', 'minimum sample size');
+    for (let i=1;i<4;i++) assert(await accepted() === 'openai,openai,anthropic' && targetHealth()?.state === 'closed', 'minimum sample size');
     const beforeOpen = Date.now();
-    assert(await accepted() === "openai,anthropic", "fifth failure should fall back");
+    assert(await accepted() === "openai,openai,anthropic", "fifth failure should fall back");
     const open = targetHealth();
     assert(open?.state === "open" && open.backoff_level === 0, "fifth failure opens base breaker");
     assert(open.open_until >= beforeOpen + 10_000 && open.open_until <= Date.now() + 12_000, "first open should be 10s plus jitter");
@@ -691,7 +691,7 @@ await scenario("breaker: transient failures open it, a failed probe backs off, a
 
     advance(open.open_until - Date.now() + 1);
     const beforeReopen = Date.now();
-    assert(await accepted() === "openai,anthropic", "expired target must get a probe and fall back if it fails");
+    assert(await accepted() === "openai,openai,anthropic", "expired target must get a probe and fall back if it fails");
     const reopened = targetHealth();
     assert(reopened?.state === "open" && reopened.backoff_level === 1, "failed probe must increase backoff");
     assert(reopened.open_until >= beforeReopen + 20_000 && reopened.open_until <= Date.now() + 24_000, "expected doubled backoff plus jitter");
@@ -821,7 +821,7 @@ await scenario("classified 4xx: short content hold, ten-minute model hold, and o
     mockProvider.reset();
     mockProvider.plan = (call) => call.body.model === openaiKey[1] ? new Response("Endpoint not found", { status: 404 }) : "500";
     const result = await chat("combo");
-    assert(result.status === 502 && mockProvider.calls.map(({ provider }) => provider).join(",") === "openai,anthropic",
+    assert(result.status === 502 && mockProvider.calls.map(({ provider }) => provider).join(",") === "openai,anthropic,anthropic",
       "an unclassified 4xx permits only one fallback");
     assert(targetHealth()?.state === "closed", "a generic HTTP 404 must not cool down the model");
   } finally {
@@ -1295,7 +1295,7 @@ await scenario("coding endpoints: shared fallback/cooldowns, immediate 422, and 
       } else if (mode === "dropped") {
         assert(res.status === 200 && providers === "openai" && namedPackets(text).at(-1)?.type === "error", `${path}: replayed or hid failure after commitment`);
       } else {
-        assert(res.status === 200 && providers === "openai,anthropic", `${path}: did not route to the fallback on ${mode}`);
+        assert(res.status === 200 && providers === (mode === '500' ? 'openai,openai,anthropic' : 'openai,anthropic'), `${path}: did not route to the fallback on ${mode}`);
         if (stream) assert(namedPackets(text).at(-1)?.type === (path === messagesPath ? "message_stop" : "response.completed"), `${path}: fallback stream did not finish`);
       }
       await ctx.flush();

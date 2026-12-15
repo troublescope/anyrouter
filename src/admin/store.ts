@@ -13,6 +13,8 @@ import { parseAllowedModels, readProviderKeys } from "../storage";
 import { readTokenSaverSettings } from "../token-saver";
 
 type AccountRow = Pick<ProviderAccount, "id" | "label" | "provider"> & {
+  upstream_api_type: ProviderAccount['upstreamApiType'] | null;
+  strip_unsupported: number;
   enabled: number;
   secret_ref: string;
   encrypted: number;
@@ -48,7 +50,7 @@ async function aggregate<T>(db: D1Database, name: string, load: () => Promise<T>
 export async function listAdminConfig(env: Env, options: { refreshModels?: boolean; routerHop?: RouterHop } = {}): Promise<AdminConfig> {
   const [accounts, combos, routes, keys, firecrawlKeys, summaryRow, logRows, topologyRows, discovered, metricRows, tokenSaver, savings] = await Promise.all([
     env.DB.prepare(`SELECT a.id, COALESCE(a.label, a.id) AS label, a.provider, a.enabled, a.secret_ref,
-      a.custom_config, a.model_prefix, a.proxy_url, k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
+      a.custom_config, a.model_prefix, a.proxy_url, a.upstream_api_type, a.strip_unsupported, k.account_id IS NOT NULL AS encrypted FROM provider_accounts a
       LEFT JOIN provider_credentials k ON k.account_id = a.id ORDER BY label, a.id`).all<AccountRow>(),
     env.DB.prepare("SELECT id, enabled, strategy FROM models ORDER BY id").all<Pick<Combo, "id" | "strategy"> & { enabled: number }>(),
     env.DB.prepare(`SELECT model_id, account_id AS accountId, upstream_model AS upstreamModel, weight
@@ -196,11 +198,13 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
   };
   return {
     breaker: breakerPolicy(env),
-    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted, custom_config, model_prefix, proxy_url }) => {
+    accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted, custom_config, model_prefix, proxy_url, upstream_api_type, strip_unsupported }) => {
       const custom = readCustomProvider(custom_config);
       const state = health.get(id);
       return {
         id, label, provider, enabled: enabled === 1,
+        upstreamApiType: upstream_api_type ?? undefined,
+        stripUnsupportedParameters: strip_unsupported === 1 || undefined,
         prefix: model_prefix ?? custom?.prefix,
         hasProxy: proxy_url !== null,
         credentialSource: encrypted ? "encrypted" : legacy.has(secret_ref) ? "worker-secret" : "missing",

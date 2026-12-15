@@ -202,6 +202,34 @@ for (const width of [390,1280]) for (const theme of ['light','dark']) for (const
   });
 }
 
+test('filtered Xingchi traffic at 390px keeps node geometry and the chip in flow', async ({page}, info) => {
+  await page.setViewportSize({width:390,height:900});
+  const config = {...populated,accounts:populated.accounts.map((account,i)=>i ? account : {...account,label:'Xingchi-1'})};
+  await page.route('**/admin/api/config*',r=>r.fulfill({json:config}));
+  await page.route('**/admin/api/traffic*',r=>r.fulfill({json:traffic}));
+  await page.goto('./');
+  const node = page.locator('.nodes button[title="Xingchi-1"]');
+  await expect(node).toBeVisible();
+  const positions = () => page.locator('.nodes button').evaluateAll(nodes => nodes.map(node => {
+    const rect=node.getBoundingClientRect(), flow=node.closest('.flow')!.getBoundingClientRect();
+    return {x:rect.x-flow.x,y:rect.y-flow.y,w:rect.width,h:rect.height};
+  }));
+  const initial = await positions();
+  await node.click();
+  const chip = page.locator('.scope-chip');
+  await expect(chip).toContainText('Filtered: Xingchi-1');
+  await expect(page.getByRole('tooltip')).toHaveCount(0);
+  await expect(chip).toHaveCSS('position','static');
+  await expect(node).toHaveCSS('outline-style','solid');
+  expect(await positions()).toEqual(initial);
+  for (const [i,a] of initial.entries()) for (const b of initial.slice(i+1)) {
+    expect(a.x+a.w<=b.x || b.x+b.w<=a.x || a.y+a.h<=b.y || b.y+b.h<=a.y).toBe(true);
+  }
+  const box = (await chip.boundingBox())!;
+  expect(box.y+box.height).toBeLessThanOrEqual((await page.locator('.traffic').boundingBox())!.y);
+  await page.screenshot({path:info.outputPath('filtered-xingchi-390.png'),fullPage:true,animations:'disabled'});
+});
+
 for (const width of [390,1280]) for (const theme of ['light','dark']) {
   test(`flow drag ${width} ${theme}`, async ({page},info)=>{
     await page.setViewportSize({width,height:900});
@@ -217,7 +245,7 @@ for (const width of [390,1280]) for (const theme of ['light','dark']) {
     await expect(pill).toBeVisible();
     expect(await pill.locator('.heading span').evaluate(el=>el.scrollHeight<=el.clientHeight)).toBe(true);
     await pill.click();
-    await expect(page.getByRole('tooltip')).toHaveText('AgentRouter Primary');
+    await expect(page.locator('.scope-chip')).toContainText('AgentRouter Primary');
     await pill.click();
     await page.locator('.traffic').screenshot({path:info.outputPath('auto.png')});
     const grip = (await pill.locator('.grip').boundingBox())!;

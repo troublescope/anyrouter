@@ -5,7 +5,7 @@ import { openai } from "./openai";
 import { responsesStream, responsesToCompletion, toResponsesBody } from "./responses";
 import { invalidateRoutingHealth } from "../routing-health";
 import { invalidateAccountModelCache } from "../catalog";
-import { UpstreamError, type ProviderAdapter } from "./types";
+import { alternateEndpointHint, UpstreamError, type ProviderAdapter } from "./types";
 
 export type StoredCustomProvider = CustomProviderSettings & { extra_headers?: EncryptedCredential };
 
@@ -93,6 +93,7 @@ export function customProviderAdapter(
   const isAnthropic = type === "anthropic-compatible";
   const base = isAnthropic ? anthropic : openai;
   let responses = !isAnthropic && config.upstreamApiType === "responses";
+  let switchedAccount: string | undefined;
   const responsesUrl = `${baseUrl}${baseUrl.endsWith("/v1") ? "" : "/v1"}/responses`;
   const url = `${baseUrl}${isAnthropic ? "/v1/messages" : "/chat/completions"}`;
   const modelsUrl = `${baseUrl}${baseUrl.endsWith("/v1") ? "/models" : "/v1/models"}`;
@@ -119,19 +120,21 @@ export function customProviderAdapter(
       return { url, headers: headers(apiKey, request.headers), body: request.body };
     },
     async recover({ accountId }, _key, status, body) {
-      if (isAnthropic || responses || ![400, 404].includes(status) || !/\/v1\/responses|responses api/i.test(body ?? "")) return false;
-      responses = true;
-      if (env && accountId) {
-        try {
-          // Preserve concurrent model/header edits and never switch a replacement endpoint.
-          await env.DB.prepare(`UPDATE provider_accounts SET custom_config = json_set(custom_config, '$.upstreamApiType', 'responses')
-            WHERE id = ? AND provider = 'openai-compatible' AND json_extract(custom_config, '$.base_url') = ?`)
-            .bind(accountId, baseUrl).run();
-          invalidateRoutingHealth(env);
-          await invalidateAccountModelCache(env, type, accountId);
-        } catch { console.warn(JSON.stringify({ message: "responses_preference_update_failed" })); }
-      }
+      if (isAnthropic || ![400, 404].includes(status) || !alternateEndpointHint(responses, body)) return false;
+      responses = !responses;
+      switchedAccount = accountId;
       return true;
+    },
+    async persistEndpoint() {
+      if (!env || !switchedAccount) return;
+      // Preserve concurrent model/header edits and never switch a replacement endpoint.
+      await env.DB.prepare(`UPDATE provider_accounts SET custom_config = json_set(custom_config, '$.upstreamApiType', ?)
+        WHERE id = ? AND provider = 'openai-compatible' AND json_extract(custom_config, '$.base_url') = ?
+        AND json_extract(custom_config, '$.upstreamApiType') IS ?`)
+        .bind(responses ? 'responses' : 'chat_completions', switchedAccount, baseUrl, config.upstreamApiType ?? null).run();
+      invalidateRoutingHealth(env);
+      await invalidateAccountModelCache(env, type, switchedAccount);
+      switchedAccount = undefined;
     },
     completion: (body, call) => responses ? responsesToCompletion(body, call) : base.completion(body, call),
     stream: call => responses ? responsesStream(call) : base.stream(call),

@@ -189,6 +189,7 @@ export function responsesStream(call: ProviderCall): EventMapper {
     if (!isRecord(payload)) return;
 
     const type = typeof payload.type === "string" ? payload.type : event;
+    if (type === 'response.failed') checkPayloadError(payload.response);
 
     if (type === "response.created" && isRecord(payload.response)) {
       if (typeof payload.response.id === "string") responseId = payload.response.id;

@@ -56,7 +56,7 @@ export function connectionFlow(data: TrafficData, width: number, filter: Filter 
   const graph = flow(rows.map(r => ({ ...r, keyId:key(r.keyId), providerId:provider(r.providerId) })));
   const connections = new Map(full.lines.map(l => [l.id, edge(key(l.keyId),provider(l.providerId))]));
   const hidden = { keyId:full.keyId.filter(n => !keys.has(n.id)), providerId:full.providerId.filter(n => !providers.has(n.id)) };
-  const height = Math.max(208, 88*Math.max(graph.keyId.length,graph.providerId.length));
+  const height = Math.max(208, (pillHeight+16)*Math.max(graph.keyId.length,graph.providerId.length));
   const lines = graph.lines.map(l => ({...l, share:l.count/Math.max(1,graph.total), start:0, end:0}));
   // Alternate weighted neighbor ordering, keeping the lowest crossing count.
   const rank = (side: Side, id: string) => graph[side].findIndex(n => n.id === id);
