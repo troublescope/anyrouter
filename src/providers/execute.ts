@@ -1,3 +1,4 @@
+import { createParser, type EventSourceMessage } from "eventsource-parser";
 import type { ChatOutput } from "../api/chat-output";
 import type { ProxiedFetchInit } from "../net/proxy";
 import { routedProviderHeaders } from "../api/hop";
@@ -55,6 +56,93 @@ function streamFailure(signal: AbortSignal, client: AbortSignal, metrics?: Strea
   };
 }
 
+/** Reassemble a forced-stream upstream response into one chat completion for JSON clients. */
+async function collectStreamCompletion(
+  adapter: ProviderAdapter, call: ProviderCall, body: ReadableStream<Uint8Array>,
+  signal: AbortSignal, onFirstPacket: () => void,
+): Promise<object> {
+  const mapEvent = adapter.stream(call);
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+  const events: EventSourceMessage[] = [];
+  const parser = createParser({
+    maxBufferSize: 1024 * 1024,
+    onEvent: event => events.push(event),
+    onError(error) { if (error.type === "max-buffer-size-exceeded") throw error; },
+  });
+  let id: string | undefined;
+  let created: number | undefined;
+  let content = "", reasoning = "", finishReason: string | null = null;
+  let usage: UpstreamUsage | undefined;
+  let terminal = false, done = false, first = true, eof = false, cursor = 0;
+  const toolCalls = new Map<number, { id?: string, function: { name: string, arguments: string } }>();
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      if (cursor === events.length) {
+        if (eof) break;
+        const next = await reader.read();
+        if (next.done) { eof = true; decoder.decode(); continue; }
+        if (!next.value.length) continue;
+        parser.feed(decoder.decode(next.value, { stream: true }));
+        continue;
+      }
+      const event = events[cursor++]!;
+      if (event.data === "[DONE]") { done = true; break; }
+      const packet = mapEvent(event);
+      if (!packet) continue;
+      if (first) { first = false; onFirstPacket(); }
+      if (packet.usage) usage = { ...usage, ...packet.usage };
+      if (packet.terminal) terminal = true;
+      for (const chunk of packet.chunks) {
+        id ??= typeof chunk.id === "string" ? chunk.id : undefined;
+        created ??= typeof chunk.created === "number" ? chunk.created : undefined;
+        const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
+        if (!isRecord(choice)) continue;
+        if (typeof choice.finish_reason === "string") finishReason = choice.finish_reason;
+        const delta = choice.delta;
+        if (!isRecord(delta)) continue;
+        if (typeof delta.content === "string") content += delta.content;
+        if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content;
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tool of delta.tool_calls) {
+            if (!isRecord(tool) || typeof tool.index !== "number") continue;
+            let entry = toolCalls.get(tool.index);
+            if (!entry) toolCalls.set(tool.index, entry = { function: { name: "", arguments: "" } });
+            if (typeof tool.id === "string") entry.id = tool.id;
+            if (isRecord(tool.function)) {
+              if (typeof tool.function.name === "string") entry.function.name = tool.function.name;
+              if (typeof tool.function.arguments === "string") entry.function.arguments += tool.function.arguments;
+            }
+          }
+        }
+        if (content.length + reasoning.length > MAX_COMPLETION_BYTES) throw new UpstreamError();
+      }
+      if (packet.done) { done = true; break; }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  if (!done || !terminal || !id) throw new UpstreamError();
+  const calls = [...toolCalls.entries()].sort(([a], [b]) => a - b).map(([, entry]) => ({
+    ...(entry.id ? { id: entry.id } : {}), type: "function", function: entry.function,
+  }));
+  return {
+    id, object: "chat.completion", created: created ?? call.created, model: call.input.model,
+    choices: [{
+      index: 0,
+      message: {
+        role: "assistant", content: content || (calls.length ? null : ""),
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
+        ...(calls.length ? { tool_calls: calls } : {}),
+      },
+      finish_reason: finishReason ?? (calls.length ? "tool_calls" : "stop"),
+    }],
+    ...(usage ? { usage } : {}),
+  };
+}
+
 function errorCode(status: number, raw: string | null) {
   if ((status !== 400 && status !== 404) || !raw) return;
   let body: unknown = raw;
@@ -71,7 +159,7 @@ export async function executeProvider(
 ): Promise<Response> {
   const controller = new AbortController();
   const signals = [clientSignal, controller.signal];
-  if (call.input.stream) signals.push(AbortSignal.timeout(STREAM_TIMEOUT_MS));
+  if (call.input.stream || adapter.forceStream) signals.push(AbortSignal.timeout(STREAM_TIMEOUT_MS));
   const signal = AbortSignal.any(signals);
   const metrics = options?.stream?.metrics;
   const classify = streamFailure(signal,clientSignal,metrics);
@@ -126,6 +214,13 @@ export async function executeProvider(
     const mediaType = response.headers.get("Content-Type")?.split(";", 1)[0]?.trim().toLowerCase();
     const nativeMessages = call.nativeMessages && adapter.nativeMessages;
     if (!call.input.stream) {
+      if (adapter.forceStream && !nativeMessages && mediaType === "text/event-stream" && response.body) {
+        options?.onTtfb?.(headerTtfb);
+        const completion = await collectStreamCompletion(adapter, call, response.body, signal, () => clearTimeout(timeout));
+        const collectedUsage = (completion as { usage?: unknown }).usage;
+        options?.onUsage?.(isRecord(collectedUsage) ? collectedUsage as UpstreamUsage : undefined);
+        return Response.json(options?.output?.completion(completion, call.input) ?? completion);
+      }
       if (mediaType !== "application/json") throw new UpstreamError();
       const body = await readJson(response.body, MAX_COMPLETION_BYTES);
       options?.onTtfb?.(headerTtfb);

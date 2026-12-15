@@ -20,6 +20,7 @@ export const providerLabels: Record<string, string> = {
   numes: "Numes",
   pirouter: "PiRouter",
   xingchi: "Xingchi",
+  jarvis: "Jarvis AI",
   antigravity: "Antigravity",
 };
 

@@ -193,6 +193,8 @@
     <svg viewBox="0 0 20 20" fill="currentColor" stroke="none">
       <path d="M10 1l2.4 6.6L19 10l-6.6 2.4L10 19l-2.4-6.6L1 10l6.6-2.4Z" />
     </svg>
+  {:else if id === "jarvis"}
+    <svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 2l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" /></svg>
   {:else if id === "antigravity"}
     <svg viewBox="0 0 20 20">
       <path d="M10 3.5L15.5 15.5M10 3.5L4.5 15.5" />

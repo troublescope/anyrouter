@@ -4,6 +4,7 @@ import { anthropic } from "./anthropic";
 import { antigravity } from "./antigravity";
 import { freepi } from "./freepi";
 import { fortytwo, megaseek, numes, nvidia, openai, opencode, openrouter, pirouter } from "./openai";
+import { jarvis } from "./jarvis";
 import type { ProviderAdapter } from "./types";
 import { xingchi } from "./xingchi";
 
@@ -23,6 +24,7 @@ export const adapters: Record<string, ProviderAdapter> = {
   numes,
   pirouter,
   xingchi,
+  jarvis,
   antigravity,
 };
 

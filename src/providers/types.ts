@@ -5,7 +5,7 @@ import type { NativeMessagesRequest } from "../api/messages-input";
 
 /** Built-in provider ids shipped with this codebase. The DB column is free-form (migration 0011);
  * built-ins live in providers/index.ts; custom accounts carry per-account settings. */
-export type BuiltInProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "pirouter" | "xingchi" | "antigravity";
+export type BuiltInProviderName = "openai" | "anthropic" | "openrouter" | "agentrouter" | "opencode" | "freepi" | "fortytwo" | "megaseek" | "nvidia" | "numes" | "pirouter" | "xingchi" | "jarvis" | "antigravity";
 export type ProviderName = string;
 
 export interface ProviderCall {
@@ -59,6 +59,8 @@ export interface ProviderModelsEnv {
 
 export interface ProviderAdapter {
   isRouter?: boolean;
+  /** The upstream rejects non-streaming requests; always send stream=true and collect SSE for JSON clients. */
+  forceStream?: boolean;
   requestTimeoutMs?: number;
   errorSecrets?: readonly string[];
   request(call: ProviderCall, apiKey: string): { url: string; headers: HeadersInit; body: object };

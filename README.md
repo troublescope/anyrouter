@@ -34,7 +34,7 @@ More: [Quick start](#quick-start) · [Deploy](#deploy-to-workers) ·
   OpenAI-compatible upstream. Stateless MCP endpoint at `POST /mcp`.
 - **Providers**: built-in `openai`, `anthropic`, `openrouter`, `agentrouter`,
   `opencode`, `freepi`, `fortytwo`, `megaseek`, `nvidia`, `numes`, `pirouter`,
-  `xingchi`, `antigravity`, plus per-account custom `openai-compatible` /
+  `xingchi`, `jarvis`, `antigravity`, plus per-account custom `openai-compatible` /
   `anthropic-compatible` providers configured in the dashboard. PiRouter
   accounts take a plain `sk-pi-…` API key (created in the PiRouter console —
   no OAuth/connect flow) and its `vendor/model` catalog is discovered from
@@ -43,6 +43,11 @@ More: [Quick start](#quick-start) · [Deploy](#deploy-to-workers) ·
   AnyRouter discovers the key's models at `https://api.xingchiapi.com/v1/models` and sends
   generation requests to `/v1/responses`. Choose an ID from **Models** such as
   `xingchi/gpt-6.1-sol`. A `403 client_not_allowed` means Xingchi restricts the calling client.
+  For Jarvis AI, select **Providers → Add provider → Jarvis AI** and enter your
+  `jarvisai.to` key. AnyRouter discovers models at `https://jarvisai.to/v1/models` and sends
+  generation requests to `/v1/responses` — Jarvis AI only supports the Responses API and
+  rejects non-streaming requests, so AnyRouter always streams upstream and collects the
+  stream into a JSON completion for non-streaming clients.
 - **Combos**: alias → ordered targets, capability/context filtering, strategies
   `priority` (default), `round_robin`, `weighted`, `fastest` (TTFB EWMA),
   `cheapest`.

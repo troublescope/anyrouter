@@ -135,6 +135,42 @@ it("discovers Xingchi models and uses Responses for both JSON and streaming chat
   }
 });
 
+it("discovers Jarvis models, forces Responses streaming and collects JSON completions", async () => {
+  await add({ provider: "jarvis", label: "Jarvis AI", apiKey });
+  const model = "jarvis/gpt-6.1-sol";
+  const textStream = () => sse(
+    frame("response.created", { response: { id: "resp_jarvis" } }) +
+    frame("response.output_text.delta", { delta: "ok" }) +
+    frame("response.completed", { response: { usage: { input_tokens: 3, output_tokens: 2 } } }));
+  upstream.mockImplementationOnce(async () => Response.json({ data: [{ id: "gpt-6.1-sol" }] }))
+    .mockImplementationOnce(async () => textStream())
+    .mockImplementationOnce(async () => sse(
+      frame("response.output_item.added", { output_index: 0, item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: "" } }) +
+      frame("response.function_call_arguments.delta", { item_id: "fc_1", output_index: 0, delta: '{"q":"x"}' }) +
+      frame("response.completed", { response: { usage: { input_tokens: 4, output_tokens: 1 } } })))
+    .mockImplementationOnce(async () => textStream());
+  expect(await (await gateway("/models")).json()).toMatchObject({ data: expect.arrayContaining([expect.objectContaining({ id: model })]) });
+  expect(call(0).url).toBe("https://jarvisai.to/v1/models");
+  // Non-streaming clients get a collected JSON completion even though Jarvis requires stream=true upstream.
+  expect(await (await chat(model, { max_tokens: 8 })).json()).toMatchObject({
+    model, usage: { prompt_tokens: 3, completion_tokens: 2 },
+    choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+  });
+  expect(await (await chat(model, { tools })).json()).toMatchObject({
+    choices: [{ message: { content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: '{"q":"x"}' } }] }, finish_reason: "tool_calls" }],
+  });
+  const stream = await (await chat(model, { stream: true })).text();
+  expect(stream).toContain("ok");
+  expect(stream).toContain("data: [DONE]");
+  for (const i of [1, 2, 3]) {
+    const request = call(i);
+    expect(request.url).toBe("https://jarvisai.to/v1/responses");
+    expect(request.headers.get("authorization")).toBe(`Bearer ${apiKey}`);
+    expect(request.headers.get("x-anyrouter-hop")).toBe("1");
+    expect(request.body).toMatchObject({ model: "gpt-6.1-sol", stream: true, store: false });
+  }
+});
+
 it.each([[400, "/v1/chat/completions is disabled upstream and /v1/responses (Responses API) must be used instead"],
   [404, "Use Responses API"]] as const)("recovers Sewaan HTTP %i once and persists for Messages", async (status, message) => {
   const id = await add({ ...openaiConfig, name: "Sewaan" });
