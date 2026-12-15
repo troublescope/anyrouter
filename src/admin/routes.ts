@@ -189,7 +189,7 @@ admin.get("/api/traffic", async (c) => {
   const range = c.req.query("range") ?? "1h";
   if (range !== "1h" && range !== "24h" && range !== "7d") return errorResponse(400, "invalid_request", "Invalid traffic range");
   const [data, streams] = await Promise.all([
-    traffic(c.env.DB, range),
+    traffic(c.env.DB, range, Number(c.req.header("X-Traffic-Cursor"))),
     Promise.resolve(c.env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT).openStreams()).catch(() => []),
   ]);
   return c.json({ ...data, streams });

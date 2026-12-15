@@ -7,9 +7,10 @@ afterEach(() => vi.useRealTimers());
 it("expires traffic aggregates when the window moves even inside the cache TTL", async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-01-01T00:00:58Z"));
-  const batch = vi.fn(async () => [{ results: [] }, { results: [] }]);
+  const batch = vi.fn(async () => [{ results: [] }, { results: [] }, { results: [{seq:0}] }]);
   const db = { prepare: () => ({ bind: vi.fn() }), batch } as unknown as D1Database;
   const first = await traffic(db, "7d");
+  expect(first.cursor).toBe(0);
   expect(await traffic(db, "7d")).toBe(first);
   await vi.advanceTimersByTimeAsync(2000);
   expect((await traffic(db, "7d")).start).toBe(first.start + 60);

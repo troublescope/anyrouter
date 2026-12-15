@@ -54,7 +54,7 @@
     {#if monitor}
     <button type="button" class="live-pill" aria-pressed={liveEnabled} onclick={onToggleLive}>
       <span class={`status-dot ${liveEnabled ? "ok" : ""}`}></span>
-      <span>{liveEnabled ? m.common_live_15s() : m.common_paused()}</span>
+      <span>{liveEnabled ? m.common_live_5s() : m.common_paused()}</span>
     </button>
     <button type="button" class="button quiet icon-button" aria-label={refreshing ? m.common_syncing() : m.common_refresh()} disabled={refreshing} onclick={onRefresh}>
       <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" />

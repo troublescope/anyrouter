@@ -6,20 +6,28 @@ export type Split = Side | "status";
 export function matches(log: UsageLogEntry, filter: Filter) {
   if (!filter) return true;
   if (filter.side === "keyId") return (log.routerKeyId ?? "") === filter.id;
-  return log.attempts?.some(a => a.accountId === filter.id) ?? (log.accountId ?? log.provider ?? "") === filter.id;
+  return log.attempts?.length ? log.attempts.some(a => a.accountId === filter.id) : (log.accountId ?? log.provider ?? "") === filter.id;
 }
 
 export const edge = (key: string, provider: string) => JSON.stringify([key, provider]);
-export function newDots(events: TrafficData["events"], seen: Set<string>) {
-  return events.filter(e => !seen.has(e.requestId)).flatMap((e,index) => {
-    let delay = index*.045;
-    return e.attempts.map((a,i) => {
-      const duration = Math.min(2.6,.65+a.latencyMs/1300);
-      const dot = { id:`${e.requestId}:${i}`, line:edge(e.keyId,a.accountId), failed:a.status>=400, duration, delay };
+export function newDots(events: TrafficData["events"], seen: Set<string>, logs:TrafficData['logs']=[]) {
+  const fresh = events.filter(e => {
+    if (seen.has(e.requestId)) return false;
+    seen.add(e.requestId);
+    return true;
+  });
+  return fresh.flatMap((e,index) => {
+    let delay = index*4000/Math.max(1,fresh.length-1);
+    // Older snapshots may contain a completed log without an attempts array.
+    const log = !e.attempts.length ? logs.find(l=>l.requestId===e.requestId) : undefined;
+    const attempts = e.attempts.length ? e.attempts : [{accountId:log?.accountId ?? log?.provider ?? '',status:log?.httpStatus ?? 500,latencyMs:log?.latencyMs ?? 0}];
+    return attempts.map((a,i) => {
+      const duration = Math.min(3200,1000+a.latencyMs*.65);
+      const dot = { id:`${e.requestId}:${i}`, keyId:e.keyId, providerId:a.accountId, line:edge(e.keyId,a.accountId), failed:a.status>=400, duration, delay };
       delay += duration;
       return dot;
     });
-  }).slice(0,20);
+  });
 }
 
 export function streamTrails(data: TrafficData) {
@@ -41,13 +49,12 @@ export function flow(rows: TrafficData["rows"]) {
   let total = 0;
   for (const row of rows) {
     for (const side of ["keyId", "providerId"] as const) {
-      if (side === "providerId" ? !row.providerId : !row.final) continue;
+      // Non-final attempts still need a source anchor, but don't add to its total.
       const id = row[side];
       const node = nodes[side].get(id) ?? { id, ...stats() };
-      add(node, row, side === "providerId" ? row.providerLatency : row.latency);
+      if (side === "providerId" || row.final) add(node, row, side === "providerId" ? row.providerLatency : row.latency);
       nodes[side].set(id, node);
     }
-    if (!row.providerId) continue;
     total += row.count;
     const id = edge(row.keyId, row.providerId);
     const line = lines.get(id) ?? { id, keyId: row.keyId, providerId: row.providerId, ...stats() };

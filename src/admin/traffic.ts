@@ -15,27 +15,39 @@ export function readLog({ attemptsJson, ...row }: LogRow): UsageLogEntry {
 const windows = { "1h": [30, 2], "24h": [48, 30], "7d": [42, 240] } as const;
 const cache = new WeakMap<D1Database, Map<TrafficRange, { expires: number; data: TrafficData }>>();
 
-export async function traffic(db: D1Database, range: TrafficRange): Promise<TrafficData> {
+export async function traffic(db: D1Database, range: TrafficRange, cursor = NaN): Promise<TrafficData> {
   const now = Date.now();
   const entries = cache.get(db) ?? new Map<TrafficRange, { expires: number; data: TrafficData }>();
   const hit = entries.get(range);
   const [size, minutes] = windows[range];
   const start = Math.floor(now / 60000) + 1 - size * minutes;
-  if (hit && hit.expires > now && hit.data.start === start * 60) return hit.data;
-  const [groups, latest] = await db.batch<TrafficRow | LogRow>([
+  const incremental = Number.isSafeInteger(cursor) && cursor >= 0;
+  if (!incremental && hit && hit.expires > now && hit.data.start === start * 60) return hit.data;
+  // The log panel is bounded and sorted by timestamp. Playback follows insertion
+  // order instead, so late writes and bursts don't disappear behind that limit.
+  const [groups, latest, page] = await db.batch<TrafficRow | LogRow | {seq:number}>([
     db.prepare(`SELECT CAST((minute - ?1) / ?2 AS INTEGER) AS bucket, key_id AS keyId, provider_id AS providerId, final,
       sum(requests) AS count, sum(errors) AS errors, sum(latency) AS latency, sum(provider_latency) AS providerLatency,
       sum(cost) AS cost, sum(priced) AS priced, sum(saved) AS saved
       FROM traffic_minutes WHERE minute >= ?1 AND minute < ?3 GROUP BY 1,2,3,4`).bind(start, minutes, start + size * minutes),
     db.prepare(`${logQuery} WHERE created_at >= ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT 20`)
       .bind(start * 60, (start + size * minutes) * 60),
+    incremental ? db.prepare(`SELECT rowid AS seq, request_id AS requestId, router_key_id AS routerKeyId,
+      account_id AS accountId, provider, attempts AS attemptsJson, http_status AS httpStatus, latency_ms AS latencyMs
+      FROM usage_logs WHERE rowid > ? AND created_at >= ? AND created_at < ? ORDER BY rowid LIMIT 500`)
+      .bind(cursor, start * 60, (start + size * minutes) * 60)
+      : db.prepare("SELECT coalesce(max(rowid),0) AS seq FROM usage_logs"),
   ]);
   const logs = (latest!.results as LogRow[]).map(readLog);
+  const records = page!.results as (LogRow & {seq:number})[];
+  const events = incremental ? records.map(readLog) : logs.filter(row => row.createdAt >= now/1000-20);
   const data: TrafficData = {
+    cursor: records.at(-1)?.seq ?? cursor,
     start: start * 60, step: minutes * 60, size, rows: groups!.results as TrafficRow[], logs,
-    events: logs.filter(row => row.createdAt >= now/1000-20).map(row => ({ requestId: row.requestId, keyId: row.routerKeyId ?? "", attempts: row.attempts ?? [] })),
+    events: events.map(row => ({ requestId: row.requestId, keyId: row.routerKeyId ?? "",
+      attempts: row.attempts?.length ? row.attempts : [{accountId:row.accountId ?? row.provider ?? "",status:row.httpStatus,latencyMs:row.latencyMs}] })),
   };
-  entries.set(range, { expires: now + 15000, data });
+  if (!incremental) entries.set(range, { expires: now + 5000, data });
   cache.set(db, entries);
   return data;
 }

@@ -40,7 +40,7 @@
     <StatTile label={m.dashboard_errors()} value={summary?.count ? formatRate(100*summary.errors/summary.count)+"%" : null} caption={m.dashboard_failed_count({count:summary?.errors ?? 0})}/>
     <StatTile label={m.dashboard_est_spend()} value={summary?.priced ? formatUsd(summary.cost) : null} caption={m.traffic_priced({count:formatNumber(summary?.priced ?? 0)})}/>
   </section>
-  <div class="scope">{period}{#if summary?.saved} · {m.dashboard_tokens_saved()} {formatNumber(summary.saved)}{/if}
+  <div class="scope">{summary?.saved ? `${period} · ${m.dashboard_tokens_saved()} ${formatNumber(summary.saved)}` : period}
     {#if filter}<button class="button quiet" onclick={() => filter = null}>{(filter.side === "providerId" ? labels.get(filter.id) : config.keys.find(k => k.id === filter?.id)?.label) || filter.id || m.traffic_unknown()} ×</button>{/if}
   </div>
   {#key range}

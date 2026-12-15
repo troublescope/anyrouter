@@ -2,7 +2,8 @@ import type { AdminConfig, CreatedRouterKey, CustomProviderModel, RouterKey, Tok
 import { clearAdminCache } from "./cache";
 import type { TrafficData, TrafficRange } from "../../src/admin/contracts";
 
-export const loadTraffic = (range: TrafficRange, signal: AbortSignal) => request<TrafficData>(`/traffic?range=${range}`, { signal });
+export const loadTraffic = (range: TrafficRange, signal: AbortSignal, cursor?: number) =>
+  request<TrafficData>(`/traffic?range=${range}`, { signal, cursor });
 import * as m from "./paraglide/messages.js";
 
 export class ApiError extends Error {
@@ -16,12 +17,12 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, { body, ...options }: { method?: string; body?: object; signal?: AbortSignal } = {}): Promise<T> {
+async function request<T>(path: string, { body, cursor, ...options }: { method?: string; body?: object; signal?: AbortSignal; cursor?: number } = {}): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`/admin/api${path}`, {
       ...options,
-      headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
+      headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}), ...(cursor == null ? {} : {"X-Traffic-Cursor":String(cursor)}) },
       body: body ? JSON.stringify(body) : undefined,
       credentials: "same-origin", cache: "no-store", redirect: "error",
     });

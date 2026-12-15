@@ -1,6 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import Traffic from "../src/Traffic.svelte";
+import { animation } from '../src/flow-animation';
+import { connectionFlow } from '../src/connection-flow';
+import { newDots } from '../src/traffic';
 import { populated, traffic } from "./fixture";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -17,7 +20,7 @@ function mount(reduced = false) {
   });
   vi.stubGlobal("matchMedia", () => ({ matches: reduced, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   const onAgents = vi.fn();
-  return { ...render(Traffic, { config: populated, onAgents }), disconnect, onAgents, hide: () => visible(false) };
+  return { ...render(Traffic, { config: populated, onAgents }), disconnect, onAgents, hide: () => visible(false), show:()=>visible(true) };
 }
 
 it("loads, retries an error, then directs an empty workspace to Agents", async () => {
@@ -33,19 +36,57 @@ it("loads, retries an error, then directs an empty workspace to Agents", async (
 it.each([true,false])("animates only new events and stops offscreen, reduced motion %s", async reduced => {
   vi.useFakeTimers();
   const events = [{requestId:"new",keyId:"k",attempts:[{accountId:"North",latencyMs:25,status:503}]}];
-  const api = vi.fn().mockResolvedValueOnce(Response.json(traffic)).mockResolvedValueOnce(Response.json({...traffic,events}));
+  const next = {...traffic, rows:traffic.rows.map(r=>({...r,count:r.count*2})), events};
+  const api = vi.fn().mockResolvedValueOnce(Response.json(traffic)).mockImplementation(()=>Promise.resolve(Response.json(next)));
   vi.stubGlobal("fetch",api);
-  const {container, hide, unmount, disconnect} = mount(reduced);
+  const {container, hide, show, unmount, disconnect} = mount(reduced);
   await vi.advanceTimersByTimeAsync(10);
   expect(container.querySelectorAll(".curve")).toHaveLength(3);
   expect(container.querySelectorAll(".pulse")).toHaveLength(0);
-  await vi.advanceTimersByTimeAsync(15000);
+  const count = Number(container.querySelector('.wires text')!.textContent);
+  await vi.advanceTimersByTimeAsync(5200);
+  expect(Number(container.querySelector('.wires text')!.textContent)).toBe(count*2);
   expect(container.querySelectorAll(".pulse.failed")).toHaveLength(reduced ? 0 : 1);
-  expect(container.querySelectorAll(".flash")).toHaveLength(reduced ? 0 : 1);
+  const dot = container.querySelector('.pulse');
+  const x = dot?.getAttribute('cx');
   hide();
   await vi.advanceTimersByTimeAsync(30000);
   expect(api).toHaveBeenCalledTimes(2);
+  expect(dot?.getAttribute('cx')).toBe(x);
+  show();
+  await vi.advanceTimersByTimeAsync(200);
+  expect(container.querySelector('.pulse')).toBe(dot);
+  if (!reduced) expect(Number(dot?.getAttribute('cx'))).toBeGreaterThan(Number(x));
+  await vi.advanceTimersByTimeAsync(5100);
+  expect(container.querySelectorAll('.pulse')).toHaveLength(0);
   unmount();
   expect(disconnect).toHaveBeenCalledOnce();
   expect(api.mock.calls[1]![1].signal.aborted).toBe(true);
+});
+
+it.each([12,160])('renders every attempt in a %i event poll, merging overflow and following live paths', async n=>{
+  vi.useFakeTimers();
+  const layer = document.createElementNS('http://www.w3.org/2000/svg','g');
+  const debug = document.createElement('div');
+  const player = animation(layer,()=>{},debug);
+  const events = Array.from({length:n},(_,i)=>({requestId:String(i),keyId:'k',attempts:[{accountId:'North',latencyMs:2400,status:200}]}));
+  player.layout(connectionFlow(traffic,500));
+  player.play(true,false);
+  player.enqueue(newDots([...events,...events],new Set()));
+  await vi.advanceTimersByTimeAsync(200);
+  const dot = layer.querySelector('circle')!;
+  const y = Number(dot.getAttribute('cy'));
+  player.layout(connectionFlow({...traffic},500,null,{'keyId:k':{x:0,y:0}}));
+  expect(layer.querySelector('circle')).toBe(dot);
+  expect(Number(dot.getAttribute('cy'))).toBeLessThan(y);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(layer.querySelectorAll('circle').length).toBeLessThanOrEqual(20);
+  if(n>20) expect(layer.querySelector('path')).toBeTruthy();
+  await vi.advanceTimersByTimeAsync(5000);
+  const counts = debug.textContent!.match(/\d+/g)!.map(Number);
+  expect(counts[0]).toBe(n);
+  expect(counts[1]!+counts[2]!).toBe(n);
+  expect(counts.slice(3)).toEqual([0,0]);
+  expect(layer.childElementCount).toBe(0);
+  player.pause();
 });

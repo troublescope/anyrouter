@@ -105,6 +105,7 @@ export interface TrafficRow {
   cost: number; priced: number; saved: number;
 }
 export interface TrafficData {
+  cursor?: number;
   streams?: TrafficStream[];
   start: number; step: number; size: number; rows: TrafficRow[];
   logs: UsageLogEntry[];

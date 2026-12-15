@@ -85,6 +85,111 @@ for (const width of [360, 390, 768, 1280]) for (const theme of ["light", "dark"]
   });
 }
 
+async function attached(page:Page) {
+  const endpoints = await page.locator('.flow').evaluate(flow => {
+    const bounds = flow.getBoundingClientRect();
+    const pills = (selector:string) => [...flow.querySelectorAll(selector)].map(el=>el.getBoundingClientRect());
+    const sources = pills('.left button'), targets = pills('.nodes:not(.left) button');
+    return [...flow.querySelectorAll<SVGPathElement>('.curve')].map(path=>{
+      const a = path.getPointAtLength(0), b = path.getPointAtLength(path.getTotalLength());
+      const mid = path.getPointAtLength(path.getTotalLength()/2);
+      const chip = path.parentElement!.querySelector<SVGGElement>('g[transform]')?.transform.baseVal.getItem(0).matrix;
+      return sources.some(r=>Math.abs(r.right-bounds.left-a.x)<.1 && Math.abs(r.top+r.height/2-bounds.top-a.y)<=10) &&
+        targets.some(r=>Math.abs(r.left-bounds.left-b.x)<.1 && Math.abs(r.top+r.height/2-bounds.top-b.y)<=10) &&
+        (!chip || Math.hypot(chip.e-mid.x,chip.f-mid.y)<.2);
+    });
+  });
+  expect(endpoints).toEqual([true,true,true]);
+}
+
+for (const width of [390,1280]) for (const theme of ['light','dark']) {
+  test(`flow drag ${width} ${theme}`, async ({page},info)=>{
+    await page.setViewportSize({width,height:900});
+    await page.addInitScript(value=>localStorage.setItem('anyrouter-theme',value),theme);
+    const config = {...populated,accounts:populated.accounts.map((a,i)=>({...a,label:i?'Freepi Personal':'AgentRouter Primary'}))};
+    await page.route('**/admin/api/config*',r=>r.fulfill({json:config}));
+    await page.route('**/admin/api/traffic*',r=>r.fulfill({json:traffic}));
+    await page.goto('./');
+    const pill = page.locator('.nodes button[title="AgentRouter Primary"]');
+    const reset = page.getByRole('button',{name:'Reset layout'});
+    await expect(page.locator('.dashboard-stack > .scope')).toContainText('Last 1h · Tokens saved');
+    await expect(reset).toHaveCount(0);
+    await expect(pill).toBeVisible();
+    expect(await pill.locator('.heading span').evaluate(el=>el.scrollHeight<=el.clientHeight)).toBe(true);
+    await pill.click();
+    await expect(page.getByRole('tooltip')).toHaveText('AgentRouter Primary');
+    await pill.click();
+    await page.locator('.traffic').screenshot({path:info.outputPath('auto.png')});
+    const grip = (await pill.locator('.grip').boundingBox())!;
+    const initial = await pill.getAttribute('style');
+    await page.mouse.move(grip.x+10,grip.y+12);
+    await page.mouse.down();
+    for (const delta of [8,16,24]) {
+      await page.mouse.move(grip.x+10-delta,grip.y+12+delta/2);
+      await attached(page);
+    }
+    await page.mouse.up();
+    await expect(pill).toHaveAttribute('aria-pressed','false');
+    await expect(reset).toBeVisible();
+    const moved = await pill.getAttribute('style');
+    expect(moved).not.toBe(initial);
+    await page.mouse.move(0,0);
+    await page.locator('.traffic').screenshot({path:info.outputPath('dragged.png')});
+    await page.addScriptTag({path:axe});
+    await audit(page);
+    await page.reload();
+    await expect(pill).toHaveAttribute('style',moved!);
+    await pill.press('Space');
+    await pill.press('ArrowLeft');
+    await attached(page);
+    await expect(pill).not.toHaveAttribute('style',moved!);
+    await pill.press('Escape');
+    await expect(pill).toHaveAttribute('style',moved!);
+    const source = page.locator('.left button').first();
+    await source.press('Enter');
+    await source.press('ArrowRight');
+    await source.press('Enter');
+    await expect(source).toHaveCSS('left','8px');
+    await attached(page);
+    await page.setViewportSize({width:width===390?1280:390,height:900});
+    await expect(reset).toHaveCount(0);
+    await page.setViewportSize({width,height:900});
+    await reset.click();
+    await expect(pill).toHaveAttribute('style',initial!);
+    await expect(reset).toHaveCount(0);
+  });
+}
+
+test.describe('touch grip',()=>{
+  test.use({hasTouch:true,viewport:{width:390,height:740}});
+  test('only drags via the grip; the pill scrolls and taps filter',async({page})=>{
+    await page.route('**/admin/api/config*',r=>r.fulfill({json:populated}));
+    await page.route('**/admin/api/traffic*',r=>r.fulfill({json:traffic}));
+    await page.goto('./');
+    const pill=page.locator('.left button').first();
+    await pill.tap();
+    await expect(pill).toHaveAttribute('aria-pressed','true');
+    await pill.tap();
+    const client = await page.context().newCDPSession(page);
+    async function swipe(selector:string,dx:number,dy:number) {
+      const box=(await pill.locator(selector).boundingBox())!;
+      const touch = (type:'touchStart'|'touchMove'|'touchEnd',f:number)=>client.send('Input.dispatchTouchEvent',{
+        type,touchPoints:type==='touchEnd'?[]:[{x:box.x+8+dx*f,y:box.y+8+dy*f}]
+      });
+      await touch('touchStart',0);
+      for (const f of [.25,.5,.75,1]) await touch('touchMove',f);
+      await touch('touchEnd',1);
+    }
+    await swipe('.grip',32,0);
+    await expect(pill).toHaveCSS('left','32px');
+    await attached(page);
+    const top=(await pill.boundingBox())!.y;
+    await swipe('.heading',0,-72);
+    await expect.poll(async()=>(await pill.boundingBox())!.y).toBeLessThan(top-10);
+    await expect(pill).toHaveCSS('left','32px');
+  });
+});
+
 test.describe("mobile workflows", () => {
   test.use({ viewport: { width: 390, height: 844 }, permissions: ["clipboard-read", "clipboard-write"] });
   test.beforeEach(async ({ page }) => {
@@ -242,6 +347,17 @@ test.describe("mobile workflows", () => {
     await expect(page.locator(".trace")).toHaveCount(2);
     await expect(card.locator(".pulse")).toHaveCount(0);
   });
+  test('uses the same range for provider badges and tiles',async({page})=>{
+    const south = page.locator('.nodes button[title="South"]');
+    await expect(south).toContainText('Slow');
+    const rows = [{...traffic.rows[0]!, count:100,errors:38,providerLatency:1000}];
+    await page.route('**/traffic?range=24h',r=>r.fulfill({json:{...traffic,rows}}));
+    await page.getByText('24h',{exact:true}).click();
+    await expect(south).toContainText('Failing');
+    await expect(page.locator('.stats-grid')).toContainText('38.0%');
+    await page.getByText('1h',{exact:true}).click();
+    await expect(south).toContainText('Slow');
+  });
   test("animates a newly completed stream along its connection once", async ({page}) => {
     await page.clock.install();
     let open = true;
@@ -253,20 +369,14 @@ test.describe("mobile workflows", () => {
     await page.getByText("24h",{exact:true}).click();
     await expect(page.locator(".streaming")).toHaveCount(1);
     open = false;
-    await page.clock.fastForward(15100);
-    const dot = page.locator(".pulse circle:last-child");
+    await page.clock.fastForward(5100);
+    const dot = page.locator("circle.pulse");
     await expect(dot).toHaveCount(1);
     await expect(page.locator(".streaming")).toHaveCount(0);
-    const distance = await dot.evaluate(el => {
-      const animation = el.getAnimations()[0]!;
-      animation.pause();
-      animation.currentTime = 100;
-      const start = el.getBoundingClientRect().left;
-      animation.currentTime = 1200;
-      return el.getBoundingClientRect().left-start;
-    });
-    expect(distance).toBeGreaterThan(60);
-    await page.clock.fastForward(15100);
+    const start = Number(await dot.getAttribute('cx'));
+    await page.clock.runFor(800);
+    expect(Number(await dot.getAttribute('cx'))-start).toBeGreaterThan(20);
+    await page.clock.fastForward(5100);
     await expect(dot).toHaveCount(0);
   });
   test("expands Other and selects a previously grouped key", async ({page}) => {

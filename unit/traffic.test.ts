@@ -1,19 +1,27 @@
 import { expect, it } from "vitest";
 import { matches, newDots, chart, flow, streamTrails } from "../admin/src/traffic";
-import { connectionFlow, other } from "../admin/src/connection-flow";
+import { bezier, connectionFlow, other, pillHeight, snap } from "../admin/src/connection-flow";
 import { populated } from "../admin/test/fixture";
 
 const event = { requestId: "one", keyId: "k", attempts: [{ accountId: "x", status: 503, latencyMs: 200 }, { accountId: "y", status: 200, latencyMs: 80 }] };
 const rows = event.attempts.map((a,i) => ({ bucket: 1, keyId: "k", providerId: a.accountId, count: 1, errors: 1-i, final: i, latency: 280, providerLatency: a.latencyMs }));
 const data = { start: 0, size: 2, step: 60, rows:rows.map(row => ({...row,cost:0,priced:0,saved:0})), logs:[], events: [event] };
-it("maps both attempts to real lines, suppresses repeats and caps bursts", () => {
+it("maps attempts to real lines, deduplicates and spreads complete batches over four seconds", () => {
   const graph = flow(data.rows);
   const [failed,success] = newDots([event],new Set());
   expect(failed!.duration).toBeGreaterThan(success!.duration);
   expect(failed!.delay+failed!.duration).toBeLessThanOrEqual(success!.delay);
   expect(newDots([event], new Set()).map(d => [d.line,d.failed])).toEqual(graph.lines.map(l => [l.id, !!l.errors]));
   expect(newDots([event], new Set([event.requestId]))).toEqual([]);
-  expect(newDots(Array.from({length: 40}, (_,i) => ({ ...event, requestId:String(i) })),new Set())).toHaveLength(20);
+  const seen = new Set<string>();
+  const batch = Array.from({length: 40}, (_,i) => ({ ...event, requestId:String(i) }));
+  const dots = newDots([...batch,...batch],seen);
+  expect(dots).toHaveLength(80);
+  expect(dots.at(-2)?.delay).toBe(4000);
+  expect(newDots(batch,seen)).toEqual([]);
+  const log = populated.recentLogs[0]!;
+  expect(newDots([{requestId:log.requestId,keyId:'k',attempts:[]}],seen,[log])).toEqual([]);
+  expect(newDots([{requestId:log.requestId,keyId:'k',attempts:[]}],new Set(),[log])[0]).toMatchObject({providerId:'North',failed:false});
 });
 it("draws open streams without changing totals and drops a trail on completion", () => {
   const stream = {requestId:"one",keyId:"k",providerId:"y",startedAt:10};
@@ -28,13 +36,31 @@ it("places chips at curve centers, spaces anchors and removes a crossing", () =>
   expect(graph.providerId.map(n => n.id)).toEqual(["y","x"]);
   const [ay,bx,ax] = graph.curves;
   expect(graph.curves.every(l => l.thickness >= 1.5 && l.thickness <= 3)).toBe(true);
-  expect(ay!.chip).toEqual({x:70,y:(ay!.start+ay!.end)/2,visible:true});
-  expect(graph.keyId.every(n => n.y>=22 && n.y<=graph.height-22)).toBe(true);
+  expect(ay!.chip).toEqual({x:(ay!.a.x+ay!.b.x)/2,y:(ay!.start+ay!.end)/2,visible:true});
+  expect(graph.keyId.every(n => n.y>=0 && n.y<=graph.height-pillHeight)).toBe(true);
   const dense = connectionFlow({...data, rows:[link("a","y",2),link("a","x",2),link("b","x",2),link("b","y",2)]},100);
   expect(dense.curves.filter(l => !l.chip.visible)).toHaveLength(2);
   expect(ax!.start-ay!.start).toBeGreaterThan((ay!.thickness+ax!.thickness)/2);
   expect(bx!.end-ax!.end).toBeGreaterThan((bx!.thickness+ax!.thickness)/2);
-  expect(ay!.path).toMatch(/^M0 .*C.*140 /);
+});
+it('snaps, clamps and keeps both ends and chips attached during movement',()=>{
+  expect(snap({x:13,y:-5},40,40)).toEqual({x:16,y:0});
+  expect(snap({x:82,y:100},43,44)).toEqual({x:40,y:40});
+  for (let i=-80;i<580;i+=8) {
+    const graph=connectionFlow(data,480,null,{'keyId:k':{x:i,y:i},'providerId:y':{x:450-i,y:i/2}});
+    for (const line of graph.curves) {
+      const from=graph.keyId[0]!,to=graph.providerId.find(n=>n.id===line.providerId)!;
+      expect(line.a.x).toBe(from.x+from.w);
+      expect(line.b.x).toBe(to.x);
+      expect(Math.abs(line.a.y-from.y-pillHeight/2)).toBeLessThan(12);
+      expect(line.b.y).toBe(to.y+pillHeight/2);
+      expect(line.sample(0)).toEqual(line.a);
+      expect(line.sample(1)).toEqual(line.b);
+      expect(line.sample(.5).x).toBeCloseTo(line.chip.x);
+      expect(line.sample(.5).y).toBeCloseTo(line.chip.y);
+    }
+  }
+  expect(bezier({x:0,y:3},{x:100,y:3}).sample(.25).x).toBeCloseTo(25,1);
 });
 it("groups long tails without losing requests or mapping pulses to unrelated lines", () => {
   const rows = Array.from({length:7},(_,i) => ({...data.rows[1]!,keyId:`k${i}`,providerId:`p${i}`,count:i+1}));

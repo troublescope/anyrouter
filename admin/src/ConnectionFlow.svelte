@@ -1,23 +1,98 @@
 <script lang="ts">
-  import type { AdminConfig, TrafficData } from "../../src/admin/contracts";
-  import { other, connectionFlow } from "./connection-flow";
+  import { onMount } from 'svelte';
+  import type { TrafficData } from "../../src/admin/contracts";
+  import { other, connectionFlow, snap, pillHeight, type Point, type Positions } from "./connection-flow";
+  import { animation } from './flow-animation';
   import { streamTrails, type Filter, type Side, type newDots } from "./traffic";
   import { formatNumber, formatLatency } from "./locale";
   import Modal from "./Modal.svelte";
   import * as m from "./paraglide/messages.js";
 
-  let { data, config, dots, label, filter = $bindable(null), motion }: {
-    data: TrafficData; config: AdminConfig; dots: ReturnType<typeof newDots>; label: (side:Side,id:string) => string;
-    filter: Filter; motion: boolean;
+  let { data, dots, label, filter = $bindable(null), motion, reduced }: {
+    data: TrafficData; dots: ReturnType<typeof newDots>; label: (side:Side,id:string) => string;
+    filter: Filter; motion: boolean; reduced:boolean;
   } = $props();
   const sides = ["keyId","providerId"] as const;
-  let width = $state(110);
+  let width = $state(320);
+  let layer = $state<SVGGElement>(), debug = $state<HTMLElement>();
+  let player = $state.raw<ReturnType<typeof animation>>();
+  let pending = $state.raw<ReturnType<typeof newDots>>([]);
+  onMount(() => {
+    const controller = animation(layer!, batch => pending = batch, debug);
+    player = controller;
+    return controller.pause;
+  });
+  $effect(() => player?.layout(graph));
+  $effect(() => player?.play(motion,reduced));
+  $effect(() => player?.enqueue(dots));
+
+  type Pill = Point & {key:string; w:number};
+  let saved = $state.raw<Positions>({});
+  let drag = $state<{node:Pill; name:string; pointer?:number; origin:Point; at?:Point}>();
+  let announce = $state('');
+  let suppress = false;
+  const storage = $derived(`traffic-layout:${width<520?'small':'large'}`);
+  $effect(() => {
+    const key = storage;
+    drag = undefined;
+    saved = {};
+    try {
+      const value = JSON.parse(localStorage.getItem(key) ?? '{}');
+      if (value && typeof value==='object' && Object.values<Point>(value).every(p => Number.isFinite(p?.x) && Number.isFinite(p?.y))) saved = value;
+    } catch { /* Private browsing or invalid data: use auto layout. */ }
+  });
+  function save(positions:Positions) {
+    saved = positions;
+    try {
+      if (Object.keys(saved).length) localStorage.setItem(storage,JSON.stringify(saved));
+      else localStorage.removeItem(storage);
+    } catch { /* Keep the in-memory layout. */ }
+  }
+  function finish(cancel=false) {
+    if (!drag) return;
+    if (!cancel && drag.at && (drag.at.x!==drag.node.x || drag.at.y!==drag.node.y)) save({...saved,[drag.node.key]:drag.at});
+    announce = `${drag.name}: ${cancel ? m.traffic_cancel() : m.traffic_drop()}`;
+    drag = undefined;
+  }
+  function move(x:number,y:number) {
+    if (!drag) return;
+    drag.at = snap({x,y},width-drag.node.w,graph.height-pillHeight);
+    announce = `${drag.name}: ${drag.at.x}, ${drag.at.y}`;
+  }
+  function start(e:PointerEvent,node:Pill,title:string) {
+    suppress = false;
+    if (drag || e.button!==0 || !e.isPrimary || (e.pointerType==='touch' && !(e.target as Element).closest('.grip'))) return;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    drag = {node,name:title,pointer:e.pointerId,origin:{x:e.clientX,y:e.clientY}};
+  }
+  function track(e:PointerEvent) {
+    if (!drag || drag.pointer!==e.pointerId) return;
+    const dx=e.clientX-drag.origin.x, dy=e.clientY-drag.origin.y;
+    if (!drag.at && Math.hypot(dx,dy)<4) return;
+    suppress = true;
+    move(drag.node.x+dx,drag.node.y+dy);
+  }
+  function keyboard(e:KeyboardEvent,node:Pill,side:Side,id:string) {
+    if (e.key==='f' && !drag) { choose(side,id); return; }
+    if (drag?.pointer!==undefined) return;
+    if (e.key===' ' || e.key==='Enter') {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (drag) finish();
+      else {
+        drag = {node,name:name(side,id),origin:node};
+        announce = `${drag.name}: ${m.traffic_pick()}`;
+      }
+    } else if (drag && e.key.startsWith('Arrow')) {
+      e.preventDefault();
+      move(node.x+(e.key==='ArrowRight'?8:e.key==='ArrowLeft'?-8:0),node.y+(e.key==='ArrowDown'?8:e.key==='ArrowUp'?-8:0));
+    }
+  }
   let expanded = $state<Side>();
   let picked = $state<string>();
-  const graph = $derived(connectionFlow(data, width || 110, filter));
+  const graph = $derived(connectionFlow(data,width || 320,filter,drag?.at ? {...saved,[drag.node.key]:drag.at} : saved,pending));
   const current = $derived(graph.curves.find(l => l.id === picked));
   const trails = $derived(motion ? streamTrails(data) : []);
-  const cooldown = $derived(new Set(config.accounts.filter(a => (a.cooldownUntilMs ?? 0)>Date.now()).map(a => a.id)));
   const name = (side:Side,id:string) => id === other ? m.traffic_more({count:graph.hidden[side].length}) : label(side,id);
   const avg = (n:{count:number; latency:number}) => n.count ? formatLatency(n.latency/n.count) : "—";
   const pair = (l:{keyId:string;providerId:string}) => `${name("keyId",l.keyId)} → ${name("providerId",l.providerId)}`;
@@ -31,38 +106,44 @@
   function inspect(id:string) { picked = picked === id ? undefined : id; }
 </script>
 
-<svelte:window onkeydown={e => { if (e.key === "Escape" && !expanded) picked = undefined; }}/>
-<div class="flow" style:height={`${graph.height}px`}>
+<svelte:window onkeydown={e => { if (e.key === "Escape" && !expanded) { picked = undefined; finish(true); } }}/>
+<span class="visually-hidden" aria-live="polite">{announce}</span>
+<span class="visually-hidden" id="flow-help">{m.traffic_move()}</span>
+{#if import.meta.env.DEV && new URLSearchParams(location.search).get('debug')==='1'}<aside bind:this={debug}></aside>{/if}
+<div class="flow" bind:clientWidth={width} style:height={`${graph.height}px`}>
+  {#if Object.keys(saved).length}<button class="reset" title={m.traffic_reset()} aria-label={m.traffic_reset()} onclick={() => save({})}>↺</button>{/if}
   <button class="background" aria-label={m.traffic_clear()} onclick={() => { picked = undefined; filter = null; }}></button>
   {#each sides as side}
     {@const provider = side === "providerId"}
     <div class="nodes" class:left={!provider}>
       {#each graph[side] as node (node.id)}
-        {@const cooling = provider && cooldown.has(node.id)}
-        {@const failing = !cooling && node.errors/node.count >= .1}
-        {@const slow = !cooling && !failing && node.latency/node.count >= 1500}
-        {@const status = cooling ? m.status_cooldown() : failing ? m.status_failing() : slow ? m.status_slow() : m.health_healthy()}
-        <button style:top={`${node.y}px`} title={name(side,node.id)}
+        {@const failing = node.errors/node.count >= .1}
+        {@const slow = !failing && node.latency/node.count >= 1500}
+        {@const status = failing ? m.status_failing() : slow ? m.status_slow() : m.health_healthy()}
+        {@const title = name(side,node.id)}
+        <button style:top={`${node.y}px`} style:left={`${node.x}px`} style:width={`${node.w}px`} style:height={`${pillHeight}px`} {title}
+          class:dragging={drag?.node.key===node.key && (!!drag.at || drag.pointer===undefined)} aria-describedby="flow-help"
+          onpointerdown={e => start(e,node,title)} onpointermove={track}
+          onpointerup={e => { if (drag?.pointer===e.pointerId) finish(); }}
+          onlostpointercapture={e => { if (drag?.pointer===e.pointerId) finish(true); }}
+          onblur={() => { if (drag?.node.key===node.key && drag.pointer===undefined) finish(true); }}
+          onkeydown={e => keyboard(e,node,side,node.id)}
           aria-pressed={node.id === other ? undefined : filter?.side === side && filter.id === node.id}
-          aria-haspopup={node.id === other ? "dialog" : undefined} onclick={() => choose(side,node.id)}>
+          aria-haspopup={node.id === other ? "dialog" : undefined} onclick={e => { if (!suppress || !e.detail) choose(side,node.id); }}>
+          <span class="grip" aria-hidden="true">⠿</span>
           <span class="heading">
-            {#if provider}<i class:cooling class:failing class:slow title={status}></i>{/if}
-            <span>{name(side,node.id)}</span>
-            {#if provider && node.id !== other && (failing || slow)}<span class="badge" class:danger={failing} class:warn={slow}>{status}</span>{/if}
+            {#if provider}<i class:failing class:slow title={status}></i>{/if}
+            <span>{title}</span>
           </span>
           <small><span class="count">{formatNumber(node.count)}</span> {m.traffic_short()}{provider ? ` · ${avg(node)}` : ""}</small>
-          {#if provider && motion}
-            {#each dots.filter(d => d.failed && graph.curves.some(l => l.providerId === node.id && graph.connections.get(d.line) === l.id)) as d (d.id)}
-              <span class="flash" style:animation-delay={`${d.delay+d.duration*.85}s`}></span>
-            {/each}
-          {/if}
+          {#if provider && node.id !== other && (failing || slow)}<span class="badge" class:danger={failing} class:warn={slow}>{status}</span>{/if}
         </button>
       {/each}
     </div>
     {#if !provider}
-      <div class="center" bind:clientWidth={width}>
+      <div class="center">
         <span class="visually-hidden" role="img" aria-label={`${m.traffic_count({count:graph.full.keyId.reduce((s,n) => s+n.count,0)})} · ${graph.curves.map(pair).join(", ")}`}></span>
-        <svg class="wires" viewBox={`0 0 ${width || 110} ${graph.height}`} preserveAspectRatio="none" role="group" aria-label={m.traffic_links()}>
+        <svg class="wires" role="group" aria-label={m.traffic_links()}>
           {#each graph.curves as line (line.id)}
             {@const highlight = current ? line === current : filter && line[filter.side] === filter.id}
             {@const streaming = trails.some(t => graph.connections.get(t.line) === line.id)}
@@ -72,20 +153,16 @@
               <path class="hit" role="button" tabindex="0" aria-label={`${pair(line)} · ${details(line)}`} aria-pressed={current === line}
                 d={line.path} fill="none" stroke="transparent" stroke-width="22"
                 onkeydown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inspect(line.id); } }} onclick={() => inspect(line.id)}/>
-              <circle cx="0" cy={line.start} r="3" fill="currentColor"/><circle cx={width} cy={line.end} r="3" fill="currentColor"/>
-              {#if (line.chip.visible || current === line) && chipWidth < width}
+              <circle cx={line.a.x} cy={line.start} r="3" fill="currentColor"/><circle cx={line.b.x} cy={line.end} r="3" fill="currentColor"/>
+              {#if line.chip.visible || current === line}
                 <g transform={`translate(${line.chip.x} ${line.chip.y})`}>
                   <rect x={-chipWidth/2} y="-10" width={chipWidth} height="20" rx="10" fill="var(--surface)" stroke="var(--control-border)"/>
                   <text text-anchor="middle" dominant-baseline="central">{formatNumber(line.count)}</text>
                 </g>
               {/if}
-              {#each dots.filter(d => graph.connections.get(d.line) === line.id) as dot (dot.id)}
-                <g class="pulse" class:failed={dot.failed} style:--motion={`path('${line.path}')`} style:--delay={`${dot.delay}s`} style:--duration={`${dot.duration}s`}>
-                  {#each [2,1,0] as lag}<circle r={3.5-lag} style:--lag={lag} fill="currentColor"/>{/each}
-                </g>
-              {/each}
             </g>
           {/each}
+          <g bind:this={layer} aria-hidden="true"></g>
         </svg>
       </div>
     {/if}
@@ -94,6 +171,8 @@
     <button class="popover" class:bottom={current.chip.y < graph.height/2} onclick={() => picked = undefined}>
       <strong>{pair(current)} ×</strong>{details(current)}
     </button>
+  {:else if filter && !drag}
+    <span class="popover" role="tooltip">{name(filter.side,filter.id)}</span>
   {/if}
 </div>
 <ul class="visually-hidden" aria-label={m.traffic_links()}>
@@ -109,17 +188,22 @@
 {/if}
 
 <style>
-  .flow { position:relative; display:grid; grid-template-columns:min(27%,164px) minmax(0,1fr) min(38%,186px); margin-block:8px; }
+  .flow { position:relative; margin-block:8px; }
   .flow button { border:0; background:transparent; color:var(--ink); cursor:pointer; font:600 13px var(--font-ui); border-radius:12px; }
   .background { position:absolute; inset:0; width:100%; height:100%; }
-  .nodes,.center { position:relative; min-width:0; pointer-events:none; }
-  .nodes button { position:absolute; transform:translateY(-50%); text-align:left; width:100%; height:44px; padding:0 8px; pointer-events:auto; border:1px solid var(--control-border); background:var(--surface-raised); }
+  .center { pointer-events:none; }
+  .nodes button { position:absolute; z-index:1; text-align:left; padding:0 5px; border:1px solid var(--control-border); background:var(--surface-raised); }
+  .nodes button.dragging { z-index:3; box-shadow:0 4px 14px #0003; border-color:var(--accent); cursor:grabbing; }
+  .grip { float:right; display:grid; place-items:center; width:24px; height:36px; margin-right:-5px; touch-action:none; user-select:none; cursor:grab; color:var(--muted); font-size:17px; }
+  .flow .reset { position:absolute; top:-42px; left:26%; height:44px; width:44px; font-size:20px; }
+  aside { position:absolute; z-index:5; background:var(--surface); font:12px var(--font-mono); pointer-events:none; }
   .nodes button:is(:hover,[aria-pressed=true]) { background:var(--accent-pale); color:var(--accent-text); border-color:var(--accent); }
   .heading { display:flex; gap:4px; align-items:center; }
-  .heading span,small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .heading span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden; overflow-wrap:anywhere; line-height:15px; }
+  small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   small { display:block; font:11px var(--font-ui); font-variant-numeric:tabular-nums; color:var(--secondary); margin-top:2px; }
   i { flex:none; width:7px; height:7px; border-radius:50%; background:var(--ok); }
-  i.failing { background:var(--danger); } i.slow { background:var(--warn); } i.cooling { background:var(--muted); }
+  i.failing { background:var(--danger); } i.slow { background:var(--warn); }
   .badge { flex:none; font-size:10px; padding:1px 3px; margin-left:auto; }
   svg { display:block; width:100%; height:100%; position:absolute; overflow:visible; }
   .hit { pointer-events:stroke; cursor:pointer; }
@@ -128,16 +212,10 @@
   .flow .popover { position:absolute; inset:4px 0 auto; margin:auto; width:fit-content; max-width:100%; padding:10px 14px; background:var(--surface); border:1px solid var(--control-border); font:12px var(--font-ui); overflow-wrap:anywhere; }
   .popover strong { display:block; margin-bottom:4px; }
   .flow .bottom { top:auto; bottom:4px; }
-  .pulse { color:var(--accent); filter:drop-shadow(0 0 3px currentColor); }
-  .pulse.failed { color:var(--danger); --end:94%; }
-  .pulse circle { opacity:0; offset-path:var(--motion); }
-  .flash { position:absolute; inset:-1px; border:2px solid var(--danger); border-radius:inherit; opacity:0; }
+  .flow .popover { z-index:2; }
+  [role=tooltip] { pointer-events:none; }
   @media (prefers-reduced-motion:no-preference) {
     .streaming { stroke-dasharray:5 5; animation:dash .6s linear infinite; }
-    .pulse circle { animation:travel var(--duration) linear calc(var(--delay) + var(--lag)*.045s); }
-    .flash { animation:flash .55s ease-out; }
   }
   @keyframes dash { to { stroke-dashoffset:-10; } }
-  @keyframes flash { 15% { opacity:1; } }
-  @keyframes travel { 0% { offset-distance:0%; opacity:0; } 4%,88% { opacity:calc(1 - var(--lag)*.32); } 100% { offset-distance:var(--end,100%); opacity:0; } }
 </style>

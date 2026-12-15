@@ -86,6 +86,20 @@ describe("admin dashboard", () => {
       expect(data.logs).toHaveLength(total);
     }
   });
+  it('pages new traffic by insertion order independently of the newest 20 log timestamps', async () => {
+    const poll = async (cursor:number) => (await exports.default.fetch(`${origin}/admin/api/traffic`, {
+      headers:{ Authorization:validAuth, 'X-Traffic-Cursor':String(cursor) }
+    })).json<import('../src/admin/contracts').TrafficData>();
+    const before = await poll(0);
+    await env.DB.batch(Array.from({length:32},(_,i) => env.DB.prepare(`INSERT INTO usage_logs
+      (request_id,requested_model,provider,http_status,streamed,latency_ms,created_at)
+      VALUES(?, 'test','old-provider',503,0,123,unixepoch()-?)`).bind(`late-${i}`,i+60)));
+    const next = await poll(before.cursor!);
+    expect(next.logs).toHaveLength(20);
+    expect(next.events).toHaveLength(32);
+    expect(next.events.at(-1)).toMatchObject({requestId:'late-31',attempts:[{accountId:'old-provider',status:503,latencyMs:123}]});
+    expect((await poll(next.cursor!)).events).toEqual([]);
+  });
   it("fails closed without ADMIN_PASSWORD and rejects missing or invalid Basic credentials", async () => {
     const off = await app.request(`${origin}/admin`, undefined, { ...env, ADMIN_PASSWORD: "" });
     expect(off.status).toBe(503);

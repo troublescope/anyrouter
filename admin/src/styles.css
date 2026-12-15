@@ -447,10 +447,7 @@
     justify-content: space-between;
     gap: 8px;
   }
-  .stat-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .stat-label { font-size: 13px; color: var(--secondary); font-weight: 500; }
-  .stat-scope { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
-  .stat-main { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
   .stat-value { font-family: var(--font-mono); font-size: 24px; font-weight: 500; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
   .stat-sub { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
   .sparkline { display: none; inline-size: 100%; block-size: 32px; overflow: visible; }
@@ -475,55 +472,13 @@
   .panel-header h2 { font-size: 18px; font-weight: 500; }
   .panel-header p { font-size: 13px; color: var(--muted); margin-block-start: 4px; }
 
-  .log-table-wrap { flex: 1; overflow: auto; -webkit-overflow-scrolling: touch; max-inline-size: 100%; }
-  .log-table {
-    inline-size: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-  }
-  .log-table th {
-    text-align: start;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--muted);
-    padding: 12px;
-    border-block-end: 1px solid var(--line);
-    white-space: nowrap;
-  }
-  .log-table td {
-    padding: 12px;
-    border-block-end: 1px solid var(--line);
-    vertical-align: middle;
-    white-space: nowrap;
-  }
-  .col-time, .col-tokens, .col-cost, .log-upstream { display: none; }
-  .log-model-cell { max-inline-size: 132px; overflow: hidden; text-overflow: ellipsis; }
-  .log-model-code { font-size: 12px; }
-  .log-provider-cell { max-inline-size: 88px; overflow: hidden; text-overflow: ellipsis; }
-  .log-mobile-meta { display: block; font-size: 12px; color: var(--muted); margin-block-start: 4px; }
-
   @media (min-width: 640px) {
     .stats-grid { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
     .stat-card { padding: 16px; min-block-size: 120px; }
     .stat-value { font-size: 28px; }
     .sparkline { display: block; }
     .panel-header { padding: 16px 20px; }
-    .log-table { font-size: 14px; }
-    .log-table th { font-size: 13px; padding: 12px 20px; }
-    .log-table td { padding: 12px 20px; }
-    .col-time, .col-tokens, .col-cost { display: table-cell; }
-    .log-upstream { display: inline; }
-    .log-model-cell, .log-provider-cell { max-inline-size: none; }
-    .log-mobile-meta { display: none; }
   }
-  .log-table tbody tr {
-    cursor: pointer;
-    transition: background 120ms var(--ease);
-  }
-  .log-table tbody tr:hover { background: var(--surface-raised); }
-  .log-table tbody tr.selected { background: var(--accent-pale); }
-  .log-table tbody tr:last-child td { border-block-end: 0; }
-  .num-col { text-align: end !important; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 
   .status-chip {
     display: inline-flex; align-items: center; gap: 5px;
@@ -545,10 +500,6 @@
     background: var(--ok-pale); color: var(--ok); border-color: var(--ok);
   }
 
-  .topo-trace-meta { font-family: var(--font-mono); font-size: 13px; color: var(--muted); }
-  .log-empty { flex: 1; display: grid; place-items: center; padding: 32px 20px; text-align: center; font-size: 14px; }
-  .log-chip-inline { margin-inline-start: 8px; }
-  .log-upstream { font-family: var(--font-mono); font-size: 13px; color: var(--muted); margin-inline-start: 8px; }
   .rail-auth-label { display: inline-flex; align-items: center; gap: 8px; }
 
   /* Command Palette */
@@ -911,7 +862,7 @@
   .button.quiet-danger { color: var(--danger-text); background: transparent; }
   .button.danger { background: #bb2227; }
   .button.danger:hover:not(:disabled) { background: #a2171d; }
-  .badge, .stat-value, .stat-sub, .stat-scope { font-family: var(--font-ui); }
+  .badge, .stat-value, .stat-sub { font-family: var(--font-ui); }
   .badge { font-size: var(--type-small); align-self: center; }
   .model-filters .chip { font-family: var(--font-ui); }
   .model-filters .chip.active { color: var(--accent-text); background: var(--accent-pale); border-color: var(--accent-text); }

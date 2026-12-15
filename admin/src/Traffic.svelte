@@ -20,13 +20,16 @@
   let split = $state<Split>("status");
   let selected = $state<number>();
   let dots = $state.raw<ReturnType<typeof newDots>>([]);
+  // Keep the snapshot across visibility, motion and manual refresh changes.
+  let cursor:number|undefined, previous:TrafficRange|undefined;
+  const seen = new Set<string>();
   const names = $derived({ keyId: new Map(config.keys.map(k => [k.id,k.label])), providerId: new Map(config.accounts.map(a => [a.id,a.label])) });
   function label(side: Side, id: string) { return names[side].get(id) || id || m.traffic_unknown(); }
   onMount(() => {
     const media = matchMedia("(prefers-reduced-motion: reduce)");
     let visible = false;
     const sync = () => { active = visible && !document.hidden; reduced = media.matches; };
-    const observer = new IntersectionObserver(([entry]) => { visible = !!entry?.isIntersecting; sync(); });
+    const observer = new IntersectionObserver(entries => { visible = !!entries.at(-1)?.isIntersecting; sync(); });
     observer.observe(card);
     document.addEventListener("visibilitychange", sync);
     media.addEventListener("change", sync);
@@ -41,32 +44,30 @@
     if (!active) return;
     const current = range;
     const polling = live && active;
-    const motion = !reduced && polling;
+    if (previous !== current) { cursor = undefined; seen.clear(); dots = []; }
     void retry;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
-    let clear: ReturnType<typeof setTimeout>;
-    let seen: Set<string> | undefined;
     async function update() {
       try {
-        const next = await loadTraffic(current, controller.signal);
+        const next = await loadTraffic(current, controller.signal, cursor);
         if (controller.signal.aborted) return;
         data = next;
         if (filter && !next.rows.some(row => filter && row[filter.side] === filter.id)) filter = null;
         failed = false;
-        if (motion && seen) {
-          dots = newDots(next.events, seen);
-          clearTimeout(clear);
-          clear = setTimeout(() => dots = [], 14500);
-        }
-        seen = new Set(next.events.map(event => event.requestId));
+        const batch = newDots(next.events, seen,next.logs);
+        dots = previous === current && polling ? batch : [];
+        previous = current;
+        cursor = next.cursor;
+        // Cover overlapping snapshots and retries without retaining the entire session.
+        while (seen.size>2000) seen.delete(seen.values().next().value!);
       } catch {
         if (!controller.signal.aborted) failed = true;
       }
-      if (polling && !controller.signal.aborted) timer = setTimeout(update, 15000);
+      if (polling && !controller.signal.aborted) timer = setTimeout(update, 5000);
     }
     void update();
-    return () => { controller.abort(); clearTimeout(timer); clearTimeout(clear); dots = []; };
+    return () => { controller.abort(); clearTimeout(timer); };
   });
 
   const plot = $derived(data && chart(data, filter, split));
@@ -88,13 +89,16 @@
   </header>
   {#if failed}
     <p role="alert">{m.traffic_error()} <button onclick={() => { failed = false; retry++; }}>{m.common_retry()}</button></p>
-  {:else if !data || !plot}
+  {/if}
+  {#if !data || !plot}
+    {#if !failed}
     <p role="status">{m.traffic_wait()}</p>
+    {/if}
   {:else if !data.rows.length && !streamTrails(data).length}
     <div class="empty-flow" aria-hidden="true"><span>{m.traffic_key()}</span><hr/><span>{m.traffic_provider()}</span></div>
     <p class="empty-copy">{m.traffic_none()} · <button class="link" onclick={onAgents}>{m.setup_title()} →</button></p>
   {:else}
-    <ConnectionFlow {data} {dots} {label} {config} bind:filter motion={live && active && !reduced}/>
+    <ConnectionFlow {data} {dots} {label} bind:filter motion={live && active && !reduced} {reduced}/>
     <div class="metrics">
       <div>{filter?.side === "providerId" ? m.traffic_attempts() : m.dashboard_requests()}<b>{formatNumber(plot.summary.count)}</b></div>
       <div>{m.traffic_rate()}<b>{plot.summary.count ? formatRate(100*plot.summary.errors/plot.summary.count)+"%" : "—"}</b></div>
