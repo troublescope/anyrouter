@@ -1,4 +1,6 @@
-// Read-only production checks. Never log credentials, headers or response bodies.
+// Read-only checks against https://anyrouter.thekai.workers.dev/admin/api/.
+// Requires ADMIN_PASSWORD in the process environment. ADMIN_USERNAME defaults to admin.
+// Never log credentials, headers or response bodies.
 const password = process.env.ADMIN_PASSWORD;
 if (!password) throw new Error('Set ADMIN_PASSWORD in the process environment.');
 const username = process.env.ADMIN_USERNAME || 'admin';

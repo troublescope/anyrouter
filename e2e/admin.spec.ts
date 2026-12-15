@@ -190,6 +190,33 @@ test.describe('touch grip',()=>{
   });
 });
 
+test('switches EN to ID and back across all eight production pages without missing translations', async ({page}) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.setViewportSize({width:1280,height:900});
+  await page.route('**/admin/api/**', route => route.fulfill({json:populated}));
+  await page.route('**/admin/api/traffic*', route => route.fulfill({json:traffic}));
+  await page.goto('./');
+  for (const lang of ['id','en']) {
+    await page.getByRole('button',{name:lang.toUpperCase(),exact:true}).click();
+    await expect(page.locator('html')).toHaveAttribute('lang',lang);
+    const catalog = createRequire(import.meta.url)(`../messages/${lang}.json`);
+    const titles = ['sidebar_dashboard','sidebar_agent_setup','sidebar_providers','sidebar_models',
+      'sidebar_combos','sidebar_router_keys','sidebar_webfetch','token_saver_title'];
+    for (const key of titles) {
+      await page.locator('nav:visible button').filter({hasText:catalog[key]}).click();
+      await expect(page.locator('main h1').first()).toHaveText(catalog[key]);
+      if (key === 'sidebar_dashboard') await page.locator('.wires').waitFor();
+      const text = await page.evaluate(() => [document.title,document.body.innerText,
+        ...Array.from(document.querySelectorAll('[aria-label],[title],[placeholder]')).flatMap(el =>
+          ['aria-label','title','placeholder'].map(attr => el.getAttribute(attr)))].join('\n'));
+      expect(text.split(/\W+/).filter(word => keys.has(word.toLowerCase()))).toEqual([]);
+      expect(text).not.toMatch(/\bundefined\b|missing translation|\{\w+\}|\bm\.\w+_\w+/i);
+    }
+  }
+  expect(errors).toEqual([]);
+});
+
 test.describe("mobile workflows", () => {
   test.use({ viewport: { width: 390, height: 844 }, permissions: ["clipboard-read", "clipboard-write"] });
   test.beforeEach(async ({ page }) => {
