@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { toolResultInfo, type ChatRequest } from "./chat-schema";
+import { reasoningEffortFromBudget, toolResultInfo, type ChatRequest } from "./chat-schema";
 
 const cache_control = z.looseObject({ type: z.string().min(1) }).optional();
 const text = z.object({ type: z.literal("text"), text: z.string(), cache_control });
@@ -142,6 +142,10 @@ export function messagesToChat(input: MessagesInput): ChatRequest {
       : choice?.type === "any" ? "required" : choice?.type,
     parallel_tool_calls: choice && "disable_parallel_tool_use" in choice && choice.disable_parallel_tool_use !== undefined
       ? !choice.disable_parallel_tool_use : undefined,
+    // Translated targets have no token budget knob: enabled maps onto the effort scale,
+    // disabled turns reasoning off, and adaptive keeps the provider default.
+    reasoning_effort: input.thinking?.type === "disabled" ? "none"
+      : input.thinking?.type === "enabled" ? reasoningEffortFromBudget(input.thinking.budget_tokens) : undefined,
   };
 }
 

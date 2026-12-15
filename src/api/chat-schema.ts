@@ -103,3 +103,8 @@ export const chatSchema = z.object({
 });
 
 export type ChatRequest = z.infer<typeof chatSchema>;
+
+/** Anthropic/Gemini thinking budgets mapped onto the OpenAI effort scale. */
+export function reasoningEffortFromBudget(budgetTokens: number): string {
+  return budgetTokens <= 0 ? "none" : budgetTokens < 4096 ? "low" : budgetTokens < 16384 ? "medium" : "high";
+}

@@ -6,7 +6,7 @@
 
 import { z } from "zod";
 
-import type { ChatRequest } from "./chat-schema";
+import { reasoningEffortFromBudget, type ChatRequest } from "./chat-schema";
 
 const part = z.looseObject({
   text: z.string().optional(),
@@ -31,6 +31,10 @@ const generationConfig = z.looseObject({
   stopSequences: z.array(z.string()).max(16).optional(),
   candidateCount: z.int().positive().optional(),
   responseMimeType: z.string().optional(),
+  thinkingConfig: z.looseObject({
+    thinkingBudget: z.int().optional(),
+    includeThoughts: z.boolean().optional(),
+  }).optional(),
 }).optional();
 
 export const geminiSchema = z.looseObject({
@@ -134,6 +138,9 @@ export function geminiToChat(input: GeminiInput, model: string): ChatRequest {
     top_p: gen?.topP,
     stop: gen?.stopSequences?.length ? gen.stopSequences.slice(0, 4) : undefined,
     response_format: gen?.responseMimeType === "application/json" ? { type: "json_object" } : undefined,
+    // thinkingBudget -1 means a dynamic budget; keep the provider default then.
+    reasoning_effort: gen?.thinkingConfig?.thinkingBudget !== undefined && gen.thinkingConfig.thinkingBudget >= 0
+      ? reasoningEffortFromBudget(gen.thinkingConfig.thinkingBudget) : undefined,
     tools: declarations.length ? declarations.map((d) => ({
       type: "function" as const,
       function: { name: d.name, description: d.description, parameters: d.parameters },
