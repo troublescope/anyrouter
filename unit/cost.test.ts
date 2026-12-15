@@ -21,6 +21,15 @@ it('prioritizes reported charges, including zero, over the catalog and suffix',(
   expect(extractUsageMetrics({...usage,cost:0.2,buyer_cost_micro:0},model).costUsdMicros).toBe(0);
 });
 
+it('keeps explicit free tiers, invalid cache usage and unsafe costs distinct',()=>{
+  const usage={prompt_tokens:12,completion_tokens:2};
+  const rates={promptPricePerM:1,completionPricePerM:4,cacheWritePricePerM:2};
+  expect(extractUsageMetrics(usage,'chat',{tier:'free'}).costUsdMicros).toBe(0);
+  expect(extractUsageMetrics({...usage,cache_creation_input_tokens:4},'chat',rates).costUsdMicros).toBe(24);
+  for (const invalid of [-1,13,Infinity,0.5]) expect(extractUsageMetrics({...usage,cache_creation_input_tokens:invalid},'chat',rates).costUsdMicros).toBeNull();
+  expect(extractUsageMetrics({...usage,cost:Number.MAX_VALUE},'chat').costUsdMicros).toBeNull();
+});
+
 it('requires applicable rates and bills each token once',()=>{
   const usage={prompt_tokens:1174,completion_tokens:68,prompt_tokens_details:{cached_tokens:1152}};
   const rates={promptPricePerM:2,completionPricePerM:8};

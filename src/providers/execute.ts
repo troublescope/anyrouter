@@ -48,9 +48,10 @@ function streamFailure(signal: AbortSignal, client: AbortSignal, metrics?: Strea
       metrics.subtype = client.aborted ? 'client_abort' : signal.aborted ? (metrics.firstByteMs === undefined ? 'start_timeout' : 'stream_timeout')
         : error instanceof StreamIncompleteError ? error.subtype
         : error instanceof SyntaxError ? 'invalid_json_frame'
+        : failure.status === 504 ? 'upstream_timeout'
         : error instanceof UpstreamError ? error.code ?? `provider_${error.status}`
         : error instanceof Error && error.name === 'AbortError' ? 'upstream_abort'
-        : failure.status === 504 ? 'upstream_timeout' : 'stream_read_error';
+        : 'stream_read_error';
     }
     return failure;
   };
@@ -234,7 +235,9 @@ export async function executeProvider(
       options?.onUsage?.(isRecord(usage) ? usage as UpstreamUsage : undefined);
       return Response.json(options?.output?.completion(completion, call.input) ?? completion);
     }
-    if (!response.body || mediaType !== "text/event-stream") throw new UpstreamError();
+    if (!response.body || mediaType !== "text/event-stream") {
+      throw new StreamIncompleteError(undefined, response.body ? 'unexpected_content_type' : 'empty_body');
+    }
     // Only scalar request metadata is needed after the upload.
     const { model, parallel_tool_calls } = call.input;
     const input = { model, parallel_tool_calls, messages: [] };

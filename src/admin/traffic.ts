@@ -31,25 +31,28 @@ export async function traffic(db: D1Database, range: TrafficRange, cursor = NaN)
   // The log panel is bounded and sorted by timestamp. Playback follows insertion
   // order instead, so late writes and bursts don't disappear behind that limit.
   const [groups, latest, page] = await db.batch<TrafficRow | LogRow | {seq:number}>([
-    db.prepare(`WITH aborted AS (
+    db.prepare(`WITH adjustments AS (
       SELECT created_at/60 AS minute, coalesce(router_key_id,'') AS key_id,
         coalesce(json_extract(attempts,'$[#-1].accountId'),account_id,provider) AS provider_id, 1 AS final,
-        count(*) AS cancelled, sum(coalesce(json_extract(attempts,'$[#-1].latencyMs'),latency_ms)) AS elapsed
-      FROM usage_logs WHERE http_status=499 AND created_at>=?1*60 AND created_at<?3*60 GROUP BY 1,2,3
+        sum(http_status=499) AS cancelled,
+        sum(CASE WHEN http_status=499 THEN coalesce(json_extract(attempts,'$[#-1].latencyMs'),latency_ms) ELSE 0 END) AS elapsed,
+        sum(http_status<400 AND cost_usd_micros=0) AS free
+      FROM usage_logs WHERE (http_status=499 OR (cost_usd_micros=0 AND (upstream_model LIKE '%:free' OR json_extract(attempts,'$[#-1].free')=1)))
+        AND created_at>=?1*60 AND created_at<?3*60 GROUP BY 1,2,3
     ) SELECT CAST((minute - ?1) / ?2 AS INTEGER) AS bucket, key_id AS keyId, provider_id AS providerId, final,
       sum(requests) AS count, sum(errors) AS errors, sum(latency) AS latency, sum(provider_latency-coalesce(elapsed,0)) AS providerLatency,
-      sum(cost) AS cost, sum(priced) AS priced, sum(saved) AS saved, NULL AS target, NULL AS reason, NULL AS code, NULL AS latest, sum(cancelled) AS cancellations
-      FROM traffic_minutes LEFT JOIN aborted USING(minute,key_id,provider_id,final) WHERE minute >= ?1 AND minute < ?3 AND provider_id != '' GROUP BY 1,2,3,4
+      sum(cost) AS cost, sum(priced) AS priced, sum(saved) AS saved, NULL AS target, NULL AS reason, NULL AS code, NULL AS latest, sum(cancelled) AS cancellations, sum(free) AS free
+      FROM traffic_minutes LEFT JOIN adjustments USING(minute,key_id,provider_id,final) WHERE minute >= ?1 AND minute < ?3 AND provider_id != '' GROUP BY 1,2,3,4
       UNION ALL
       SELECT CAST((created_at/60-?1)/?2 AS INTEGER), coalesce(router_key_id,''),
         CASE WHEN http_status<400 THEN '' WHEN error_code='no_provider' THEN '${unavailable}'
           WHEN attempts IS NULL AND (error_code LIKE 'upstream_%' OR error_code='stream_incomplete') THEN ''
           ELSE '${rejected}' END, 1, count(*), sum(http_status>=400), sum(latency_ms), 0,
         coalesce(sum(cost_usd_micros),0), count(cost_usd_micros), sum(saved_tokens),
-        coalesce(intended_target,requested_model), error_reason, error_code, max(rowid), NULL
+        coalesce(intended_target,requested_model), error_reason, error_code, max(created_at), NULL, NULL
       FROM usage_logs WHERE created_at >= ?1*60 AND created_at < ?3*60
         AND coalesce(json_array_length(attempts),0)=0 AND (attempts IS NOT NULL OR coalesce(account_id,provider,'')='')
-      GROUP BY 1,2,3,4 ORDER BY 1,15`).bind(start, minutes, start + size * minutes),
+      GROUP BY 1,2,3,4,12,14 ORDER BY 1,15`).bind(start, minutes, start + size * minutes),
     db.prepare(`${logQuery} WHERE created_at >= ? AND created_at < ? ORDER BY created_at DESC, rowid DESC LIMIT 20`)
       .bind(start * 60, (start + size * minutes) * 60),
     incremental ? db.prepare(`SELECT rowid AS seq, request_id AS requestId, router_key_id AS routerKeyId,
@@ -64,8 +67,8 @@ export async function traffic(db: D1Database, range: TrafficRange, cursor = NaN)
   const data: TrafficData = {
     cursor: records.at(-1)?.seq ?? cursor,
     start: start * 60, step: minutes * 60, size, logs,
-    rows: (groups!.results as (TrafficRow & {code:string|null;latest:number|null})[]).map(({code,latest,target,reason,...row}) =>
-      latest && row.errors ? {...row,target,reason:reason ?? failureReason(code,!!row.providerId)} : row),
+    rows: (groups!.results as TrafficRow[]).map(({code,latest,target,reason,...row}) =>
+      latest && row.errors ? {...row,latest,code:code ?? undefined,target,reason:reason ?? failureReason(code ?? null,!!row.providerId)} : row),
     events: events.map(row => ({ requestId: row.requestId, keyId: row.routerKeyId ?? "", terminalId:row.terminalId,
       attempts: row.terminalId ? [] : row.attempts?.length ? row.attempts : [{accountId:row.accountId ?? row.provider ?? "",status:row.httpStatus,latencyMs:row.latencyMs}] })),
   };

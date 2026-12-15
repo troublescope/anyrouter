@@ -106,17 +106,17 @@ export interface StreamMetrics {
   abortSide?: 'client' | 'upstream' | 'worker';
   subtype?: string;
 }
-export interface TrafficAttempt { accountId: string; latencyMs: number; status: number; cooldownOverride?: boolean; stream?: StreamMetrics }
+export interface TrafficAttempt { accountId: string; latencyMs: number; status: number; cooldownOverride?: boolean; stream?: StreamMetrics; free?:boolean }
 export const unavailable = '@no-provider';
 export const rejected = '@router';
 export const terminal = (id:string) => id === unavailable || id === rejected;
 export interface TrafficStream { requestId: string; keyId: string; providerId: string; startedAt: number }
 export type TrafficRange = "1h" | "24h" | "7d";
 export interface TrafficRow {
-  target?: string; reason?: string;
+  target?: string; reason?: string; code?: string; latest?: number;
   bucket: number; keyId: string; providerId: string; final: number;
   count: number; errors: number; latency: number; providerLatency: number;
-  cancellations?: number;
+  cancellations?: number; free?: number;
   cost: number; priced: number; saved: number;
 }
 export interface TrafficData {

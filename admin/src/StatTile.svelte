@@ -28,7 +28,8 @@
   .stat-card { padding: var(--space-3); gap: var(--space-1); border-radius: var(--radius-lg); }
   .stat-value { font-size: var(--type-page); line-height: 1.25; letter-spacing: -.03em; font-weight: 600; }
   .stat-value.compact { font-size: 18px; }
-  .stat-sub, .stat-label, .stat-value { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat-label, .stat-value { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat-sub { white-space:normal; overflow-wrap:anywhere; }
   .skeleton { height: 40px; }
   @media (min-width: 1080px) { .stat-value:not(.compact) { font-size: var(--type-stat); } .stat-card { padding: var(--space-4); } }
 </style>

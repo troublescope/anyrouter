@@ -110,6 +110,27 @@ describe("admin dashboard", () => {
       expect(data.logs).toHaveLength(total);
     }
   });
+  it('counts traffic RPCs and KV reads on the protected isolate diagnostics endpoint',async()=>{
+    const snapshot=async()=> (await admin('/api/operations')).json<{scope:string;streamRpc:number;kvReads:number}>();
+    const before=await snapshot();
+    expect(before.scope).toBe('isolate');
+    await admin('/api/traffic');
+    const after=await snapshot();
+    expect(after.streamRpc-before.streamRpc).toBe(1);
+    expect(after.kvReads).toBeGreaterThan(before.kvReads);
+  });
+
+  it('keeps distinct reasons and intended targets in one router bucket beyond the recent log limit',async()=>{
+    const codes=['invalid_api_key','invalid_request','rate_limit_exceeded'];
+    await env.DB.batch(Array.from({length:24},(_,i)=>env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,http_status,streamed,latency_ms,attempts,error_code,created_at)
+      VALUES(?,?,400,0,7,'[]',?,unixepoch())`).bind(`r${i}`,`model${i%2}`,codes[i%3])));
+    const data=await (await exports.default.fetch(`${origin}/admin/api/traffic`,{headers:{Authorization:validAuth,'X-Traffic-Cursor':'0'}})).json<import('../src/admin/contracts').TrafficData>();
+    expect(data.logs).toHaveLength(20);
+    expect(data.rows).toHaveLength(6);
+    expect(new Set(data.rows.map(row=>row.code))).toEqual(new Set(codes));
+    for (const row of data.rows) expect(row).toMatchObject({count:4,providerId:'@router',latest:expect.any(Number)});
+  });
+
   it('preserves zero attempts, route and reason in traffic without a provider edge',async()=>{
     await env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,http_status,streamed,latency_ms,attempts,error_code,error_reason)
       VALUES('unsent','combo',503,0,7,'[]','no_provider','Check enabled accounts.')`).run();

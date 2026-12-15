@@ -2,7 +2,9 @@
   import { onMount } from "svelte";
   import type { AdminConfig, TrafficData, TrafficRange } from "../../src/admin/contracts";
   import { loadTraffic } from "./api";
-  import { chart, newDots, streamTrails, type Filter, type Side, type Split } from "./traffic";
+  import { chart, includesRow, rejections, newDots, streamTrails, type Filter, type Side, type Split } from "./traffic";
+  import Rejections from './Rejections.svelte';
+  import Popover from './Popover.svelte';
   import ConnectionFlow from "./ConnectionFlow.svelte";
   import { rejected, unavailable, terminal } from '../../src/admin/contracts';
   import { formatNumber, formatLatency, formatRate, intlLocale } from "./locale";
@@ -15,6 +17,8 @@
     config: AdminConfig; filter?: Filter; live?: boolean; onAgents: () => void;
   } = $props();
   let card: HTMLElement;
+  let slider = $state<HTMLInputElement>();
+  const report = $derived(data && rejections(data));
   let reset = $state<(() => void) | undefined>();
   let active = $state(false);
   let reduced = $state(false);
@@ -78,7 +82,7 @@
         if (!Array.isArray(next.rows) || !Array.isArray(next.logs) || !Array.isArray(next.events)) throw new Error(m.traffic_error());
         const batch = newDots(next.events, seen,next.logs);
         data = next;
-        if (filter && !next.rows.some(row => filter && row[filter.side] === filter.id)) filter = null;
+        if (filter && !next.rows.some(row => includesRow(row,filter))) filter = null;
         failure = "";
         failures = 0;
         dots = previous === current && live && active ? batch : [];
@@ -114,7 +118,7 @@
 </script>
 
 <section class="traffic" bind:this={card} aria-label={m.traffic_title()}>
-  <header><h2>{m.traffic_title()}</h2>
+  <header><h2>{m.traffic_title()}{filter ? ` · ${m.traffic_filtered()}` : ''}</h2>
     {#if reset}<button class="reset" title={m.traffic_reset()} aria-label={m.traffic_reset()} onclick={reset}>↺</button>{/if}
     {#if onManage}<button class="manage" onclick={onManage}>{m.traffic_manage()} →</button>
     {:else}<RangeSwitch {range} change={value => { range = value; data = undefined; failure = ""; failures = 0; filter = null; selected = undefined; }}/>{/if}
@@ -133,7 +137,10 @@
     <div class="empty-flow" aria-hidden="true"><span>{m.traffic_key()}</span><hr/><span>{m.traffic_provider()}</span></div>
     <p class="empty-copy">{m.traffic_none()} · <button class="link" onclick={onAgents}>{m.setup_title()} →</button></p>
   {:else}
-    <ConnectionFlow {data} {dots} {label} {onManage} accounts={config.accounts} bind:reset bind:filter motion={live && active && !reduced} {reduced}/>
+    {#if report}
+      <ConnectionFlow {data} {report} {dots} {label} {onManage} accounts={config.accounts} bind:reset bind:filter motion={live && active && !reduced} {reduced}/>
+      {#if report.total}<Rejections {report} accounts={config.accounts} source={id=>label('keyId',id)} bind:filter {onManage}/>{/if}
+    {/if}
     <div class="metrics">
       <div>{filter?.side === "providerId" && !terminal(filter.id) ? m.traffic_attempts() : m.dashboard_requests()}<b>{formatNumber(plot.summary.count)}</b></div>
       <div>{m.traffic_rate()}<b>{plot.summary.count ? formatRate(100*plot.summary.errors/plot.summary.count)+"%" : "—"}</b></div>
@@ -156,17 +163,17 @@
           {/each}
         {/each}
       </svg>
-      <input type="range" min="0" max={data.size-1} value={selected ?? data.size-1} aria-label={m.traffic_time()}
+      <input bind:this={slider} type="range" min="0" max={data.size-1} value={selected ?? data.size-1} aria-label={m.traffic_time()}
         aria-valuetext={tip ? stamp(tip.time,true) : undefined} oninput={e => selected = e.currentTarget.valueAsNumber}
         onpointermove={e => { if (e.pointerType === "mouse") selected = Math.min(plot!.bars.length-1,Math.floor(e.offsetX/e.currentTarget.clientWidth*plot!.bars.length)); }}
         onpointerleave={e => { if (e.pointerType === "mouse" && !e.currentTarget.matches(":focus-visible")) selected = undefined; }}
         onpointerdown={e => selected = Math.max(0,Math.min(plot!.bars.length-1, Math.floor(e.offsetX / e.currentTarget.clientWidth * plot!.bars.length)))}
         onfocus={() => selected ??= plot!.bars.length-1} onblur={() => selected = undefined} onkeydown={e => { if (e.key === "Escape") selected = undefined; }}/>
-      {#if tip}
+      {#if tip && slider}
         <div class="cursor" style:left={`${((selected ?? 0)+.5)*100/data.size}%`}></div>
-        {#await import('./TrafficDetail.svelte') then {default:Detail}}
-          <Detail text={`${stamp(tip.time,true)} – ${stamp(tip.time+data.step,true)} · ${m.traffic_count({count:tip.count})} · ${m.dashboard_errors()} ${tip.errors} · ${m.dashboard_avg_latency()} ${avg(tip)}`}/>
-        {/await}
+        <Popover anchor={slider} fraction={((selected ?? 0)+.5)/data.size} close={()=>selected=undefined}>
+          <output>{clock.format(tip.time*1000)}-{clock.format((tip.time+data.step)*1000)} · {m.traffic_count({count:tip.count})} · {m.traffic_tip({errors:tip.errors,avg:tip.count?avg(tip):'-'})}</output>
+        </Popover>
       {/if}
     </div>
     <div class="axis">{#each [0,.5,1] as fraction}<span>{stamp(data.start+fraction*data.step*data.size)}</span>{/each}</div>
@@ -177,14 +184,14 @@
 <style>
   .traffic { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px clamp(12px,2vw,24px); min-width: 0; container-type: inline-size; font-size: 13px; }
   header,.metrics,.legend,.axis { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-  h2 { font-size: 16px; margin: 0; }
+  h2 { font-size: 16px; margin: 0 auto 0 0; }
   .empty-flow { display:flex; align-items:center; margin:36px 0 12px; color:var(--muted); }
   .empty-flow span { display:grid; place-items:center; border:1px solid var(--line); border-radius:12px; height:44px; width:32%; background:var(--surface-raised); }
   .empty-flow hr { flex:1; border:0; border-top:2px dashed var(--control-border); }
   .empty-copy { text-align:center; color:var(--muted); }
   button:not(.segments button) { cursor: pointer; font: inherit; background: transparent; color: var(--secondary); border: 0; border-radius: 8px; padding: 4px; overflow-wrap: anywhere; }
   header button.manage { color: var(--accent-text); }
-  header button.reset { margin-right:auto; width:44px; height:44px; font-size:20px; }
+  header button.reset { width:44px; height:44px; font-size:20px; }
   svg { display: block; width: 100%; height: 100%; min-height: 0; }
   i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 4px; }
   .axis, .legend, .metrics { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }

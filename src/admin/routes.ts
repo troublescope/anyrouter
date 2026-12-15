@@ -1,3 +1,4 @@
+import { counted, operationCounts } from '../operations';
 import { Hono } from "hono";
 import { z, type ZodType } from "zod";
 import { ROUTING_OBJECT, STREAM_OBJECT } from "../account-cooldown";
@@ -160,7 +161,7 @@ function invalidateProviderAccountConfig(env: Env, provider: string, id: string)
 }
 
 async function clearRoutingAccount(env: Env, id: string, credentialsOnly = false): Promise<void> {
-  await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).clearAccount(id, credentialsOnly);
+  await counted('routingRpc',env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).clearAccount(id, credentialsOnly));
   invalidateRoutingHealth(env);
 }
 
@@ -185,12 +186,13 @@ admin.get("/assets/:file", (c) => {
   if (!/^[A-Za-z0-9_-]+\.(?:js|css|woff2)$/.test(file)) return notFound("Asset not found");
   return c.env.ADMIN_ASSETS.fetch(`https://assets.local/assets/${file}`);
 });
+admin.get('/api/operations', c=>c.json(operationCounts()));
 admin.get("/api/traffic", async (c) => {
   const range = c.req.query("range") ?? "1h";
   if (range !== "1h" && range !== "24h" && range !== "7d") return errorResponse(400, "invalid_request", "Invalid traffic range");
   const [data, streams] = await Promise.all([
     traffic(c.env.DB, range, Number(c.req.header("X-Traffic-Cursor"))),
-    Promise.resolve(c.env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT).openStreams()).catch(() => []),
+    Promise.resolve(counted('streamRpc',c.env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT).openStreams())).catch(() => []),
   ]);
   return c.json({ ...data, streams });
 });
@@ -525,7 +527,7 @@ admin.post("/api/freepi/poll", async (c) => {
 admin.post("/api/antigravity/session", async (c) => {
   const state = crypto.randomUUID();
   const { verifier, challenge } = await createPkcePair();
-  await c.env.SEARCH_CACHE.put(`antigravity_oauth:${state}`, verifier, { expirationTtl: 600 }).catch(() => {});
+  await counted('kvWrites',c.env.SEARCH_CACHE.put(`antigravity_oauth:${state}`, verifier, { expirationTtl: 600 })).catch(() => {});
   const url = buildAntigravityAuthUrl(ANTIGRAVITY_REDIRECT_URI, state, challenge);
   return c.json({ url, state });
 });
@@ -538,7 +540,7 @@ admin.post("/api/antigravity/poll", async (c) => {
   const { code, state, accountId, label, enabled } = await parseBody(c.req.raw, antigravityPollSchema);
   let codeVerifier: string | undefined;
   if (state) {
-    const stored = await c.env.SEARCH_CACHE.get(`antigravity_oauth:${state}`).catch(() => null);
+    const stored = await counted('kvReads',c.env.SEARCH_CACHE.get(`antigravity_oauth:${state}`)).catch(() => null);
     if (!stored) {
       return errorResponse(400, "invalid_oauth_state", "OAuth session expired or state is invalid. Generate a new sign-in link.");
     }
@@ -551,7 +553,7 @@ admin.post("/api/antigravity/poll", async (c) => {
     throw new AdminError(502, "antigravity_upstream_error", `Token exchange failed: ${error instanceof Error ? error.message : "network error"}`);
   }
   if (state) {
-    await c.env.SEARCH_CACHE.delete(`antigravity_oauth:${state}`).catch(() => {});
+    await counted('kvDeletes',c.env.SEARCH_CACHE.delete(`antigravity_oauth:${state}`)).catch(() => {});
   }
   const discovered: { email?: string; projectId?: string } = await discoverAntigravityAccount(tokens.accessToken).catch(() => ({}));
   const bundle = JSON.stringify({
@@ -795,7 +797,7 @@ admin.put("/api/accounts/:id/models", async (c) => {
   const updates = new Map<string, boolean>();
   if (existingRows.length === 0 && disableSet.size > 0) {
     // First-time configuration with disabled models: preserve other catalog models as enabled.
-    const cached = await c.env.SEARCH_CACHE.get<{ ids?: unknown }>(`catalog:v2:${row.provider}:${id}`, "json").catch(() => null);
+    const cached = await counted('kvReads',c.env.SEARCH_CACHE.get<{ ids?: unknown }>(`catalog:v2:${row.provider}:${id}`, "json")).catch(() => null);
     let catalogIds = Array.isArray(cached?.ids) ? cached.ids.filter((x): x is string => typeof x === "string") : [];
     if (!catalogIds.length) {
       const adapter = adapters[row.provider];

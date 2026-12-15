@@ -1,20 +1,44 @@
 import type { TrafficData, UsageLogEntry } from "../../src/admin/contracts";
-import { terminal } from '../../src/admin/contracts';
+import { terminal, unavailable, type TrafficRow } from '../../src/admin/contracts';
 
 export type Side = "keyId" | "providerId";
-export type Filter = { side: Side; id: string } | null;
+export type Filter = { side: Side; id: string; code?: string } | null;
+export function reasonCode(id:string, code?:string|null) {
+  return id === unavailable ? 'no_provider' : code || 'invalid_request';
+}
+export function includesRow(row:TrafficRow,filter:Filter) {
+  return !filter || row[filter.side] === filter.id && (!filter.code || filter.code === reasonCode(row.providerId,row.code));
+}
+export function rejections(data:TrafficData) {
+  const groups = new Map<string,{code:string;id:string;count:number;sources:Set<string>;targets:Set<string>;latest:number;hint?:string}>();
+  const sources = new Map<string,number>();
+  let total = 0;
+  for (const row of data.rows) {
+    if (!terminal(row.providerId) || !row.errors || !Number.isInteger(row.bucket) || row.bucket<0 || row.bucket>=data.size) continue;
+    const code = reasonCode(row.providerId,row.code);
+    const group = groups.get(code) ?? {code,id:row.providerId,count:0,sources:new Set<string>(),targets:new Set<string>(),latest:0,hint:row.reason};
+    group.count += row.errors;
+    total += row.errors;
+    group.sources.add(row.keyId);
+    sources.set(row.keyId,(sources.get(row.keyId) ?? 0)+row.errors);
+    if (row.target && row.target!=='—') group.targets.add(row.target);
+    if (row.latest && row.latest>=group.latest) { group.latest=row.latest; group.hint=row.reason; }
+    groups.set(code,group);
+  }
+  return {total,sources,groups:[...groups.values()].sort((a,b)=>b.count-a.count)};
+}
 export type Split = Side | "status";
 export function matches(log: UsageLogEntry, filter: Filter) {
   if (!filter) return true;
   if (filter.side === "keyId") return (log.routerKeyId ?? "") === filter.id;
-  if (log.terminalId) return log.terminalId === filter.id;
+  if (log.terminalId) return log.terminalId === filter.id && (!filter.code || filter.code === reasonCode(log.terminalId,log.errorCode));
   return log.attempts?.length ? log.attempts.some(a => a.accountId === filter.id) : (log.accountId ?? log.provider ?? "") === filter.id;
 }
 
 export const edge = (key: string, provider: string) => JSON.stringify([key, provider]);
 export function newDots(events: TrafficData["events"], seen: Set<string>, logs:TrafficData['logs']=[]) {
   const fresh = events.filter(e => {
-    if (seen.has(e.requestId)) return false;
+    if (e.terminalId || seen.has(e.requestId)) return false;
     seen.add(e.requestId);
     return true;
   });
@@ -70,7 +94,7 @@ export function flow(rows: TrafficData["rows"]) {
 
 export function chart(data: TrafficData, filter: Filter, split: Split) {
   const buckets = Array.from({ length: data.size }, (_, i) => ({ ...stats(), time: data.start + data.step * i, parts: new Map<string, number>() }));
-  const summary = { ...stats(), cost: 0, priced: 0, saved: 0, routerErrors:0 };
+  const summary = { ...stats(), cost: 0, priced: 0, saved: 0, routerErrors:0, free:0 };
   const totals = new Map<string, number>();
   let dropped = 0;
   for (const row of data.rows) {
@@ -78,7 +102,7 @@ export function chart(data: TrafficData, filter: Filter, split: Split) {
       dropped++;
       continue;
     }
-    if (filter && filter.id !== row[filter.side]) continue;
+    if (!includesRow(row,filter)) continue;
     if (!row.final && filter?.side !== "providerId") continue;
     const bucket = buckets[row.bucket]!;
     const router = terminal(row.providerId);
@@ -86,6 +110,7 @@ export function chart(data: TrafficData, filter: Filter, split: Split) {
     const latency = filter?.side === "providerId" && !router ? row.providerLatency : row.latency;
     add(summary, row, latency);
     summary.cost += row.cost;
+    summary.free += row.free ?? 0;
     summary.priced += row.priced;
     summary.saved += row.saved;
     add(bucket, row, latency);

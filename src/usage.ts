@@ -78,21 +78,23 @@ export function extractUsageMetrics(
   rates?: ModelMetadata,
 ): { promptTokens: number | null; completionTokens: number | null; cachedTokens: number | null; costUsdMicros: number | null } {
   if (!usage) return { promptTokens: null, completionTokens: null, cachedTokens: null, costUsdMicros: null };
-  const promptTokens = typeof usage.prompt_tokens === "number" && usage.prompt_tokens >= 0 ? Math.round(usage.prompt_tokens) : null;
-  const completionTokens = typeof usage.completion_tokens === "number" && usage.completion_tokens >= 0 ? Math.round(usage.completion_tokens) : null;
+  const tokens = (value:unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const promptTokens = tokens(usage.prompt_tokens);
+  const completionTokens = tokens(usage.completion_tokens);
   const rawCached = usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens;
-  const cachedTokens = typeof rawCached === "number" && rawCached >= 0 ? Math.round(rawCached) : null;
+  const cachedTokens = tokens(rawCached);
   const rawCreation = usage.prompt_tokens_details?.cache_creation_input_tokens ?? usage.cache_creation_input_tokens;
-  const cacheCreationTokens = typeof rawCreation === "number" && rawCreation >= 0 ? Math.round(rawCreation) : 0;
+  const cacheCreationTokens = tokens(rawCreation ?? 0);
 
   let costUsdMicros: number | null = null;
   if (typeof usage.buyer_cost_micro === "number" && Number.isFinite(usage.buyer_cost_micro) && usage.buyer_cost_micro >= 0) {
     costUsdMicros = Math.round(usage.buyer_cost_micro);
   } else if (typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
     costUsdMicros = Math.round(usage.cost * 1_000_000);
-  } else if (upstreamModel?.toLowerCase().endsWith(':free')) {
+  } else if (upstreamModel?.toLowerCase().endsWith(':free') || rates?.tier === 'free') {
     costUsdMicros = 0;
-  } else if (rates && promptTokens !== null && completionTokens !== null && promptTokens+completionTokens > 0) {
+  } else if (rates && promptTokens !== null && completionTokens !== null && promptTokens+completionTokens > 0
+    && cacheCreationTokens !== null && (rawCached == null || cachedTokens !== null)) {
     const cached = cachedTokens ?? 0;
     const free = rates.promptPricePerM === 0 && rates.completionPricePerM === 0;
     // USD per million tokens is numerically micro-USD per token. Round once.
@@ -104,7 +106,7 @@ export function extractUsageMetrics(
       + charge(completionTokens,rates.completionPricePerM);
     if (Number.isFinite(amount)) costUsdMicros = Math.round(amount);
   }
-  return { promptTokens, completionTokens, cachedTokens, costUsdMicros };
+  return { promptTokens, completionTokens, cachedTokens, costUsdMicros:Number.isSafeInteger(costUsdMicros) ? costUsdMicros : null };
 }
 
 const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (

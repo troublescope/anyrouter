@@ -1,3 +1,4 @@
+import { counted } from './operations';
 import { ROUTING_OBJECT, STREAM_OBJECT, type HealthUpdate, type ReauthState, type RoutingAttempt, type RoutingKey, type TargetHealth } from "./account-cooldown";
 import type { TrafficStream } from './admin/contracts';
 
@@ -38,7 +39,7 @@ export function routingHealth(env: Env, waitUntil?: (promise: Promise<unknown>) 
   async function flush(batch:HealthUpdate[]) {
     if (cache.pending === batch) delete cache.pending;
     const at = Date.now();
-    const changes = await stub().recordBatch(batch);
+    const changes = await counted('routingRpc',stub().recordBatch(batch));
     changes.forEach((change,i)=>{
       const {key} = batch[i]!;
       if (change.target !== undefined) save(cache.targets, routingKeyId(key), change.target, at);
@@ -59,7 +60,7 @@ export function routingHealth(env: Env, waitUntil?: (promise: Promise<unknown>) 
       hints.set(namespace,changes);
       waitUntil?.(batchWindow().then(async()=>{
         if (hints.get(namespace) === changes) hints.delete(namespace);
-        if (changes.size) await namespace.getByName(STREAM_OBJECT).updateStreams([...changes]);
+        if (changes.size) await counted('streamRpc',namespace.getByName(STREAM_OBJECT).updateStreams([...changes]));
       }).catch(()=>warn('traffic_hint_failed')));
     },
     async snapshot(keys: RoutingKey[], roundRobinCombo?: string) {
@@ -70,7 +71,7 @@ export function routingHealth(env: Env, waitUntil?: (promise: Promise<unknown>) 
       let turn = 0;
       try {
         if (ids.some((id) => !fresh(cache.targets.get(id))) || accounts.some((id) => !fresh(cache.accounts.get(id)))) {
-          const task = Promise.resolve(stub().snapshot(keys, roundRobinCombo));
+          const task = Promise.resolve(counted('routingRpc',stub().snapshot(keys, roundRobinCombo)));
           if (roundRobinCombo !== undefined) waitUntil?.(task.catch(() => undefined));
           const snapshot = await task;
           turn = snapshot.turn;
@@ -90,7 +91,7 @@ export function routingHealth(env: Env, waitUntil?: (promise: Promise<unknown>) 
           // This RPC advances the counter; it does not fetch another snapshot.
           // If the write fails, keep using the still-valid health snapshot.
           try {
-            const task = Promise.resolve(stub().nextTurn(roundRobinCombo));
+            const task = Promise.resolve(counted('routingRpc',stub().nextTurn(roundRobinCombo)));
             waitUntil?.(task.catch(() => undefined));
             turn = await task;
           } catch {
@@ -111,7 +112,7 @@ export function routingHealth(env: Env, waitUntil?: (promise: Promise<unknown>) 
     async claim(key: RoutingKey, requestId: string, early: boolean) {
       const at = Date.now();
       try {
-        const claim = await stub().claimProbe(key, requestId, early);
+        const claim = await counted('routingRpc',stub().claimProbe(key, requestId, early));
         save(cache.targets, routingKeyId(key), claim.target, at);
         save(cache.accounts, key[0], claim.account, at);
         return claim;

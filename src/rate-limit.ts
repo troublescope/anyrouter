@@ -7,6 +7,8 @@
  * helpers fail open (with the caller logging) if KV itself errors.
  */
 
+import { counted } from './operations';
+
 export interface KvLike {
   get(key: string): Promise<string | null>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<unknown>;
@@ -39,11 +41,11 @@ export async function checkFixedWindow(
   const key = `ratelimit:fixed:${bucketKey}:${windowIndex}`;
   let count = 0;
   try {
-    count = Number.parseInt((await kv.get(key)) ?? "0", 10) || 0;
+    count = Number.parseInt((await counted('kvReads',kv.get(key))) ?? "0", 10) || 0;
     count += 1;
     // KV minimum TTL is 60s; the window index in the key makes overlap harmless.
     const ttlSeconds = Math.max(60, Math.ceil((windowMs - (now % windowMs)) / 1000));
-    await kv.put(key, String(count), { expirationTtl: ttlSeconds });
+    await counted('kvWrites',kv.put(key, String(count), { expirationTtl: ttlSeconds }));
   } catch {
     return { allowed: true, retryAfterSeconds: 0 };
   }
@@ -71,7 +73,7 @@ function adminAuthKey(clientIp: string): string {
 
 async function readAdminAuthState(kv: KvLike, clientIp: string): Promise<AdminAuthState> {
   try {
-    const raw = await kv.get(adminAuthKey(clientIp));
+    const raw = await counted('kvReads',kv.get(adminAuthKey(clientIp)));
     if (!raw) return { fails: 0, lockedUntil: 0, expiresAt: 0 };
     const parsed = JSON.parse(raw) as Partial<AdminAuthState>;
     const state = {
@@ -98,9 +100,9 @@ export async function recordAdminAuthFailure(kv: KvLike, clientIp: string): Prom
   const lockedUntil = fails >= ADMIN_MAX_FAILED_ATTEMPTS ? now + ADMIN_LOCKOUT_MS : state.lockedUntil;
   const next: AdminAuthState = { fails, lockedUntil, expiresAt: now + ADMIN_LOCKOUT_MS };
   try {
-    await kv.put(adminAuthKey(clientIp), JSON.stringify(next), {
+    await counted('kvWrites',kv.put(adminAuthKey(clientIp), JSON.stringify(next), {
       expirationTtl: Math.ceil(ADMIN_LOCKOUT_MS / 1000),
-    });
+    }));
   } catch {
     // Fail open: lockout is defence-in-depth on top of the password check.
   }
@@ -108,7 +110,7 @@ export async function recordAdminAuthFailure(kv: KvLike, clientIp: string): Prom
 
 export async function clearAdminAuthFailures(kv: KvLike, clientIp: string): Promise<void> {
   try {
-    await kv.delete(adminAuthKey(clientIp));
+    await counted('kvDeletes',kv.delete(adminAuthKey(clientIp)));
   } catch {
     // Best effort only.
   }

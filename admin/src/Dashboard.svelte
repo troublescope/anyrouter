@@ -37,6 +37,8 @@
     error:failure, onRetry:retry,
   });
   const period = $derived(m.traffic_period({range}));
+  const caption = (text:string) => filter ? `${m.traffic_filtered()} · ${text}` : text;
+  const noCharge = $derived(summary && summary.count===summary.errors && !summary.cost);
   const labels = $derived(new Map(config.accounts.map(a => [a.id,a.label])).set(unavailable,m.traffic_unavailable()).set(rejected,m.traffic_rejected()));
   const logs = $derived(data?.logs.filter(entry => matches(entry,filter) && (!errors || entry.httpStatus >= 400) &&
     `${entry.requestedModel} ${entry.upstreamModel ?? ""}`.toLowerCase().includes(model.trim().toLowerCase())) ?? []);
@@ -48,15 +50,16 @@
   {/snippet}
 </PageBar>
 <div class="dashboard-stack">
+  {#if filter}<button class="button scope-chip" onclick={() => filter = null}>{m.traffic_filtered()}: {filter.code ? m.router_title() : (filter.side === "providerId" ? labels.get(filter.id) : config.keys.find(k => k.id === filter?.id)?.label) || filter.id || m.traffic_unknown()} ×</button>{/if}
   {#if !config.accounts.length}<StepChecklist {onNavigate}/>{/if}
   <section class="stats-grid" aria-label={m.dashboard_aria_telemetry()}>
-    <StatTile {...tiles} label={m.dashboard_requests()} value={summary?.count} caption={period}/>
-    <StatTile {...tiles} label={m.dashboard_avg_latency()} value={summary?.count ? formatLatency(summary.latency/summary.count) : null} caption={period}/>
-    <StatTile {...tiles} label={m.dashboard_errors()} value={summary?.count ? formatRate(100*summary.errors/summary.count)+"%" : null} caption={`${m.dashboard_failed_count({count:summary?.errors ?? 0})} · Router ${summary?.routerErrors ?? 0}`}/>
-    <StatTile {...tiles} label={m.dashboard_est_spend()} value={summary?.priced ? formatUsd(summary.cost) : null} caption={m.traffic_priced({count:formatNumber(summary?.priced ?? 0)})}/>
+    <StatTile {...tiles} label={m.dashboard_requests()} value={summary?.count} caption={caption(period)}/>
+    <StatTile {...tiles} label={m.dashboard_avg_latency()} value={summary?.count ? formatLatency(summary.latency/summary.count) : null} caption={caption(period)}/>
+    <StatTile {...tiles} label={m.dashboard_errors()} value={summary?.count ? formatRate(100*summary.errors/summary.count)+"%" : null} caption={caption(`${m.dashboard_failed_count({count:summary?.errors ?? 0})} · Router ${summary?.routerErrors ?? 0}`)}/>
+    <StatTile {...tiles} label={m.dashboard_est_spend()} value={noCharge ? formatUsd(0) : summary?.priced ? formatUsd(summary.cost) : '—'}
+      caption={caption(noCharge ? m.traffic_no_charge() : !summary?.priced ? m.traffic_unpriced() : summary.free===summary.count ? m.model_free() : m.traffic_priced({count:formatNumber(summary.priced)}))}/>
   </section>
   <div class="scope">{summary?.saved ? `${period} · ${m.dashboard_tokens_saved()} ${formatNumber(summary.saved)}` : period}
-    {#if filter}<button class="button quiet" onclick={() => filter = null}>{(filter.side === "providerId" ? labels.get(filter.id) : config.keys.find(k => k.id === filter?.id)?.label) || filter.id || m.traffic_unknown()} ×</button>{/if}
   </div>
   {#key range}
     <Traffic {config} {range} {refresh} bind:failure bind:data bind:filter live={header.liveEnabled} onAgents={() => onNavigate("setup")} onManage={() => onNavigate("accounts")} />
@@ -107,6 +110,8 @@
 </div>
 <style>
   .dashboard-stack { font-variant-numeric: tabular-nums; }
+  @media (width < 768px) { .dashboard-stack .scope-chip { top:64px; } }
+  .scope-chip { position:sticky; top:8px; z-index:4; justify-self:start; align-self:flex-start; max-width:100%; background:var(--accent-pale); color:var(--accent-pale-ink); }
   .stats-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
   .scope { color: var(--muted); font-size: 13px; }
   .panel-card { min-height: 0; flex: none; }

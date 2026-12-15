@@ -1,3 +1,4 @@
+import { counted } from '../operations';
 import { ROUTING_OBJECT, breakerPolicy } from "../account-cooldown";
 import type { AdminConfig, Combo, ProviderAccount, RouterKey, TopologyData, UsageSummary } from "./contracts";
 import { logQuery, readLog, type LogRow } from "./traffic";
@@ -100,7 +101,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
   ]);
   const health = await (async () => {
     try {
-      const rows = await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).describeAccounts(accounts.results.map(({ id }) => id));
+      const rows = await counted('routingRpc',env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).describeAccounts(accounts.results.map(({ id }) => id)));
       return new Map(rows.map((row) => [row.account_id, row]));
     } catch {
       return new Map<string, never>();

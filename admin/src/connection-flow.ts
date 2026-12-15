@@ -42,11 +42,11 @@ export function connectionFlow(data: TrafficData, width: number, filter: Filter 
   const rows = [...data.rows, ...[...streamTrails(data),...pending].map(s => ({
     keyId:s.keyId, providerId:s.providerId, count:0, errors:0, latency:0, providerLatency:0,
     final:1, bucket:0, cost:0, priced:0, saved:0,
-  }))];
+  }))].filter(row=>row.providerId && !terminal(row.providerId));
   const full = flow(rows);
   function top(side: Side) {
-    const ids = full[side].filter(n=>custom[side+':'+n.id] || side==='providerId' && terminal(n.id)).map(n=>n.id);
-    if (filter?.side === side && !ids.includes(filter.id)) ids.push(filter.id);
+    const ids = full[side].filter(n=>custom[side+':'+n.id]).map(n=>n.id);
+    if (filter?.side === side && !filter.code && !ids.includes(filter.id)) ids.push(filter.id);
     for (const n of full[side]) if (ids.length<4 && !ids.includes(n.id)) ids.push(n.id);
     return new Set(ids);
   }
@@ -84,7 +84,7 @@ export function connectionFlow(data: TrafficData, width: number, filter: Filter 
   function positions(side: Side) {
     const left = side === "keyId", opposite = left ? "providerId" : "keyId";
     const step = height/graph[side].length;
-    const w = Math.min(left ? 164 : 248,Math.round(width*(left ? .28 : .46)/8)*8);
+    const w = Math.min(left ? 176 : 248,Math.round(width*(left ? .34 : .43)/8)*8);
     return graph[side].map((node,i) => {
       const links = lines.filter(l => l[side] === node.id).sort((a,b) => rank(opposite,a[opposite])-rank(opposite,b[opposite]));
       const key = side+':'+node.id;

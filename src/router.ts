@@ -430,6 +430,7 @@ export async function routeChat(
         if (status >= 400) console.warn(JSON.stringify({message:'stream_failure', ...logFields,status,...metrics}));
       }
       attempts.push({ accountId: target.account_id, latencyMs, status, stream:metrics,
+        ...(target.metadata?.tier==='free' || target.metadata?.promptPricePerM===0 && target.metadata.completionPricePerM===0 ? {free:true} : {}),
         ...(cooldownOverride ? { cooldownOverride } : {}) });
     };
     const onTtfb = (ms: number) => { ttfbMs ??= ms; if (metrics) metrics.firstByteMs = ttfbMs; };
@@ -526,7 +527,7 @@ export async function routeChat(
         }
         continue;
       }
-      if (kind === "client" && !(streamed && attempts.length < 2 && i+1 < orderedTargets.length)) {
+      if (kind === "client") {
         record({ ...account, httpStatus: failure.status, errorCode: "provider_rejected_request" });
         return errorResponse(failure.status, "provider_rejected_request", failure.status === 413
           ? "Request is too large for the upstream provider" : "Upstream provider rejected these chat parameters");

@@ -1,3 +1,4 @@
+import { counted } from './operations';
 import { z } from "zod";
 import { decryptCredential, sha256Hex } from "./credentials";
 import { redact } from "./redact";
@@ -178,7 +179,7 @@ async function callFirecrawlWithKeys<T>(
 ): Promise<T> {
   const keyHashes = await Promise.all(keys.map((k) => sha256Hex(k)));
   const cooldowns = await Promise.all(
-    keyHashes.map((h) => env.SEARCH_CACHE.get(`firecrawl:cd:${h}`).catch(() => null)),
+    keyHashes.map((h) => counted('kvReads',env.SEARCH_CACHE.get(`firecrawl:cd:${h}`)).catch(() => null)),
   );
   const ready: { key: string; hash: string }[] = [];
   const cooling: { key: string; hash: string }[] = [];
@@ -199,7 +200,7 @@ async function callFirecrawlWithKeys<T>(
       const status = outcome.status;
       if (status === 429 || status === 401 || status === 402 || status === 403 || status >= 500) {
         const ttl = status === 401 || status === 402 || status === 403 ? 600 : 60;
-        await env.SEARCH_CACHE.put(`firecrawl:cd:${hash}`, String(status), { expirationTtl: ttl }).catch(() => {});
+        await counted('kvWrites',env.SEARCH_CACHE.put(`firecrawl:cd:${hash}`, String(status), { expirationTtl: ttl })).catch(() => {});
       }
       lastError = new FirecrawlError(
         status === 429 ? 429 : 502,
@@ -227,7 +228,7 @@ export async function firecrawlFetch(env: FirecrawlEnv, input: WebFetchInput, si
   const url = validatePublicUrl(input.url);
   const cacheKey = `webfetch:v1:${await sha256Hex(JSON.stringify({ url, formats: input.formats, onlyMainContent: input.onlyMainContent }))}`;
 
-  const cached = await env.SEARCH_CACHE.get<Omit<WebFetchResult, "cached">>(cacheKey, "json").catch(() => null);
+  const cached = await counted('kvReads',env.SEARCH_CACHE.get<Omit<WebFetchResult, "cached">>(cacheKey, "json")).catch(() => null);
   if (cached) return { ...cached, cached: true };
 
   const result = await callFirecrawlWithKeys<Omit<WebFetchResult, "cached">>(env, keys, async (apiKey) => {
@@ -260,7 +261,7 @@ export async function firecrawlFetch(env: FirecrawlEnv, input: WebFetchInput, si
     };
   });
 
-  await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
+  await counted('kvWrites',env.SEARCH_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: CACHE_TTL_SECONDS })).catch(() => {});
   return { ...result, cached: false };
 }
 
@@ -270,7 +271,7 @@ export async function firecrawlSearch(env: FirecrawlEnv, query: string, limit = 
   if (!trimmed) throw new FirecrawlError(400, "invalid_query", "Search query cannot be empty");
   const cacheKey = `websearch:v1:${await sha256Hex(JSON.stringify({ query: trimmed, limit }))}`;
 
-  const cached = await env.SEARCH_CACHE.get<unknown[]>(cacheKey, "json").catch(() => null);
+  const cached = await counted('kvReads',env.SEARCH_CACHE.get<unknown[]>(cacheKey, "json")).catch(() => null);
   if (cached) return { results: cached, cached: true };
 
   const results = await callFirecrawlWithKeys<unknown[]>(env, keys, async (apiKey) => {
@@ -291,7 +292,7 @@ export async function firecrawlSearch(env: FirecrawlEnv, query: string, limit = 
     return { status: res.status, data: payload.data };
   });
 
-  await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(results), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
+  await counted('kvWrites',env.SEARCH_CACHE.put(cacheKey, JSON.stringify(results), { expirationTtl: CACHE_TTL_SECONDS })).catch(() => {});
   return { results, cached: false };
 }
 

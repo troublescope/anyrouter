@@ -1,3 +1,4 @@
+import { counted } from './operations';
 import { isCustomProviderType, type ModelMetadata } from "./admin/contracts";
 import { routedProviderHeaders, type RouterHop } from "./api/hop";
 import { decryptCredential } from "./credentials";
@@ -176,8 +177,8 @@ async function filterSelectedModels(db: D1Database, accountId: string, ids: stri
 export async function invalidateAccountModelCache(env: Env, provider: string, accountId: string): Promise<void> {
   routingMetadata.delete(env.SEARCH_CACHE);
   await Promise.all([
-    env.SEARCH_CACHE.delete(catalogKey(provider, accountId)).catch(() => {}),
-    env.SEARCH_CACHE.delete(`catalog:v1:${provider}:${accountId}`).catch(() => {}),
+    counted('kvDeletes',env.SEARCH_CACHE.delete(catalogKey(provider, accountId))).catch(() => {}),
+    counted('kvDeletes',env.SEARCH_CACHE.delete(`catalog:v1:${provider}:${accountId}`)).catch(() => {}),
   ]);
 }
 
@@ -200,7 +201,7 @@ async function filterAndCache(
   // Always cache when upstream returned models — even if filtering kept none —
   // otherwise every request re-fetches the catalog until the KV entry expires.
   const entry: CachedCatalogEntry = { ids: keptIds, meta: keptMeta, fetchedAt: Date.now() };
-  await env.SEARCH_CACHE.put(cacheKey, JSON.stringify(entry), { expirationTtl: CATALOG_KV_TTL_SECONDS }).catch(() => {});
+  await counted('kvWrites',env.SEARCH_CACHE.put(cacheKey, JSON.stringify(entry), { expirationTtl: CATALOG_KV_TTL_SECONDS })).catch(() => {});
   routingMetadata.delete(env.SEARCH_CACHE);
   return { ids: keptIds, meta: keptMeta };
 }
@@ -215,7 +216,7 @@ async function fetchAccountModels(
   const adapter = adapters[row.provider];
   if (!adapter?.models) return { ids: [], meta: {}, stale: false };
   const cacheKey = catalogKey(row.provider, row.account_id);
-  const cached = await env.SEARCH_CACHE.get<CachedCatalogEntry>(cacheKey, "json").catch(() => null);
+  const cached = await counted('kvReads',env.SEARCH_CACHE.get<CachedCatalogEntry>(cacheKey, "json")).catch(() => null);
   if (!forceRefresh && cached && Array.isArray(cached.ids) && Date.now() - cached.fetchedAt < CATALOG_FRESH_TTL_MS) {
     return {
       ids: await filterSelectedModels(env.DB, row.account_id, cached.ids),
@@ -418,7 +419,8 @@ export async function attachCachedMetadata(env: Env, targets: RouteTarget[]): Pr
   const keys = [...new Set(uncached.map(({ key }) => key))];
   const catalogs = new Map<string, CachedCatalogEntry | null>();
   for (let i = 0; i < keys.length; i += 100) {
-    const batch = await env.SEARCH_CACHE.get<CachedCatalogEntry>(keys.slice(i, i + 100), "json").catch(() => null);
+    const chunk = keys.slice(i, i + 100);
+    const batch = await counted('kvReads',env.SEARCH_CACHE.get<CachedCatalogEntry>(chunk, "json"),chunk.length).catch(() => null);
     if (batch) for (const [key, value] of batch) catalogs.set(key, value);
   }
   for (const { target, key, modelKey } of uncached) {

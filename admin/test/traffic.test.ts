@@ -8,20 +8,38 @@ import { populated, traffic } from "./fixture";
 import { unavailable } from '../../src/admin/contracts';
 import { getProviderHealth } from '../src/health';
 
-it('renders a dashed terminal and never attributes an unsent error to the intended provider',async()=>{
+it('shows router rejections separately from real connections and provider health',async()=>{
   const row={...traffic.rows[0]!,providerId:unavailable,errors:2,target:'agentrouter/deepseek-v4.1-flash',reason:'Check credentials.'};
   vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({...traffic,rows:[row]})));
   const {container}=mount();
   await screen.findByText('No provider available');
-  expect(container.querySelectorAll('.curve')).toHaveLength(1);
-  expect(container.querySelector('.curve')!.getAttribute('stroke-dasharray')).toBeTruthy();
+  expect(container.querySelectorAll('.curve,.nodes button')).toHaveLength(0);
   expect(container.querySelector('.badge')).toBeNull();
-  await fireEvent.click(container.querySelector('.hit')!);
+  await fireEvent.click(container.querySelector('.rejections')!);
   await screen.findByText(/Check credentials/);
-  expect(container.querySelector('.popover')!.textContent).toContain('Target: AgentRouter · deepseek-v4.1-flash');
+  expect(container.querySelector('.popover')!.textContent).toContain('AgentRouter · deepseek-v4.1-flash');
   expect(container.querySelector('.popover')!.textContent).toContain(row.reason);
   const good=populated.recentLogs[0]!;
   expect(getProviderHealth(populated.accounts[0]!,undefined,[{...good,httpStatus:503,errorCode:'no_provider',attempts:[]},good]).health).toBe('ok');
+});
+
+it('clamps the details above a bottom-right anchor and dismisses on Escape and outside taps',async()=>{
+  const row={...traffic.rows[0]!,providerId:unavailable,errors:2};
+  vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({...traffic,rows:[row]})));
+  const {container}=mount();
+  const strip=await screen.findByRole('button',{name:/rejected by router/});
+  vi.spyOn(strip,'getBoundingClientRect').mockReturnValue(new DOMRect(innerWidth-60,innerHeight-50,60,44));
+  await fireEvent.click(strip);
+  const panel=container.querySelector<HTMLElement>('.popover')!;
+  vi.spyOn(panel,'getBoundingClientRect').mockReturnValue(new DOMRect(0,0,300,200));
+  await fireEvent(window,new Event('resize'));
+  expect(panel.style.left).toBe(`${innerWidth-308}px`);
+  expect(panel.style.top).toBe(`${innerHeight-258}px`);
+  await fireEvent.keyDown(window,{key:'Escape'});
+  expect(panel.isConnected).toBe(false);
+  await fireEvent.click(strip);
+  await fireEvent.pointerDown(document.body);
+  expect(container.querySelector('.popover')).toBeNull();
 });
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); });

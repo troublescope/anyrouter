@@ -126,6 +126,20 @@ describe("gateway", () => {
     ]);
   });
 
+  it.each([400,413,422])('avoids replaying a rejected stream (%i)',async status=>{
+    upstream.mockImplementation(async()=>Response.json({error:{message:'Invalid parameter'}},{status}));
+    const response=await chat('combo',{stream:true});
+    expect(response.status).toBe(status);
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes missing and non-SSE bodies before any output',async()=>{
+    upstream.mockImplementationOnce(async()=>new Response(null)).mockImplementationOnce(async()=>Response.json({}));
+    const response=await chat('combo',{stream:true});
+    await response.text();
+    expect(await loggedAttempts(response)).toMatchObject([{stream:{subtype:'empty_body'}},{stream:{subtype:'unexpected_content_type'}}]);
+  });
+
   it('caps uncommitted stream attempts at two even with another eligible target',async()=>{
     await env.DB.prepare(`INSERT INTO model_routes(model_id,priority,account_id,upstream_model) VALUES('combo',3,?,'another')`).bind(openaiId).run();
     upstream.mockImplementation(async()=>sse('data: [DONE]\n\n'));

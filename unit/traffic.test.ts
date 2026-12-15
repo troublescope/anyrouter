@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { matches, newDots, chart, flow, streamTrails } from "../admin/src/traffic";
+import { matches, newDots, chart, flow, streamTrails, rejections } from "../admin/src/traffic";
 import { bezier, connectionFlow, other, pillHeight, snap } from "../admin/src/connection-flow";
 import { populated } from "../admin/test/fixture";
 import { terminalId } from '../src/usage';
@@ -21,8 +21,18 @@ it('counts routing failures once overall and never against the intended account'
   expect(chart(failed,null,'status').summary).toMatchObject({count:2,errors:1,routerErrors:1});
   expect(chart(failed,{side:'providerId',id:'y'},'status').summary).toMatchObject({count:1,errors:0,routerErrors:0});
   const graph = connectionFlow(failed,390);
-  const [dot]=newDots([{...event,attempts:[],terminalId:unavailable}],new Set());
-  expect(graph.curves.find(l=>l.id===dot!.line)).toMatchObject({providerId:unavailable,errors:1});
+  expect(newDots([{...event,attempts:[],terminalId:unavailable}],new Set())).toEqual([]);
+  expect(graph.curves.map(l=>l.providerId)).toEqual(['x','y']);
+});
+it('groups rejections across buckets by reason and source and filters a single reason',()=>{
+  const rows=['invalid_api_key','rate_limit_exceeded','invalid_request','invalid_api_key'].map((code,i)=>({
+    ...data.rows[1]!,providerId:rejected,errors:1,code,keyId:i===3?'k2':'k',latest:i+10,bucket:i%2,
+  }));
+  const report=rejections({...data,rows});
+  expect(report.groups.map(g=>g.count)).toEqual([2,1,1]);
+  expect(report.groups[0]).toMatchObject({sources:new Set(['k','k2']),latest:13});
+  expect(report.sources.get('k')).toBe(3);
+  expect(chart({...data,rows},{side:'providerId',id:rejected,code:'invalid_api_key'},'status').summary.count).toBe(2);
 });
 it("maps attempts to real lines, deduplicates and spreads complete batches over four seconds", () => {
   const graph = flow(data.rows);

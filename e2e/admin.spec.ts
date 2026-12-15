@@ -102,6 +102,70 @@ async function attached(page:Page) {
   expect(endpoints).toEqual([true,true,true]);
 }
 
+for (const width of [390,1280]) for (const theme of ['light','dark']) for (const lang of ['en','id']) {
+  test(`router strip ${width} ${theme} ${lang}`,async({page},info)=>{
+    await page.setViewportSize({width,height:900});
+    await page.addInitScript(({theme,lang})=>{
+      localStorage.setItem('PARAGLIDE_LOCALE',lang);
+      localStorage.setItem('anyrouter-theme',theme);
+    },{theme,lang});
+    const config={...populated,keys:[{...populated.keys[0],label:'Opencode'}]};
+    const row={...traffic.rows[1],keyId:'k',providerId:'@no-provider',code:'no_provider',count:4,errors:4,priced:0,cost:0,target:'jarvis/chat',latest:1700000000};
+    const log={...traffic.logs[0],terminalId:row.providerId,routerKeyId:'k',errorCode:row.code,httpStatus:503,attempts:[],requestId:'rejected'};
+    let rejected=false;
+    await page.route('**/admin/api/config*',r=>r.fulfill({json:config}));
+    await page.route('**/admin/api/traffic*',r=>r.fulfill({json:rejected?{...traffic,rows:[...traffic.rows,row],logs:[log,...traffic.logs]}:traffic}));
+    const shot=(name:string)=>page.screenshot({path:info.outputPath(`${name}.png`),fullPage:true,animations:'disabled'});
+    const strip=page.locator('.rejections');
+    const pop=page.locator('.popover');
+    const checkPlacement=async()=>{
+      await expect(pop).toBeVisible();
+      const rect=(await pop.boundingBox())!;
+      expect(rect.width).toBeLessThanOrEqual(width*.9+1);
+      expect(rect.x).toBeGreaterThanOrEqual(0);
+      expect(rect.x+rect.width).toBeLessThanOrEqual(width);
+      expect(rect.y).toBeGreaterThanOrEqual(0);
+      expect(rect.y+rect.height).toBeLessThanOrEqual(901);
+    };
+    await page.goto('./');
+    await expect(page.locator('.curve')).toHaveCount(3);
+    await expect(strip).toHaveCount(0);
+    await expect(page.locator('.manage')).toHaveText(lang==='en'?'Manage providers →':'Kelola penyedia →');
+    await shot('normal');
+    rejected=true;
+    await page.reload();
+    await expect(strip).toBeVisible();
+    expect((await strip.boundingBox())!.height).toBe(44);
+    await expect(page.locator('.curve[stroke-dasharray],.nodes .router')).toHaveCount(0);
+    await expect(page.locator('.left i.failing')).toHaveCount(1);
+    await expect(page.locator('.flow [role=img]')).toHaveAccessibleName(lang==='en'?/4 requests rejected by router/:/4 permintaan ditolak router/);
+    expect(await page.locator('.left .heading span').filter({hasText:'Opencode'}).evaluate(el=>el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight)).toBe(true);
+    await shot('rejections');
+    await strip.click();
+    await checkPlacement();
+    await expect(pop).toContainText('Jarvis AI · chat');
+    await shot('reasons');
+    await page.keyboard.press('Escape');
+    await expect(pop).toHaveCount(0);
+    await strip.click();
+    await page.mouse.click(2,2);
+    await expect(pop).toHaveCount(0);
+    await strip.click();
+    await pop.locator('td button').click();
+    await expect(page.locator('.scope-chip')).toHaveText(lang==='en'?'Filtered: Router rejections ×':'Difilter: Penolakan router ×');
+    await expect(page.locator('.stat-value').first()).toHaveText('4');
+    await expect(page.locator('.stat-sub').last()).toContainText(lang==='en'?'No billable requests':'Tidak ada permintaan berbayar');
+    await expect(page.locator('.trace')).toHaveCount(1);
+    await shot('filtered');
+    await page.getByRole('slider').hover({position:{x:1,y:10}});
+    await checkPlacement();
+    await expect(pop).toContainText(lang==='en'?'· 0 requests · 0 errors · avg -':'· 0 permintaan · 0 kesalahan · rata-rata -');
+    await shot('tooltip');
+    await page.locator('.scope-chip').click();
+    await expect(page.locator('.trace')).toHaveCount(3);
+  });
+}
+
 for (const width of [390,1280]) for (const theme of ['light','dark']) {
   test(`flow drag ${width} ${theme}`, async ({page},info)=>{
     await page.setViewportSize({width,height:900});
@@ -131,6 +195,7 @@ for (const width of [390,1280]) for (const theme of ['light','dark']) {
     await page.mouse.up();
     await expect(pill).toHaveAttribute('aria-pressed','false');
     await expect(reset).toBeVisible();
+    await expect(page.locator('.traffic header .reset + .manage')).toBeVisible();
     const moved = await pill.getAttribute('style');
     expect(moved).not.toBe(initial);
     await page.mouse.move(0,0);
@@ -439,9 +504,9 @@ test.describe("mobile workflows", () => {
     await card.getByRole("button",{name:"Provider",exact:true}).click();
     await expect(card.locator(".legend")).toContainText("North");
     await card.getByRole("slider").hover();
-    await expect(card.locator("output")).toContainText("Avg latency");
+    await expect(card.locator("output")).toContainText("· avg ");
     await card.getByRole("slider").click();
-    await expect(card.locator("output")).toContainText("Avg latency");
+    await expect(card.locator("output")).toContainText("· avg ");
     const extra = { ...traffic.rows[0]!, bucket: 40, count: 7, errors: 1 };
     await page.route("**/traffic?range=7d", route => route.fulfill({ json: {
       ...traffic, size:42, step:14400, rows:[...traffic.rows,extra], logs:[...traffic.logs,{...traffic.logs[0],requestId:"older"}]
