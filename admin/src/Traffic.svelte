@@ -19,6 +19,7 @@
   let reduced = $state(false);
   let failed = $state(false);
   let retry = $state(0);
+  let waiting = $state(false);
   let split = $state<Split>("status");
   let selected = $state<number>();
   let dots = $state.raw<ReturnType<typeof newDots>>([]);
@@ -45,15 +46,20 @@
       media.removeEventListener("change", sync);
     };
   });
+  // Visibility gates background polling only. Overview tiles need the first
+  // snapshot even when the diagram is below the fold.
+  $effect(() => {
+    if (!active || !live || waiting) return;
+    const timer = setTimeout(() => retry++, 5000);
+    return () => clearTimeout(timer);
+  });
   $effect(() => {
     void refresh;
-    if (!active) return;
     const current = range;
-    const polling = live && active;
     if (previous !== current) { cursor = undefined; seen.clear(); dots = []; }
     void retry;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    waiting = true;
     async function update() {
       try {
         const next = await loadTraffic(current, controller.signal, cursor);
@@ -62,7 +68,7 @@
         if (filter && !next.rows.some(row => filter && row[filter.side] === filter.id)) filter = null;
         failed = false;
         const batch = newDots(next.events, seen,next.logs);
-        dots = previous === current && polling ? batch : [];
+        dots = previous === current && live && active ? batch : [];
         previous = current;
         cursor = next.cursor;
         // Cover overlapping snapshots and retries without retaining the entire session.
@@ -70,10 +76,10 @@
       } catch {
         if (!controller.signal.aborted) failed = true;
       }
-      if (polling && !controller.signal.aborted) timer = setTimeout(update, 5000);
+      if (!controller.signal.aborted) waiting = false;
     }
     void update();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => controller.abort();
   });
 
   const plot = $derived(data && chart(data, filter, split));

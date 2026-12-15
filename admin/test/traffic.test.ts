@@ -26,7 +26,7 @@ it('renders a dashed terminal and never attributes an unsent error to the intend
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
-function mount(reduced = false) {
+function mount(reduced = false, initiallyVisible = true) {
   const disconnect = vi.fn();
   let visible: (value: boolean) => void;
   vi.stubGlobal("IntersectionObserver", class {
@@ -34,12 +34,29 @@ function mount(reduced = false) {
     constructor(cb: (entries: { isIntersecting: boolean }[]) => void) {
       visible = value => cb([{ isIntersecting: value }]);
     }
-    observe() { visible(true); }
+    observe() { visible(initiallyVisible); }
   });
   vi.stubGlobal("matchMedia", () => ({ matches: reduced, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
   const onAgents = vi.fn();
   return { ...render(Traffic, { config: populated, onAgents }), disconnect, onAgents, hide: () => visible(false), show:()=>visible(true) };
 }
+
+it("loads Overview and range changes offscreen without polling", async () => {
+  vi.useFakeTimers();
+  const api = vi.fn(async () => Response.json(traffic));
+  vi.stubGlobal("fetch", api);
+  const { show } = mount(false, false);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(api).toHaveBeenCalledTimes(1);
+  await fireEvent.click(screen.getByText("7d"));
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(api).toHaveBeenCalledTimes(2);
+  expect(api).toHaveBeenLastCalledWith("/admin/api/traffic?range=7d", expect.anything());
+  expect(screen.queryByText("Loading traffic…")).toBeNull();
+  show();
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(api).toHaveBeenCalledTimes(3);
+});
 
 it("loads, retries an error, then directs an empty workspace to Agents", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(null,{status:503})).mockResolvedValueOnce(Response.json({...traffic,rows:[]})));

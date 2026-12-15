@@ -8,9 +8,15 @@ import { within } from "@testing-library/svelte";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); vi.useRealTimers(); });
 
-async function openPage(name: string, data = populated) {
+function mockConfig(data = populated) {
   const api = vi.fn(async (_url: string, _init: RequestInit) => Response.json(data));
-  vi.stubGlobal("fetch", api);
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) =>
+    url.includes("/traffic?") ? Response.json(traffic) : api(url, init));
+  return api;
+}
+
+async function openPage(name: string, data = populated) {
+  const api = mockConfig(data);
   render(App);
   await screen.findByText("Manage providers", { exact: false });
   await fireEvent.click(within(screen.getByRole("navigation")).getByRole("button", { name }));
@@ -42,8 +48,7 @@ it('requires confirmation before clearing only the credential hold', async()=>{
 
 it("suspends background polling while editing settings", async () => {
   vi.useFakeTimers();
-  const api = vi.fn(async () => Response.json(populated));
-  vi.stubGlobal("fetch", api);
+  const api = mockConfig();
   render(App);
   await vi.advanceTimersByTimeAsync(100);
   await fireEvent.click(screen.getByRole("button", { name: "Token Saver" }));
@@ -161,7 +166,7 @@ it("uses per-account evidence and supersedes old probe failures", () => {
 });
 
 it.each([empty, populated])("loads config and shows the corresponding overview", async data => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json(data)));
+  mockConfig(data);
   render(App);
   expect(document.querySelector('[aria-busy=true]')).toBeTruthy();
   await screen.findByText("Manage providers", { exact: false });
@@ -170,8 +175,7 @@ it.each([empty, populated])("loads config and shows the corresponding overview",
 
 it("pauses polling when hidden and cleans up", async () => {
   vi.useFakeTimers();
-  const api = vi.fn(async () => Response.json(populated));
-  vi.stubGlobal("fetch", api);
+  const api = mockConfig();
   const { unmount } = render(App);
   await vi.advanceTimersByTimeAsync(15100);
   expect(api).toHaveBeenCalledTimes(2);
