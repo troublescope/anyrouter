@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { matches, newDots, chart, flow, streamTrails } from "../admin/src/traffic";
 import { bezier, connectionFlow, other, pillHeight, snap } from "../admin/src/connection-flow";
 import { populated } from "../admin/test/fixture";
@@ -94,4 +94,17 @@ it("counts one final outcome and exposes the failed target in filtered logs and 
   expect(matches({ ...populated.recentLogs[0]!, attempts:event.attempts },filter)).toBe(true);
   expect(chart(data,filter,"keyId").bars[1]).toMatchObject({ count:1, errors:1, latency:200, time:60 });
   expect(chart(data,null,"providerId").groups).toEqual(["y"]);
+});
+
+it.each(["1h", "24h", "7d"] as const)("ignores malformed buckets without losing valid summary rows (%s)", range => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const size = range === "1h" ? 30 : range === "24h" ? 48 : 168;
+  const valid = { ...data.rows[0]!, final: 1, bucket: size - 1, count: 4 };
+  const invalid = [1.5, -1, size].map(bucket => ({ ...valid, bucket, count: 100 }));
+  try {
+    const result = chart({ ...data, size, rows: [valid, ...invalid] }, null, "status");
+    expect(result.summary.count).toBe(4);
+    expect(result.bars.at(-1)?.count).toBe(4);
+    expect(warn).toHaveBeenCalledWith("Dropped 3 traffic row(s) with invalid bucket indexes");
+  } finally { warn.mockRestore(); }
 });

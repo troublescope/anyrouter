@@ -41,7 +41,7 @@ export async function traffic(db: D1Database, range: TrafficRange, cursor = NaN)
       sum(cost) AS cost, sum(priced) AS priced, sum(saved) AS saved, NULL AS target, NULL AS reason, NULL AS code, NULL AS latest, sum(cancelled) AS cancellations
       FROM traffic_minutes LEFT JOIN aborted USING(minute,key_id,provider_id,final) WHERE minute >= ?1 AND minute < ?3 AND provider_id != '' GROUP BY 1,2,3,4
       UNION ALL
-      SELECT (created_at/60-?1)/?2, coalesce(router_key_id,''),
+      SELECT CAST((created_at/60-?1)/?2 AS INTEGER), coalesce(router_key_id,''),
         CASE WHEN http_status<400 THEN '' WHEN error_code='no_provider' THEN '${unavailable}'
           WHEN attempts IS NULL AND (error_code LIKE 'upstream_%' OR error_code='stream_incomplete') THEN ''
           ELSE '${rejected}' END, 1, count(*), sum(http_status>=400), sum(latency_ms), 0,

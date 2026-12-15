@@ -72,7 +72,12 @@ export function chart(data: TrafficData, filter: Filter, split: Split) {
   const buckets = Array.from({ length: data.size }, (_, i) => ({ ...stats(), time: data.start + data.step * i, parts: new Map<string, number>() }));
   const summary = { ...stats(), cost: 0, priced: 0, saved: 0, routerErrors:0 };
   const totals = new Map<string, number>();
+  let dropped = 0;
   for (const row of data.rows) {
+    if (!Number.isInteger(row.bucket) || row.bucket < 0 || row.bucket >= buckets.length) {
+      dropped++;
+      continue;
+    }
     if (filter && filter.id !== row[filter.side]) continue;
     if (!row.final && filter?.side !== "providerId") continue;
     const bucket = buckets[row.bucket]!;
@@ -90,6 +95,7 @@ export function chart(data: TrafficData, filter: Filter, split: Split) {
       totals.set(id, (totals.get(id) ?? 0) + row.count);
     }
   }
+  if (dropped && import.meta.env?.DEV) console.warn(`Dropped ${dropped} traffic row(s) with invalid bucket indexes`);
   const groups = [...totals.keys()].sort((a,b) => totals.get(b)! - totals.get(a)!).slice(0,4);
   const bars = buckets.map(bucket => {
     const parts = split === "status" ? [bucket.count - bucket.errors, bucket.errors] : groups.map(id => bucket.parts.get(id) ?? 0);
