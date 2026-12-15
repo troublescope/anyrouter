@@ -21,7 +21,21 @@
   let trace = $state<string | null>(null);
   let model = $state("");
   let refresh = $state(0);
-  const summary = $derived(data && chart(data,filter,"status").summary);
+  let failure = $state("");
+  let recoverLog: (() => void) | undefined;
+  $effect(() => {
+    if (data && recoverLog) { recoverLog(); recoverLog = undefined; }
+  });
+  const summary = $derived.by(() => {
+    try { return data && chart(data,filter,"status").summary; }
+    catch { return undefined; }
+  });
+  const retry = () => refresh++;
+  const tiles = $derived({
+    loading: !data && !failure,
+    state: failure || (data && !summary) ? "failed" as const : summary?.count ? "ready" as const : "empty" as const,
+    error:failure, onRetry:retry,
+  });
   const period = $derived(m.traffic_period({range}));
   const labels = $derived(new Map(config.accounts.map(a => [a.id,a.label])).set(unavailable,m.traffic_unavailable()).set(rejected,m.traffic_rejected()));
   const logs = $derived(data?.logs.filter(entry => matches(entry,filter) && (!errors || entry.httpStatus >= 400) &&
@@ -30,22 +44,22 @@
 
 <PageBar title={m.dashboard_title()} monitor {...header} onRefresh={() => { refresh++; header.onRefresh(); }}>
   {#snippet actions()}
-    <RangeSwitch {range} change={value => { range = value; data = undefined; filter = null; trace = null; }}/>
+    <RangeSwitch {range} change={value => { range = value; data = undefined; failure = ""; filter = null; trace = null; }}/>
   {/snippet}
 </PageBar>
 <div class="dashboard-stack">
   {#if !config.accounts.length}<StepChecklist {onNavigate}/>{/if}
   <section class="stats-grid" aria-label={m.dashboard_aria_telemetry()}>
-    <StatTile label={m.dashboard_requests()} value={summary?.count} caption={period}/>
-    <StatTile label={m.dashboard_avg_latency()} value={summary?.count ? formatLatency(summary.latency/summary.count) : null} caption={period}/>
-    <StatTile label={m.dashboard_errors()} value={summary?.count ? formatRate(100*summary.errors/summary.count)+"%" : null} caption={`${m.dashboard_failed_count({count:summary?.errors ?? 0})} · Router ${summary?.routerErrors ?? 0}`}/>
-    <StatTile label={m.dashboard_est_spend()} value={summary?.priced ? formatUsd(summary.cost) : null} caption={m.traffic_priced({count:formatNumber(summary?.priced ?? 0)})}/>
+    <StatTile {...tiles} label={m.dashboard_requests()} value={summary?.count} caption={period}/>
+    <StatTile {...tiles} label={m.dashboard_avg_latency()} value={summary?.count ? formatLatency(summary.latency/summary.count) : null} caption={period}/>
+    <StatTile {...tiles} label={m.dashboard_errors()} value={summary?.count ? formatRate(100*summary.errors/summary.count)+"%" : null} caption={`${m.dashboard_failed_count({count:summary?.errors ?? 0})} · Router ${summary?.routerErrors ?? 0}`}/>
+    <StatTile {...tiles} label={m.dashboard_est_spend()} value={summary?.priced ? formatUsd(summary.cost) : null} caption={m.traffic_priced({count:formatNumber(summary?.priced ?? 0)})}/>
   </section>
   <div class="scope">{summary?.saved ? `${period} · ${m.dashboard_tokens_saved()} ${formatNumber(summary.saved)}` : period}
     {#if filter}<button class="button quiet" onclick={() => filter = null}>{(filter.side === "providerId" ? labels.get(filter.id) : config.keys.find(k => k.id === filter?.id)?.label) || filter.id || m.traffic_unknown()} ×</button>{/if}
   </div>
   {#key range}
-    <Traffic {config} {range} {refresh} bind:data bind:filter live={header.liveEnabled} onAgents={() => onNavigate("setup")} onManage={() => onNavigate("accounts")} />
+    <Traffic {config} {range} {refresh} bind:failure bind:data bind:filter live={header.liveEnabled} onAgents={() => onNavigate("setup")} onManage={() => onNavigate("accounts")} />
   {/key}
   <section class="panel-card" aria-label={m.dashboard_aria_log()}>
     <div class="panel-header">
@@ -54,6 +68,10 @@
       </div>
       <FilterBar bind:model bind:errors/>
     </div>
+    <svelte:boundary onerror={(_,resetLog) => { recoverLog = resetLog; }}>
+    {#snippet failed()}<p role="alert">{m.dashboard_tile_error()} <button onclick={retry}>{m.common_retry()}</button></p>{/snippet}
+    {#if failure}<p role="alert">{failure} <button onclick={retry}>{m.common_retry()}</button></p>
+    {:else if !data}<p role="status">{m.traffic_wait()}</p>{/if}
     {#each logs as entry (entry.requestId)}
       <button class="trace" aria-label={m.trace_label({model:entry.requestedModel})} aria-expanded={trace === entry.requestId}
         onclick={() => trace = trace === entry.requestId ? null : entry.requestId}>
@@ -82,8 +100,9 @@
         </div>
       {/if}
     {:else}
-      {#if data}<EmptyState text={data.logs.length ? m.overview_empty_log_filtered() : m.dashboard_empty_log({path:"/v1/chat/completions"})}/>{/if}
+      {#if data && !failure}<EmptyState text={data.logs.length ? m.overview_empty_log_filtered() : m.dashboard_empty_log({path:"/v1/chat/completions"})}/>{/if}
     {/each}
+    </svelte:boundary>
   </section>
 </div>
 <style>

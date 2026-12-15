@@ -9,7 +9,8 @@
   import * as m from "./paraglide/messages.js";
   import RangeSwitch from "./RangeSwitch.svelte";
 
-  let { config, filter = $bindable(null), live = true, onAgents, onManage, refresh = 0, range = "1h", data = $bindable() }: {
+  let { config, filter = $bindable(null), live = true, onAgents, onManage, refresh = 0, range = "1h", data = $bindable(), failure = $bindable("") }: {
+    failure?: string;
     onManage?: () => void; refresh?: number; range?: TrafficRange; data?: TrafficData;
     config: AdminConfig; filter?: Filter; live?: boolean; onAgents: () => void;
   } = $props();
@@ -17,9 +18,12 @@
   let reset = $state<(() => void) | undefined>();
   let active = $state(false);
   let reduced = $state(false);
-  let failed = $state(false);
+  let hidden = $state(document.hidden);
+  let failures = $state(0);
+  const delay = $derived([5,10,30,60][Math.min(3,Math.max(0,failures-1))]!);
   let retry = $state(0);
   let waiting = $state(false);
+  let recoverChart: (() => void) | undefined;
   let split = $state<Split>("status");
   let selected = $state<number>();
   let dots = $state.raw<ReturnType<typeof newDots>>([]);
@@ -35,7 +39,7 @@
   onMount(() => {
     const media = matchMedia("(prefers-reduced-motion: reduce)");
     let visible = false;
-    const sync = () => { active = visible && !document.hidden; reduced = media.matches; };
+    const sync = () => { hidden = document.hidden; active = visible && !hidden; reduced = media.matches; };
     const observer = new IntersectionObserver(entries => { visible = !!entries.at(-1)?.isIntersecting; sync(); });
     observer.observe(card);
     document.addEventListener("visibilitychange", sync);
@@ -50,36 +54,51 @@
   // snapshot even when the diagram is below the fold.
   $effect(() => {
     if (!active || !live || waiting) return;
-    const timer = setTimeout(() => retry++, 5000);
+    const timer = setTimeout(() => retry++, delay*1000);
     return () => clearTimeout(timer);
   });
   $effect(() => {
     void refresh;
     const current = range;
-    if (previous !== current) { cursor = undefined; seen.clear(); dots = []; }
+    if (previous !== current) { cursor = undefined; seen.clear(); dots = []; previous = undefined; }
     void retry;
+    if (hidden) { waiting = false; return; }
     const controller = new AbortController();
     waiting = true;
+    const timeout = setTimeout(() => {
+      controller.abort();
+      failure = m.traffic_error();
+      failures++;
+      waiting = false;
+    },10000);
     async function update() {
       try {
         const next = await loadTraffic(current, controller.signal, cursor);
         if (controller.signal.aborted) return;
+        if (!Array.isArray(next.rows) || !Array.isArray(next.logs) || !Array.isArray(next.events)) throw new Error(m.traffic_error());
+        const batch = newDots(next.events, seen,next.logs);
         data = next;
         if (filter && !next.rows.some(row => filter && row[filter.side] === filter.id)) filter = null;
-        failed = false;
-        const batch = newDots(next.events, seen,next.logs);
+        failure = "";
+        failures = 0;
         dots = previous === current && live && active ? batch : [];
         previous = current;
         cursor = next.cursor;
+        recoverChart?.();
+        recoverChart = undefined;
         // Cover overlapping snapshots and retries without retaining the entire session.
         while (seen.size>2000) seen.delete(seen.values().next().value!);
-      } catch {
-        if (!controller.signal.aborted) failed = true;
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          failure = error instanceof Error ? m.dashboard_failed_traffic({reason:error.message}) : m.traffic_error();
+          failures++;
+        }
       }
+      clearTimeout(timeout);
       if (!controller.signal.aborted) waiting = false;
     }
     void update();
-    return () => controller.abort();
+    return () => { clearTimeout(timeout); controller.abort(); };
   });
 
   const plot = $derived(data && chart(data, filter, split));
@@ -98,13 +117,16 @@
   <header><h2>{m.traffic_title()}</h2>
     {#if reset}<button class="reset" title={m.traffic_reset()} aria-label={m.traffic_reset()} onclick={reset}>↺</button>{/if}
     {#if onManage}<button class="manage" onclick={onManage}>{m.traffic_manage()} →</button>
-    {:else}<RangeSwitch {range} change={value => { range = value; data = undefined; failed = false; filter = null; selected = undefined; }}/>{/if}
+    {:else}<RangeSwitch {range} change={value => { range = value; data = undefined; failure = ""; failures = 0; filter = null; selected = undefined; }}/>{/if}
   </header>
-  {#if failed}
-    <p role="alert">{m.traffic_error()} <button onclick={() => { failed = false; retry++; }}>{m.common_retry()}</button></p>
+  {#if failure}
+    <p role="alert">{failure} <button onclick={() => retry++}>{m.common_retry()}</button></p>
+    <p role="status">{!live || !active ? m.common_paused() : waiting ? m.traffic_wait() : m.dashboard_live_paused({seconds:delay})}</p>
   {/if}
+  <svelte:boundary onerror={(_,resetChart) => { recoverChart = resetChart; }}>
+  {#snippet failed()}<p role="alert">{m.dashboard_tile_error()} <button onclick={() => retry++}>{m.common_retry()}</button></p>{/snippet}
   {#if !data || !plot}
-    {#if !failed}
+    {#if !failure}
     <p role="status">{m.traffic_wait()}</p>
     {/if}
   {:else if !data.rows.length && !streamTrails(data).length}
@@ -149,6 +171,7 @@
     </div>
     <div class="axis">{#each [0,.5,1] as fraction}<span>{stamp(data.start+fraction*data.step*data.size)}</span>{/each}</div>
   {/if}
+  </svelte:boundary>
 </section>
 
 <style>

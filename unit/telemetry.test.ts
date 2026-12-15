@@ -88,3 +88,13 @@ it("renders sanitized production traffic contract fixtures for every range", () 
     expect(JSON.stringify(fixture)).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|Bearer |sk-[A-Za-z0-9]/i);
   }
 });
+
+it("handles empty traffic and a large, valid terminal-row payload", () => {
+  const empty = { start: 0, step: 120, size: 30, rows: [], logs: [], events: [] };
+  expect(chart(empty, null, "status").summary.count).toBe(0);
+  const rows = Array.from({ length: 10_000 }, (_, i) => ({
+    bucket: i % 168, keyId: "fixture-key", providerId: i % 2 ? "@router" : "fixture-provider", final: 1,
+    count: 1, errors: i % 2, latency: 10, providerLatency: 10, cost: 0, priced: 0, saved: 0,
+  }));
+  expect(chart({ ...empty, size: 168, rows }, null, "status").summary.count).toBe(10_000);
+});

@@ -41,6 +41,54 @@ function mount(reduced = false, initiallyVisible = true) {
   return { ...render(Traffic, { config: populated, onAgents }), disconnect, onAgents, hide: () => visible(false), show:()=>visible(true) };
 }
 
+it('aborts a stalled fetch at 10 seconds, backs off without overlap and resumes at 5 seconds',async()=>{
+  vi.useFakeTimers();
+  let stale!: (response:Response)=>void;
+  const api = vi.fn().mockImplementationOnce(()=>new Promise<Response>(resolve=>stale=resolve))
+    .mockImplementation(async()=>new Response(null,{status:503}));
+  vi.stubGlobal('fetch',api);
+  mount();
+  await vi.advanceTimersByTimeAsync(9999);
+  expect(api).toHaveBeenCalledTimes(1);
+  const signal = api.mock.calls[0]![1].signal;
+  expect(signal.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(signal.aborted).toBe(true);
+  stale(Response.json(traffic));
+  for (const seconds of [5,10,30,60,60]) {
+    const calls = api.mock.calls.length;
+    expect(screen.getByText(`Live paused, retrying in ${seconds}s`)).toBeTruthy();
+    await vi.advanceTimersByTimeAsync(seconds*1000-1);
+    expect(api).toHaveBeenCalledTimes(calls);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(api).toHaveBeenCalledTimes(calls+1);
+  }
+  api.mockImplementation(async()=>Response.json(traffic));
+  await fireEvent.click(screen.getByText('Retry'));
+  await vi.advanceTimersByTimeAsync(5001);
+  expect(api).toHaveBeenCalledTimes(8);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('cancels an in-flight poll when the tab becomes hidden and resumes from its cursor',async()=>{
+  vi.useFakeTimers();
+  const api = vi.fn().mockResolvedValueOnce(Response.json({...traffic,cursor:42})).mockImplementation(()=>new Promise(()=>{}));
+  vi.stubGlobal('fetch',api);
+  const {unmount}=mount();
+  await vi.advanceTimersByTimeAsync(5010);
+  const hidden=vi.spyOn(document,'hidden','get').mockReturnValue(true);
+  document.dispatchEvent(new Event('visibilitychange'));
+  await vi.advanceTimersByTimeAsync(70000);
+  hidden.mockRestore();
+  expect(api.mock.calls[1]![1].signal.aborted).toBe(true);
+  expect(api).toHaveBeenCalledTimes(2);
+  document.dispatchEvent(new Event('visibilitychange'));
+  await vi.advanceTimersByTimeAsync(1);
+  expect(api.mock.calls[2]![1].headers['X-Traffic-Cursor']).toBe('42');
+  unmount();
+  expect(api.mock.calls[2]![1].signal.aborted).toBe(true);
+});
+
 it("loads Overview and range changes offscreen without polling", async () => {
   vi.useFakeTimers();
   const api = vi.fn(async () => Response.json(traffic));

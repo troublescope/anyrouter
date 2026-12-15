@@ -1,8 +1,9 @@
 <script lang="ts">
   import { formatNumber } from "./locale";
   import * as m from "./paraglide/messages.js";
-  let { label, value, caption = "", samples = [], loading = false }: {
+  let { label, value, caption = "", samples = [], loading = false, state = "ready", error = "", onRetry = () => {} }: {
     label: string; value?: number | string | null; caption?: string; samples?: number[]; loading?: boolean;
+    state?: "ready" | "empty" | "failed"; error?: string; onRetry?: () => void;
   } = $props();
   let display = $derived(typeof value === "number" ? formatNumber(value) : value ?? "—");
   let min = $derived(Math.min(...samples));
@@ -10,7 +11,9 @@
 </script>
 <section class="stat-card" aria-label={label} aria-busy={loading}>
   <span class="stat-label">{label}</span>
-  {#if loading}<span class="skeleton"></span>{:else}
+  {#if loading}<span class="skeleton"></span>{:else if state === "failed"}<span role="alert">{error || m.dashboard_tile_error()} <button class="button quiet" onclick={onRetry}>{m.common_retry()}</button></span>
+  {:else if state === "empty"}<span class="stat-sub">{m.dashboard_no_traffic_range()}</span>
+  {:else}
     <strong class="stat-value" class:compact={display.length > 9} title={display}>{display}</strong>
     <span class="stat-sub" title={caption}>{value == null ? m.no_data() : caption}</span>
     {#if samples.length > 1}

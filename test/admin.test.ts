@@ -59,6 +59,24 @@ async function config() {
 }
 
 describe("admin dashboard", () => {
+  it.each(["1h", "24h", "7d"] as const)("serves valid traffic contracts for legacy-null, empty and populated rows (%s)", async range => {
+    const empty = await (await exports.default.fetch(`${origin}/admin/api/traffic?range=${range}`, {
+      headers: { Authorization: validAuth, "X-Traffic-Cursor": "0" },
+    })).json<import("../src/admin/contracts").TrafficData>();
+    expect(empty.rows).toEqual([]);
+    await env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,provider,http_status,streamed,latency_ms,attempts,created_at)
+      VALUES('legacy-null','test','openai',200,0,12,NULL,unixepoch()-10),
+      ('terminal-null','test',NULL,503,0,10,'[]',unixepoch()-15)`).run();
+    const response = await exports.default.fetch(`${origin}/admin/api/traffic?range=${range}`, {
+      headers: { Authorization: validAuth, "X-Traffic-Cursor": "0" },
+    });
+    expect(response.status).toBe(200);
+    const data = await response.json<import("../src/admin/contracts").TrafficData>();
+    expect(data.rows.length).toBeGreaterThan(0);
+    expect(data.rows.every(row => Number.isInteger(row.bucket) && row.bucket >= 0 && row.bucket < data.size)).toBe(true);
+    expect(data.logs.some(row => row.requestId === "legacy-null" && row.reason == null && row.intendedTarget == null)).toBe(true);
+  });
+
   it('keeps a cancelled stream in request totals without charging its latency to the provider', async () => {
     await env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,http_status,error_code,streamed,latency_ms,attempts)
       VALUES('cancel','test',499,'client_disconnected',1,6000,?)`).bind(JSON.stringify([{ accountId:'x',status:499,latencyMs:5900 }])).run();

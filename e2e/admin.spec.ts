@@ -426,6 +426,36 @@ test.describe("mobile workflows", () => {
     await expect(page.locator(".trace")).toHaveCount(3);
     expect(await card.locator(".left .count").evaluateAll(nodes => nodes.reduce((n,node) => n+Number(node.textContent),0))).toBe(all+7);
   });
+  test('isolates a broken chart, keeps logs visible and recovers on retry',async({page})=>{
+    let broken = true;
+    await page.route('**/traffic?range=24h',route=>route.fulfill({json:broken ? {...traffic,streams:{}} : traffic}));
+    await page.getByText('24h',{exact:true}).click();
+    await expect(page.locator('.traffic')).toContainText('This card couldn’t render.');
+    await expect(page.locator('.trace').first()).toBeVisible();
+    await expect(page.locator('.stat-value').first()).toBeVisible();
+    broken = false;
+    await page.locator('.traffic').getByRole('button',{name:'Retry'}).click();
+    await expect(page.locator('.wires')).toBeVisible();
+  });
+  test('renders Indonesian labels and interpolated errors from the production catalog',async({page})=>{
+    await page.route('**/admin/api/traffic*',route=>route.fulfill({status:503,json:{error:{message:'Offline'}}}));
+    await page.locator('.rail-menu-btn').click();
+    await page.getByRole('button',{name:'ID',exact:true}).click();
+    await expect(page.locator('main h1').first()).toHaveText('Ringkasan');
+    await expect(page.getByText('Lalu lintas gagal dimuat: Offline').first()).toBeVisible();
+  });
+  test("shows traffic failures instead of empty totals and retries", async ({ page }) => {
+    let calls = 0;
+    await page.route("**/admin/api/traffic*", route => {
+      calls++;
+      return route.fulfill({ status: 503, json: { error: { message: "Database temporarily unavailable" } } });
+    });
+    await page.goto("/admin/");
+    await expect(page.getByText("Couldn’t load traffic: Database temporarily unavailable").first()).toBeVisible();
+    await expect(page.getByText("No data yet")).toHaveCount(0);
+    await page.getByRole("button", { name: "Retry" }).first().click();
+    await expect.poll(() => calls).toBeGreaterThan(1);
+  });
   test("keeps traffic on Overview and checks edit and confirmation dialogs", async ({ page }) => {
     await expect(page.locator(".traffic")).toBeVisible();
     for (const [name, action] of [["Routes", "Create route"], ["Providers", "Add provider"], ["Router keys", "Create key"], ["Router keys", "Revoke"], ["WebFetch", "Remove Search"]]) {

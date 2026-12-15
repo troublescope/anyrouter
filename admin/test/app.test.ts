@@ -34,6 +34,23 @@ it.each([empty, populated])("navigates every workspace and updates page titles",
   }
 });
 
+it("keeps Overview cards visible on traffic failures and offers retry", async () => {
+  let trafficCalls = 0;
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url.includes("/traffic?")) {
+      trafficCalls++;
+      return Response.json({ error: { message: "Database temporarily unavailable" } }, { status: 503 });
+    }
+    return Response.json(populated);
+  });
+  render(App);
+  await screen.findAllByText(/Couldn’t load traffic: Database temporarily unavailable/);
+  expect(screen.getAllByRole("button", { name: "Retry" }).length).toBeGreaterThan(0);
+  expect(screen.getByLabelText("Requests").textContent).not.toContain("No data yet");
+  await fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
+  await vi.waitFor(() => expect(trafficCalls).toBeGreaterThanOrEqual(2));
+});
+
 it('requires confirmation before clearing only the credential hold', async()=>{
   const api=await openPage('Providers',{...populated,accounts:[{...populated.accounts[0]!,needsReauth:true,cooldownStatus:403,cooldownUntilMs:Date.now()+60000}]});
   expect(screen.getByText(/Credentials rejected · HTTP 403 · \d+s/)).toBeTruthy();
@@ -170,7 +187,7 @@ it.each([empty, populated])("loads config and shows the corresponding overview",
   render(App);
   expect(document.querySelector('[aria-busy=true]')).toBeTruthy();
   await screen.findByText("Manage providers", { exact: false });
-  expect(document.querySelector('[aria-busy=true]')).toBeNull();
+  await vi.waitFor(() => expect(document.querySelector('[aria-busy=true]')).toBeNull());
 });
 
 it("pauses polling when hidden and cleans up", async () => {
