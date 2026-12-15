@@ -103,5 +103,5 @@ export function classifyOffering(
   enriched.tier = classifyTier(upstreamId, provider, enriched);
   if (settings.onlyFree && enriched.tier !== "free") return null;
   if (provider === 'antigravity') return { ...enriched, reasoningEfforts: [] };
-  return withEffortHints(upstreamId, enriched);
+  return withEffortHints(upstreamId, enriched, provider);
 }

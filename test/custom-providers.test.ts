@@ -215,6 +215,26 @@ it.each([[400, "/v1/chat/completions is disabled upstream and /v1/responses (Res
   expect(health.accounts).toEqual([]);
 });
 
+it("forwards low reasoning effort through native Responses to a ja-prefixed Jarvis model", async () => {
+  await add({ provider: "jarvis", label: "Jarvis AI", apiKey, prefix: "ja" });
+  upstream.mockImplementationOnce(async () => sse(
+      frame("response.created", { response: { id: "resp_jarvis_low" } }) +
+      frame("response.output_text.delta", { delta: "ok" }) +
+      frame("response.completed", { response: { usage: { input_tokens: 3, output_tokens: 2 } } })));
+
+  const response = await gateway("/responses", {
+    model: "ja/gpt-6.3-astra",
+    input: [{ role: "user", content: "Hi" }],
+    reasoning: { effort: "low" },
+    stream: true,
+  });
+  expect(call(0).body).toMatchObject({ model: "gpt-6.3-astra", reasoning: { effort: "low" }, stream: true });
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  expect(body).toContain("event: response.completed");
+  expect(call(0).url).toBe("https://jarvisai.to/v1/responses");
+});
+
 it("detects a disabled endpoint during an admin probe and exposes the preference", async () => {
   const id = await add(openaiConfig);
   upstream.mockImplementationOnce(async () => new Response("Use the Responses API", { status: 404 }))

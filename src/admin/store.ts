@@ -67,11 +67,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0) AS promptTokens,
       COALESCE(SUM(COALESCE(cost_usd_micros, 0)), 0) AS totalCostUsdMicros,
       COUNT(cost_usd_micros) AS pricedRequests,
-      COALESCE(SUM(CASE WHEN COALESCE(cached_tokens, 0) > 0 THEN ROUND(
-        cached_tokens
-        * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%claude%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%haiku%' THEN 0.90 ELSE 0.75 END)
-        * (CASE WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%:free' THEN 0 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%opus%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4.5%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o1%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%o3%' THEN 15 WHEN LOWER(COALESCE(upstream_model, requested_model)) LIKE '%sonnet%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%gpt-4o%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%pro%' OR LOWER(COALESCE(upstream_model, requested_model)) LIKE '%5.4%' THEN 3 ELSE 0.15 END)
-      ) ELSE 0 END), 0) AS cacheSavingsUsdMicros
+      NULL AS cacheSavingsUsdMicros
       FROM (SELECT http_status, latency_ms, prompt_tokens, completion_tokens, cached_tokens,
         cost_usd_micros, upstream_model, requested_model FROM usage_logs ORDER BY created_at DESC LIMIT 10000)`).first<Omit<UsageSummary, "successRequests" | "savedTokensTotal" | "savedTokensToday"> & { successRequests: number | null }>()),
     env.DB.prepare(`${logQuery} ORDER BY created_at DESC, rowid DESC LIMIT 15`).all<LogRow>(),
