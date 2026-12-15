@@ -28,13 +28,20 @@
     | { type: "add" }
     | { type: "edit"; account: ProviderAccount }
     | { type: "models"; account: ProviderAccount }
-    | { type: "delete"; account: ProviderAccount };
+    | { type: "delete" | "retry"; account: ProviderAccount };
 
   let panel = $state<Panel | null>(null);
   let testingId = $state<string | null>(null);
   let testingAll = $state(false);
   let busy = $state(false);
   let deleteError = $state("");
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!config.accounts.some(a => a.cooldownUntilMs && a.cooldownUntilMs > Date.now())) return;
+    now = Date.now();
+    const timer = setInterval(() => now = Date.now(),1000);
+    return () => clearInterval(timer);
+  });
 
   const credentialLabel: Record<ProviderAccount["credentialSource"], string> = $derived({
     encrypted: m.providers_credential_encrypted(),
@@ -80,14 +87,15 @@
     await onReload(m.providers_cooldown_cleared());
   }
 
-  async function confirmDelete(account: ProviderAccount) {
+  async function confirmAction(account: ProviderAccount, retry:boolean) {
     if (busy) return;
     busy = true;
     deleteError = "";
     try {
-      await remove("accounts", account.id);
+      if (retry) await resetAccountCooldown(account.id,true);
+      else await remove("accounts", account.id);
       panel = null;
-      await onReload(m.providers_deleted_label({ label: account.label }));
+      await onReload(retry ? m.providers_cooldown_cleared() : m.providers_deleted_label({ label: account.label }));
     } catch (err) {
       deleteError = err instanceof Error ? err.message : m.providers_delete_failed();
     } finally {
@@ -116,13 +124,15 @@
 </PageBar>
 
 <section class="workspace-section">
+  <p>{m.providers_policy(config.breaker ?? {percent:50,window:10,minimum:5})}</p>
 
   {#if config.accounts.length > 0}
     <ul class="rows">
       {#each config.accounts as account (account.id)}
         {@const status = getProviderHealth(account, testResults[account.id], config.recentLogs)}
         {@const probe = testResults[account.id]}
-        {@const isCooling = Boolean(account.cooldownUntilMs && account.cooldownUntilMs > Date.now())}
+        {@const remaining = Math.ceil(((account.cooldownUntilMs ?? 0)-now)/1000)}
+        {@const isCooling = remaining>0}
         <li class="row">
           <div class="row-content">
             <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><StatusDot {...status}/>{account.label} {#if account.custom?.upstreamApiType === "responses"}<span class="badge">Responses</span>{/if}</h3>
@@ -142,6 +152,7 @@
                 {probe.ok ? (account.custom ? m.providers_probe_connected() : m.providers_probe_models({ count: probe.modelCount })) : m.providers_test_failed()}
               {/if}
             </p>
+            {#if isCooling}<p>{account.needsReauth ? m.providers_rejected() : m.status_cooldown()} · HTTP {account.cooldownStatus} · {remaining}s</p>{/if}
             {#if probe?.error}
               <details><summary>{(/responses api|\/v1\/responses/i).test(probe.error) ? m.endpoint_disabled() : m.providers_probe_error({ error: String(probe.status) })}</summary>{probe.error}</details>
             {/if}
@@ -152,7 +163,7 @@
               </details>
             {/if}
           </div>
-          <div><StatusBadge {...status} cooling={isCooling}/></div>
+          <div>{#if status.health==='degraded'}<span class="badge warn">{status.label}</span>{:else}<StatusBadge {...status} cooling={isCooling}/>{/if}</div>
           <div class="row-actions">
             <button type="button" class="button" disabled={testingId === account.id} onclick={() => void runTest(account.id)}>
               {testingId === account.id ? m.providers_testing() : m.providers_test_connection()}
@@ -162,7 +173,9 @@
                 {m.providers_models_button()}
               </button>
             {/if}
-            {#if isCooling}
+            {#if isCooling && account.needsReauth}
+              <button class="button" onclick={() => { deleteError=''; panel={type:'retry',account}; }}>{m.providers_retry_now()}</button>
+            {:else if isCooling}
               <button type="button" class="button" onclick={() => void clearCooldown(account.id)}>
                 {m.providers_reset()}
               </button>
@@ -201,19 +214,20 @@
     onClose={() => { panel = null; }}
     onSaved={(msg) => { panel = null; void onReload(msg); }}
   />
-{:else if panel?.type === "delete"}
+{:else if panel}
   {@const target = panel.account}
+  {@const retry = panel.type==='retry'}
   <Modal
-    title={m.providers_delete_title()}
-    description={m.providers_delete_description({ label: target.label })}
+    title={retry ? m.providers_retry_now() : m.providers_delete_title()}
+    description={retry ? m.providers_retry_confirm({label:target.label}) : m.providers_delete_description({ label: target.label })}
     {busy}
     error={deleteError}
     onClose={() => { panel = null; }}
   >
     <div class="form-actions">
       <button type="button" class="button quiet" disabled={busy} onclick={() => { panel = null; }}>{m.common_cancel()}</button>
-      <button type="button" class="button danger" disabled={busy} onclick={() => void confirmDelete(target)}>
-        {busy ? m.common_deleting() : m.common_delete()}
+      <button type="button" class="button danger" disabled={busy} onclick={() => void confirmAction(target,retry)}>
+        {retry ? m.providers_retry_now() : busy ? m.common_deleting() : m.common_delete()}
       </button>
     </div>
   </Modal>

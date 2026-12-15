@@ -14,6 +14,7 @@ async function openPage(name: string, data = populated) {
   render(App);
   await screen.findByText("Manage providers", { exact: false });
   await fireEvent.click(within(screen.getByRole("navigation")).getByRole("button", { name }));
+  await screen.findByRole('heading',{level:1,name});
   return api;
 }
 
@@ -22,9 +23,21 @@ it.each([empty, populated])("navigates every workspace and updates page titles",
   const nav = within(screen.getByRole("navigation"));
   for (const name of ["Agents", "Providers", "Models", "Routes", "Router keys", "WebFetch", "Token Saver", "Overview"]) {
     await fireEvent.click(nav.getByRole("button", { name }));
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(name);
+    expect((await screen.findByRole("heading", { level: 1, name })).textContent).toBe(name);
     expect(document.title).toContain(name);
   }
+});
+
+it('requires confirmation before clearing only the credential hold', async()=>{
+  const api=await openPage('Providers',{...populated,accounts:[{...populated.accounts[0]!,needsReauth:true,cooldownStatus:403,cooldownUntilMs:Date.now()+60000}]});
+  expect(screen.getByText(/Credentials rejected · HTTP 403 · \d+s/)).toBeTruthy();
+  const retry=screen.getByRole('button',{name:'Retry now'});
+  await fireEvent.click(retry);
+  await fireEvent.click(within(screen.getByRole('dialog')).getByText('Cancel'));
+  expect(api.mock.calls.some(([url])=>url.includes('reset-cooldown'))).toBe(false);
+  await fireEvent.click(retry);
+  await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'Retry now'}));
+  expect(api.mock.calls.some(([url])=>url.endsWith('/North/reset-cooldown?scope=credentials'))).toBe(true);
 });
 
 it("suspends background polling while editing settings", async () => {

@@ -1,9 +1,12 @@
-import { ROUTING_OBJECT, type ReauthState, type RoutingAttempt, type RoutingKey, type TargetHealth } from "./account-cooldown";
+import { ROUTING_OBJECT, STREAM_OBJECT, type HealthUpdate, type ReauthState, type RoutingAttempt, type RoutingKey, type TargetHealth } from "./account-cooldown";
+import type { TrafficStream } from './admin/contracts';
 
 const SNAPSHOT_TTL_MS = 5_000;
 const MAX_CACHE_ENTRIES = 512;
 type Cached<T> = { value: T | null; at: number };
-type Cache = { targets: Map<string, Cached<TargetHealth>>; accounts: Map<string, Cached<ReauthState>> };
+type Cache = { targets: Map<string, Cached<TargetHealth>>; accounts: Map<string, Cached<ReauthState>>; pending?: HealthUpdate[] };
+const hints = new WeakMap<Env['ACCOUNT_COOLDOWN'],Map<string,TrafficStream|null>>();
+const batchWindow = () => new Promise<void>(resolve=>setTimeout(resolve,25));
 const caches = new WeakMap<Env["ACCOUNT_COOLDOWN"], Cache>();
 
 export function routingKeyId(key: RoutingKey): string {
@@ -32,7 +35,33 @@ export function routingHealth(env: Env, waitUntil?: (promise: Promise<unknown>) 
   const stub = () => namespace.getByName(ROUTING_OBJECT);
   const warn = (message: string) => console.warn(JSON.stringify({ message }));
 
+  async function flush(batch:HealthUpdate[]) {
+    if (cache.pending === batch) delete cache.pending;
+    const at = Date.now();
+    const changes = await stub().recordBatch(batch);
+    changes.forEach((change,i)=>{
+      const {key} = batch[i]!;
+      if (change.target !== undefined) save(cache.targets, routingKeyId(key), change.target, at);
+      if (change.account !== undefined) save(cache.accounts, key[0], change.account, at);
+    });
+  }
+
   return {
+    // Coalesce start/end pairs for short streams. Only plain data crosses requests.
+    track(id:string, stream:TrafficStream|null) {
+      const pending = hints.get(namespace);
+      if (pending && pending.size < 64) {
+        if (!stream && pending.has(id)) pending.delete(id);
+        else pending.set(id,stream);
+        return;
+      }
+      const changes = new Map([[id,stream]]);
+      hints.set(namespace,changes);
+      waitUntil?.(batchWindow().then(async()=>{
+        if (hints.get(namespace) === changes) hints.delete(namespace);
+        if (changes.size) await namespace.getByName(STREAM_OBJECT).updateStreams([...changes]);
+      }).catch(()=>warn('traffic_hint_failed')));
+    },
     async snapshot(keys: RoutingKey[], roundRobinCombo?: string) {
       const at = Date.now();
       const ids = keys.map(routingKeyId);
@@ -92,12 +121,19 @@ export function routingHealth(env: Env, waitUntil?: (promise: Promise<unknown>) 
       }
     },
     report(key: RoutingKey, attempt: RoutingAttempt) {
-      const at = Date.now();
-      const task = (async () => {
-        const change = await stub().recordOutcome(key, attempt);
-        if (change.target !== undefined) save(cache.targets, routingKeyId(key), change.target, at);
-        if (change.account !== undefined) save(cache.accounts, key[0], change.account, at);
-      })().catch(() => warn("routing_outcome_write_failed"));
+      // Flush prior successes before a failure so the account window stays ordered.
+      // Never delay probes, initial latency samples, or breaker transitions.
+      const state = cache.targets.get(routingKeyId(key))?.value;
+      const delayed = waitUntil && !attempt.probeId && attempt.outcome.kind === 'success' && state?.state === 'closed' && !state.consecutive_failures;
+      const batch = cache.pending ?? [];
+      batch.push({key,attempt});
+      if (delayed && batch.length < 32) {
+        if (cache.pending) return;
+        cache.pending = batch;
+        waitUntil(batchWindow().then(()=>cache.pending === batch ? flush(batch) : undefined).catch(()=>warn('routing_outcome_write_failed')));
+        return;
+      }
+      const task = flush(batch).catch(() => warn("routing_outcome_write_failed"));
       if (waitUntil) waitUntil(task);
       else void task;
     },

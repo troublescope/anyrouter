@@ -18,21 +18,14 @@
   import type { AdminConfig } from "../../src/admin/contracts";
   import { loadConfig, ApiError, type AccountTestResult } from "./api";
   import { clearAdminCache, hydrateConfigFromCache, readAdminCache, writeAdminCache } from "./cache";
-  import AgentSetupPage from "./AgentSetupPage.svelte";
   import CommandPalette, { type PageId } from "./CommandPalette.svelte";
-  import CombosPage from "./CombosPage.svelte";
   import Dashboard from "./Dashboard.svelte";
   import Drawer from "./Drawer.svelte";
   import ConfirmDialog from "./ConfirmDialog.svelte";
   import OverflowMenu from "./OverflowMenu.svelte";
   import { getProviderHealth } from "./health";
   import Skeleton from "./Skeleton.svelte";
-  import KeysPage from "./KeysPage.svelte";
-  import TokenSaverPage from "./TokenSaverPage.svelte";
-  import ModelsPage from "./ModelsPage.svelte";
   import PageBar, { type HeaderProps } from "./PageBar.svelte";
-  import ProvidersPage from "./ProvidersPage.svelte";
-  import WebFetchPage from "./WebFetchPage.svelte";
   import { currentLocale } from "./locale";
   import * as m from "./paraglide/messages.js";
   import { setLocale } from "./paraglide/runtime.js";
@@ -321,9 +314,12 @@
         <Dashboard {config} header={headerProps}
           onNavigate={(page) => { activePage = page; }} />
       {:else if activePage === "tokensaver"}
+        {#await import('./TokenSaverPage.svelte') then {default:TokenSaverPage}}
         <TokenSaverPage {config} header={headerProps}
           onSaved={(settings) => { if (config) config.tokenSaver = settings; }} />
+        {/await}
       {:else if activePage === "accounts"}
+        {#await import('./ProvidersPage.svelte') then {default:ProvidersPage}}
         <ProvidersPage
           {config}
           {testResults}
@@ -333,7 +329,9 @@
           onTestResult={(accountId, result) => { testResults = { ...testResults, [accountId]: { ...result, checkedAt: Date.now() } }; }}
           onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }}
         />
+        {/await}
       {:else if activePage === "models"}
+        {#await import('./ModelsPage.svelte') then {default:ModelsPage}}
         <ModelsPage
           {config}
           header={headerProps}
@@ -342,19 +340,28 @@
           onCopyModel={copyModel}
           onRouteModel={(modelId) => { routeToModel = modelId; activePage = "combos"; }}
         />
+        {/await}
       {:else if activePage === "combos"}
+        {#await import('./CombosPage.svelte') then {default:CombosPage}}
         <CombosPage {config} {testResults} header={headerProps} routeModel={routeToModel} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        {/await}
       {:else if activePage === "keys"}
+        {#await import('./KeysPage.svelte') then {default:KeysPage}}
         <KeysPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        {/await}
       {:else if activePage === "webfetch"}
+        {#await import('./WebFetchPage.svelte') then {default:WebFetchPage}}
         <WebFetchPage {config} header={headerProps} onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }} />
+        {/await}
       {:else if activePage === "setup"}
+        {#await import('./AgentSetupPage.svelte') then {default:AgentSetupPage}}
         <AgentSetupPage
           {config}
           header={headerProps}
           onReload={async (msg) => { await reload(); if (msg) showNotice(msg); }}
           onNotify={showNotice}
         />
+        {/await}
       {/if}
     {/if}
   </main>

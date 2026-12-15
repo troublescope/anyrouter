@@ -70,6 +70,7 @@ export interface ListedModel {
 }
 
 function toPricePerM(raw: unknown): number | undefined {
+  if (typeof raw === 'string' && !raw.trim()) return;
   const num = typeof raw === "string" ? Number(raw) : typeof raw === "number" ? raw : NaN;
   if (!Number.isFinite(num) || num < 0) return undefined;
   // OpenRouter pricing is USD per token (e.g. "0.00000015"); convert to USD per 1M tokens.
@@ -108,6 +109,8 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
     const pricing = entry.pricing && typeof entry.pricing === "object" ? (entry.pricing as Record<string, unknown>) : undefined;
     const promptPricePerM = pricing ? toPricePerM(pricing.prompt) : undefined;
     const completionPricePerM = pricing ? toPricePerM(pricing.completion) : undefined;
+    const cacheReadPricePerM = toPricePerM(pricing?.input_cache_read);
+    const cacheWritePricePerM = toPricePerM(pricing?.input_cache_write);
     const supportedParams = Array.isArray(entry.supported_parameters) ? entry.supported_parameters : undefined;
     const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
     const supportsTools = capability(entry.supports_tools) ?? capability(capabilities?.tools) ?? supportedParams?.includes("tools");
@@ -139,6 +142,8 @@ export function parseProviderModelMeta(payload: unknown): { ids: string[]; meta:
         ...(ctx !== undefined ? { contextLength: ctx } : {}),
         ...(promptPricePerM !== undefined ? { promptPricePerM } : {}),
         ...(completionPricePerM !== undefined ? { completionPricePerM } : {}),
+        ...(cacheReadPricePerM !== undefined ? { cacheReadPricePerM } : {}),
+        ...(cacheWritePricePerM !== undefined ? { cacheWritePricePerM } : {}),
         ...(supportsTools !== undefined ? { supportsTools } : {}),
         ...(supportsVision !== undefined ? { supportsVision } : {}),
         ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),

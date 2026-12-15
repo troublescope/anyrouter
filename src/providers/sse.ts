@@ -1,6 +1,7 @@
 import type { StreamOutput } from "../api/chat-output";
+import type { StreamMetrics } from '../admin/contracts';
 import { createParser, type EventSourceMessage } from "eventsource-parser";
-import { UpstreamError } from "./types";
+import { isRecord, UpstreamError } from "./types";
 import type { EventMapper, NativeFrameInspector, UpstreamUsage } from "./types";
 
 const encoder = new TextEncoder();
@@ -14,7 +15,7 @@ export const INCOMPLETE_FRAME = `data: ${JSON.stringify({
 
 // A premature end before any output can still fall back to another provider.
 export class StreamIncompleteError extends UpstreamError {
-  constructor(readonly usage: UpstreamUsage | undefined) { super(); }
+  constructor(readonly usage: UpstreamUsage | undefined, readonly subtype = 'premature_eof') { super(); }
 }
 
 export function sseResponse(body: ReadableStream<Uint8Array> | string): Response {
@@ -24,6 +25,7 @@ export function sseResponse(body: ReadableStream<Uint8Array> | string): Response
 }
 
 interface StreamOptions {
+  metrics?: StreamMetrics;
   signal: AbortSignal;
   clientSignal: AbortSignal;
   includeUsage: boolean;
@@ -106,7 +108,11 @@ async function relay(
         first = undefined;
         waitingSince = undefined;
         if (stopped) return;
-        if (packet.data) controller.enqueue(typeof packet.data === "string" ? encoder.encode(packet.data) : packet.data);
+        if (packet.data) {
+          const bytes = typeof packet.data === 'string' ? encoder.encode(packet.data) : packet.data;
+          controller.enqueue(bytes);
+          if (options.metrics) options.metrics.bytesStreamed += bytes.byteLength;
+        }
         if (packet.done) {
           controller.close();
           await close();
@@ -152,11 +158,19 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
   let terminal = false;
   let started = false;
   let envelope: Record<string, unknown> | undefined;
+  let textOnly = true, hasText = false, chat = false;
 
-  function complete(data = ""): WirePacket {
-    if (!terminal || !started) throw new StreamIncompleteError(lastUsage);
+  function complete(data = "", subtype = 'premature_eof'): WirePacket {
+    // [DONE] confirms plain chat text, never partial tool arguments or a bare EOF.
+    if (!terminal && started && subtype === 'done_without_finish' && textOnly && hasText && envelope) {
+      const stop = { ...envelope, choices: [{index:0, delta:{}, finish_reason:'stop'}] };
+      data += output ? output.chunk(stop,lastUsage) : `data: ${JSON.stringify(stop)}\n\n`;
+      terminal = true;
+      if (options.metrics) options.metrics.subtype = 'missing_finish_reason';
+    }
+    if (!terminal || !started) throw new StreamIncompleteError(lastUsage, !started ? 'no_output' : subtype);
     if (output) return { data: data + output.finish(lastUsage), done: true };
-    if (envelope && lastUsage) data += `data: ${JSON.stringify({ ...envelope, choices: [], usage: lastUsage })}\n\n`;
+    if (includeUsage && envelope && lastUsage) data += `data: ${JSON.stringify({ ...envelope, choices: [], usage: lastUsage })}\n\n`;
     return { data: `${data}data: [DONE]\n\n`, done: true };
   }
 
@@ -170,6 +184,7 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
           options.signal.throwIfAborted();
           if (next.done) {
             decoder.decode(); // Reject incomplete UTF-8 at EOF.
+            if (chat && terminal && options.metrics) options.metrics.subtype = 'missing_done';
             return complete();
           }
           if (!next.value.length) continue;
@@ -183,14 +198,23 @@ export function normalizeStream(body: ReadableStream<Uint8Array>, mapEvent: Even
         continue;
       }
       const value = events[cursor++]!;
-      if (value.data === "[DONE]") return complete();
+      if (value.data === "[DONE]") return complete('', 'done_without_finish');
       const packet = mapEvent(value);
       if (!packet) continue;
+      chat ||= !!packet.chatCompletion;
       if (packet.usage) lastUsage = { ...lastUsage, ...packet.usage };
       if (packet.terminal) terminal = true;
-      if (packet.done && !terminal) throw new StreamIncompleteError(lastUsage);
+      if (packet.done && !terminal) throw new StreamIncompleteError(lastUsage, 'missing_terminal');
       let data = "";
       for (const chunk of packet.chunks) {
+        if (packet.chatCompletion) {
+          const {id,object,created,model,choices} = chunk;
+          envelope = {id,object,created,model};
+          const choice = Array.isArray(choices) && choices.length === 1 ? choices[0] : null;
+          const delta = isRecord(choice) && choice.index === 0 ? choice.delta : null;
+          if (!isRecord(delta) || delta.tool_calls || delta.function_call || delta.audio) textOnly = false;
+          else if (typeof delta.content === 'string' && delta.content.trim()) hasText = true;
+        }
         if (output) {
           data += output.chunk(chunk, lastUsage);
         } else {

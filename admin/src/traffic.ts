@@ -1,4 +1,5 @@
 import type { TrafficData, UsageLogEntry } from "../../src/admin/contracts";
+import { terminal } from '../../src/admin/contracts';
 
 export type Side = "keyId" | "providerId";
 export type Filter = { side: Side; id: string } | null;
@@ -6,6 +7,7 @@ export type Split = Side | "status";
 export function matches(log: UsageLogEntry, filter: Filter) {
   if (!filter) return true;
   if (filter.side === "keyId") return (log.routerKeyId ?? "") === filter.id;
+  if (log.terminalId) return log.terminalId === filter.id;
   return log.attempts?.length ? log.attempts.some(a => a.accountId === filter.id) : (log.accountId ?? log.provider ?? "") === filter.id;
 }
 
@@ -20,7 +22,7 @@ export function newDots(events: TrafficData["events"], seen: Set<string>, logs:T
     let delay = index*4000/Math.max(1,fresh.length-1);
     // Older snapshots may contain a completed log without an attempts array.
     const log = !e.attempts.length ? logs.find(l=>l.requestId===e.requestId) : undefined;
-    const attempts = e.attempts.length ? e.attempts : [{accountId:log?.accountId ?? log?.provider ?? '',status:log?.httpStatus ?? 500,latencyMs:log?.latencyMs ?? 0}];
+    const attempts = e.attempts.length ? e.attempts : [{accountId:e.terminalId ?? log?.terminalId ?? log?.accountId ?? log?.provider ?? '',status:log?.httpStatus ?? 500,latencyMs:log?.latencyMs ?? 0}];
     return attempts.map((a,i) => {
       const duration = Math.min(3200,1000+a.latencyMs*.65);
       const dot = { id:`${e.requestId}:${i}`, keyId:e.keyId, providerId:a.accountId, line:edge(e.keyId,a.accountId), failed:a.status>=400, duration, delay };
@@ -53,6 +55,7 @@ export function flow(rows: TrafficData["rows"]) {
       const id = row[side];
       const node = nodes[side].get(id) ?? { id, ...stats() };
       if (side === "providerId" || row.final) add(node, row, side === "providerId" ? row.providerLatency : row.latency);
+      if (side === 'providerId') node.errors -= row.cancellations ?? 0;
       nodes[side].set(id, node);
     }
     total += row.count;
@@ -67,13 +70,15 @@ export function flow(rows: TrafficData["rows"]) {
 
 export function chart(data: TrafficData, filter: Filter, split: Split) {
   const buckets = Array.from({ length: data.size }, (_, i) => ({ ...stats(), time: data.start + data.step * i, parts: new Map<string, number>() }));
-  const summary = { ...stats(), cost: 0, priced: 0, saved: 0 };
+  const summary = { ...stats(), cost: 0, priced: 0, saved: 0, routerErrors:0 };
   const totals = new Map<string, number>();
   for (const row of data.rows) {
     if (filter && filter.id !== row[filter.side]) continue;
     if (!row.final && filter?.side !== "providerId") continue;
     const bucket = buckets[row.bucket]!;
-    const latency = filter?.side === "providerId" ? row.providerLatency : row.latency;
+    const router = terminal(row.providerId);
+    if (router) summary.routerErrors += row.errors;
+    const latency = filter?.side === "providerId" && !router ? row.providerLatency : row.latency;
     add(summary, row, latency);
     summary.cost += row.cost;
     summary.priced += row.priced;

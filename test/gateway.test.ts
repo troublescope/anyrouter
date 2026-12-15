@@ -104,6 +104,183 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("gateway", () => {
+  async function loggedAttempts(result: Response) {
+    return vi.waitFor(async()=>{
+      const raw=await env.DB.prepare('SELECT attempts FROM usage_logs WHERE request_id=?').bind(result.headers.get('x-request-id')).first<string>('attempts');
+      expect(raw).toBeTruthy();
+      return JSON.parse(raw!);
+    });
+  }
+
+  it('retries malformed SSE before output and records both attempts',async()=>{
+    upstream.mockImplementationOnce(async()=>sse('data: {\n\n')).mockImplementationOnce(async()=>sse(
+      claudeFrame('message_start',{message:{id:'msg_ok',usage:{input_tokens:2,output_tokens:0}}}),
+      claudeFrame('content_block_delta',{index:0,delta:{type:'text_delta',text:'recovered'}}),claudeFrame('message_stop')));
+    const response=await chat('combo',{stream:true});
+    const text=await response.text();
+    expect(text).toContain('recovered');
+    expect(text).not.toContain('stream_incomplete');
+    expect(await loggedAttempts(response)).toMatchObject([
+      {accountId:openaiId,status:502,stream:{bytesStreamed:0,subtype:'invalid_json_frame'}},
+      {accountId:anthropicId,status:200},
+    ]);
+  });
+
+  it('caps uncommitted stream attempts at two even with another eligible target',async()=>{
+    await env.DB.prepare(`INSERT INTO model_routes(model_id,priority,account_id,upstream_model) VALUES('combo',3,?,'another')`).bind(openaiId).run();
+    upstream.mockImplementation(async()=>sse('data: [DONE]\n\n'));
+    const response=await chat('combo',{stream:true});
+    await response.text();
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(await loggedAttempts(response)).toHaveLength(2);
+  });
+
+  it('keeps a lone incomplete stream target degraded without retrying or opening',async()=>{
+    upstream.mockImplementation(async()=>sse('data: [DONE]\n\n'));
+    for (let n=0;n<7;n++) {
+      const response=await chat('openai-only',{stream:true});
+      expect(await response.text()).toContain('stream_incomplete');
+      expect(await loggedAttempts(response)).toHaveLength(1);
+    }
+    expect(upstream).toHaveBeenCalledTimes(7);
+    expect((await health(openaiKey()))?.state).toBe('closed');
+    expect((await coordinator().describeAccounts([openaiId]))[0]?.open_until).toBe(0);
+  });
+
+  it.each(['missing_finish_reason','missing_done'])('synthesizes only a missing chat terminator: %s',async warning=>{
+    upstream.mockImplementationOnce(async()=>sse(openaiFrame({content:'complete'}),warning==='missing_done'?openaiFrame({},'stop'):'data: [DONE]\n\n'));
+    const response=await chat('combo',{stream:true});
+    const frames=packets(await response.text());
+    expect(frames.at(-2).choices[0].finish_reason).toBe('stop');
+    expect(frames.at(-1)).toBe('[DONE]');
+    expect(await loggedAttempts(response)).toMatchObject([{status:200,stream:{subtype:warning}}]);
+  });
+
+  it('does not synthesize success for unfinished tools',async()=>{
+    upstream.mockImplementationOnce(async()=>sse(openaiFrame({content:'working'}),openaiFrame({tool_calls:[{index:0,function:{arguments:'{'}}]}),'data: [DONE]\n\n'));
+    const response=await chat('combo',{stream:true});
+    expect(await response.text()).toContain('stream_incomplete');
+    expect(upstream).toHaveBeenCalledOnce();
+  });
+
+  it('uses the last ten account samples across models and opens at exactly half',async()=>{
+    const stub=coordinator();
+    for (const [i,value] of [...'SSSSSSSSSSFSFSFSFSF'].entries()) {
+      const key:RoutingKey=[openaiId,i%2?'other':'upstream-openai'];
+      await stub.recordOutcome(key,{startedAt:Date.now(),probeId:null,outcome:value==='S'?{kind:'success',ttfbMs:20}:{kind:'transient',status:503,retryUntil:0}});
+      expect((await health(key))?.state).toBe(i===18?'open':'closed');
+    }
+  });
+
+  it('waits for five samples before opening on intermittent transient failures',async()=>{
+    for (const [i,value] of [...'FSFSF'].entries()) {
+      await coordinator().recordOutcome(openaiKey(),{startedAt:Date.now(),probeId:null,outcome:value==='S'?{kind:'success',ttfbMs:20}:{kind:'transient',status:503,retryUntil:0}});
+      expect((await health(openaiKey()))?.state).toBe(i===4?'open':'closed');
+    }
+  });
+  const cooldown = (key:RoutingKey, retryUntil=0) => coordinator().recordOutcome(key, {
+    startedAt:Date.now(),probeId:null,outcome:{kind:'transient',status:429,retryUntil},
+  });
+
+  it('admits only one override across concurrent aliases and models of an account',async()=>{
+    const keys:RoutingKey[]=[openaiKey(),[openaiId,'other-model']];
+    await Promise.all(keys.map(k=>cooldown(k)));
+    const claims=await Promise.all(Array.from({length:16},(_,i)=>coordinator().claimProbe(keys[i%2]!,String(i),true)));
+    expect(claims.filter(c=>c.admitted)).toHaveLength(1);
+    expect(claims.find(c=>c.admitted)?.override).toBe(true);
+    expect((await chat('openai-only')).status).toBe(429);
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('routes concurrent full-cooldown requests through one in-flight probe',async()=>{
+    await cooldown(openaiKey());
+    let release!:()=>void;
+    const gate=new Promise<void>(resolve=>release=resolve);
+    upstream.mockImplementation(async()=>{ await gate; return openaiCompletion(); });
+    const first=chat('openai-only');
+    try {
+      await vi.waitFor(()=>expect(upstream).toHaveBeenCalledOnce());
+      const others=await Promise.all(Array.from({length:6},()=>chat('openai-only')));
+      expect(others.map(r=>r.status)).toEqual(Array(6).fill(429));
+      expect(upstream).toHaveBeenCalledOnce();
+    } finally { release(); }
+    expect((await first).status).toBe(200);
+  });
+
+  it('retains a concurrent Retry-After even when a probe succeeds',async()=>{
+    const breaker=coordinator();
+    await cooldown(openaiKey());
+    await breaker.claimProbe(openaiKey(),'early',true);
+    await cooldown(openaiKey(), Date.now()+15000);
+    await breaker.recordOutcome(openaiKey(),{startedAt:Date.now(),probeId:'early',outcome:{kind:'success',ttfbMs:10}});
+    expect((await breaker.claimProbe(openaiKey(),'retry',true)).admitted).toBe(false);
+  });
+
+  it('skips a busy probe for the next cooling account',async()=>{
+    await cooldown(openaiKey());
+    await cooldown([anthropicId,'upstream-claude']);
+    await coordinator().claimProbe(openaiKey(),'busy',true);
+    upstream.mockImplementationOnce(async()=>claudeCompletion());
+    expect((await chat('combo')).status).toBe(200);
+    expect(upstream.mock.calls.map(([url])=>url)).toEqual([anthropicUrl]);
+  });
+
+  it('rejects long overrides, auth holds and short Retry-After, including other models',async()=>{
+    const breaker=coordinator();
+    await cooldown(openaiKey());
+    for (const probeId of ['one','two']) {
+      expect((await breaker.claimProbe(openaiKey(),probeId,true)).admitted).toBe(true);
+      await breaker.recordOutcome(openaiKey(),{startedAt:Date.now(),probeId,outcome:{kind:'transient',status:503,retryUntil:0}});
+    }
+    expect((await breaker.claimProbe(openaiKey(),'too-early',true)).admitted).toBe(false);
+    const soft:RoutingKey=[openaiId,'soft'];
+    await cooldown(soft);
+    await breaker.recordOutcome(soft,{startedAt:Date.now(),probeId:null,outcome:{kind:'reauth',status:403,retryUntil:0}});
+    expect((await breaker.claimProbe(soft,'auth',true)).admitted).toBe(false);
+    const hard:RoutingKey=[openaiId,'hard'];
+    await cooldown(hard,Date.now()+15000);
+    await breaker.clearAccount(openaiId,true);
+    expect((await breaker.claimProbe(hard,'retry-after',true)).admitted).toBe(false);
+    expect((await breaker.claimProbe(soft,'other',true)).admitted).toBe(false);
+  });
+  it('stores the original rejection code before routing without an upstream attempt',async()=>{
+    const response=await exports.default.fetch('https://router.test/v1/chat/completions',{method:'POST',headers,body:'{'});
+    expect(response.status).toBe(400);
+    await vi.waitFor(async()=>expect(await env.DB.prepare('SELECT error_code,error_reason,attempts FROM usage_logs WHERE request_id=?')
+      .bind(response.headers.get('x-request-id')).first()).toMatchObject({error_code:'invalid_json',error_reason:expect.stringContaining('JSON'),attempts:'[]'}));
+  });
+  it('tries the shortest cooldown first and continues through all soft-open fallbacks', async () => {
+    const breaker = coordinator();
+    const fail = {startedAt:Date.now(), probeId:null, outcome:{kind:'transient' as const,status:429,retryUntil:0}};
+    await breaker.recordOutcome(openaiKey(), fail);
+    await breaker.claimProbe(openaiKey(), 'prior', true);
+    await breaker.recordOutcome(openaiKey(), {...fail,probeId:'prior'});
+    await breaker.recordOutcome([anthropicId,'upstream-claude'], fail);
+    upstream.mockImplementationOnce(async()=>new Response(null,{status:503})).mockImplementationOnce(async()=>openaiCompletion());
+    const result = await chat('combo');
+    expect(result.status).toBe(200);
+    expect(upstream.mock.calls.map(([url])=>url)).toEqual([anthropicUrl,openaiUrl]);
+    await vi.waitFor(async()=>{
+      const attempts = await env.DB.prepare('SELECT attempts FROM usage_logs WHERE request_id=?').bind(result.headers.get('x-request-id')).first<string>('attempts');
+      expect(JSON.parse(attempts ?? '[]')).toMatchObject([{status:503,cooldownOverride:true},{status:200,cooldownOverride:true}]);
+    });
+  });
+
+  it('tries a cooling fallback after the ready provider fails', async()=>{
+    await coordinator().recordOutcome([anthropicId,'upstream-claude'],{startedAt:Date.now(),probeId:null,outcome:{kind:'transient',status:429,retryUntil:0}});
+    upstream.mockImplementationOnce(async()=>new Response(null,{status:502})).mockImplementationOnce(async()=>claudeCompletion());
+    expect((await chat('combo')).status).toBe(200);
+    expect(upstream.mock.calls.map(([url])=>url)).toEqual([openaiUrl,anthropicUrl]);
+  });
+
+  it('records the reason when Retry-After blocks the only candidate',async()=>{
+    await coordinator().recordOutcome(openaiKey(),{startedAt:Date.now(),probeId:null,outcome:{kind:'transient',status:502,retryUntil:Date.now()+60000}});
+    const res=await chat('openai-only');
+    expect(res.status).toBe(503);
+    expect(upstream).not.toHaveBeenCalled();
+    await vi.waitFor(async()=>expect(await env.DB.prepare('SELECT error_code,error_reason,intended_target,attempts FROM usage_logs WHERE request_id=?')
+      .bind(res.headers.get('x-request-id')).first()).toMatchObject({error_code:'no_provider',error_reason:expect.stringContaining('Retry in'),intended_target:'openai/upstream-openai',attempts:'[]'}));
+  });
   it("requires an active router key on both endpoints", async () => {
     const unauthorized = await exports.default.fetch("https://router.test/v1/models");
     expect(unauthorized.status).toBe(401);
@@ -420,6 +597,8 @@ describe("gateway", () => {
       await reader.cancel();
     }
     await cancelled;
+    await vi.waitFor(async()=>expect(await env.DB.prepare(`SELECT json_extract(attempts,'$[0].stream.abortSide') AS side,http_status FROM usage_logs WHERE request_id=?`)
+      .bind(result.headers.get('x-request-id')).first()).toMatchObject({side:'client',http_status:499}));
     expect(upstream).toHaveBeenCalledTimes(1);
     expect(await health(openaiKey())).toBeUndefined();
   });
@@ -431,6 +610,13 @@ describe("gateway", () => {
     const frames = packets(await result.text());
     expect(frames[0]).toMatchObject({ choices: [{ delta: { content: "partial" } }] });
     expect(frames[1]).toMatchObject({ error: { code: "stream_incomplete" } });
+    await vi.waitFor(async()=>{
+      const metrics=await env.DB.prepare(`SELECT json_extract(attempts,'$[0].stream') AS details FROM usage_logs WHERE request_id=?`)
+        .bind(result.headers.get('x-request-id')).first<string>('details');
+      const stream=JSON.parse(metrics ?? '{}');
+      expect(stream).toMatchObject({abortSide:'upstream',subtype:'premature_eof',durationMs:expect.any(Number),requestBytes:new TextEncoder().encode(String(upstream.mock.calls[0]![1]!.body)).length});
+      expect(stream.bytesStreamed).toBeGreaterThan(0);
+    });
     expect(frames).not.toContain("[DONE]");
     expect(upstream).toHaveBeenCalledTimes(1);
     await vi.waitFor(async () => expect(await health(openaiKey())).toMatchObject({ state: "closed", status: 502, consecutive_failures: 1 }));

@@ -5,6 +5,24 @@ import { animation } from '../src/flow-animation';
 import { connectionFlow } from '../src/connection-flow';
 import { newDots } from '../src/traffic';
 import { populated, traffic } from "./fixture";
+import { unavailable } from '../../src/admin/contracts';
+import { getProviderHealth } from '../src/health';
+
+it('renders a dashed terminal and never attributes an unsent error to the intended provider',async()=>{
+  const row={...traffic.rows[0]!,providerId:unavailable,errors:2,target:'agentrouter/deepseek-v4.1-flash',reason:'Check credentials.'};
+  vi.stubGlobal('fetch',vi.fn().mockResolvedValue(Response.json({...traffic,rows:[row]})));
+  const {container}=mount();
+  await screen.findByText('No provider available');
+  expect(container.querySelectorAll('.curve')).toHaveLength(1);
+  expect(container.querySelector('.curve')!.getAttribute('stroke-dasharray')).toBeTruthy();
+  expect(container.querySelector('.badge')).toBeNull();
+  await fireEvent.click(container.querySelector('.hit')!);
+  await screen.findByText(/Check credentials/);
+  expect(container.querySelector('.popover')!.textContent).toContain('Target: AgentRouter · deepseek-v4.1-flash');
+  expect(container.querySelector('.popover')!.textContent).toContain(row.reason);
+  const good=populated.recentLogs[0]!;
+  expect(getProviderHealth(populated.accounts[0]!,undefined,[{...good,httpStatus:503,errorCode:'no_provider',attempts:[]},good]).health).toBe('ok');
+});
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 

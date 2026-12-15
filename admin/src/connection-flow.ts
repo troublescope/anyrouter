@@ -1,4 +1,5 @@
 import type { TrafficData } from "../../src/admin/contracts";
+import { terminal } from '../../src/admin/contracts';
 import { edge, flow, streamTrails, type Filter, type Side } from "./traffic";
 
 export const other = "\0other";
@@ -44,7 +45,7 @@ export function connectionFlow(data: TrafficData, width: number, filter: Filter 
   }))];
   const full = flow(rows);
   function top(side: Side) {
-    const ids = full[side].filter(n=>custom[side+':'+n.id]).map(n=>n.id);
+    const ids = full[side].filter(n=>custom[side+':'+n.id] || side==='providerId' && terminal(n.id)).map(n=>n.id);
     if (filter?.side === side && !ids.includes(filter.id)) ids.push(filter.id);
     for (const n of full[side]) if (ids.length<4 && !ids.includes(n.id)) ids.push(n.id);
     return new Set(ids);

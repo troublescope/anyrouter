@@ -3,7 +3,9 @@ import type { ProxiedFetchInit } from "../net/proxy";
 import { routedProviderHeaders } from "../api/hop";
 import { readJson, readText } from "../api/json";
 import { redact, redactUpstreamError } from "../redact";
-import { normalizeStream, passthroughStream, sseResponse } from "./sse";
+import { normalizeStream, passthroughStream, sseResponse, StreamIncompleteError } from "./sse";
+import type { StreamMetrics } from '../admin/contracts';
+const encoder = new TextEncoder();
 import { isRecord, providerErrorCode, UpstreamError } from "./types";
 import type { ProviderAdapter, ProviderCall, UpstreamUsage } from "./types";
 
@@ -29,6 +31,7 @@ interface ExecutionOptions {
   onEndpointMismatch?: (detail: string) => void;
   onSend?: () => void;
   stream?: {
+    metrics?: StreamMetrics;
     keepAliveMs: number;
     onFinish: (usage: UpstreamUsage | undefined, failure?: UpstreamError) => void;
   };
@@ -36,8 +39,20 @@ interface ExecutionOptions {
 
 // Keep this outside executeProvider so the relay cannot retain send's closure
 // (provider credentials, request body, transport and full call).
-function streamFailure(signal: AbortSignal) {
-  return (error: unknown) => upstreamError(error, signal);
+function streamFailure(signal: AbortSignal, client: AbortSignal, metrics?: StreamMetrics) {
+  return (error: unknown) => {
+    const failure = upstreamError(error, signal);
+    if (metrics) {
+      metrics.abortSide = client.aborted ? 'client' : signal.aborted ? 'worker' : 'upstream';
+      metrics.subtype = client.aborted ? 'client_abort' : signal.aborted ? (metrics.firstByteMs === undefined ? 'start_timeout' : 'stream_timeout')
+        : error instanceof StreamIncompleteError ? error.subtype
+        : error instanceof SyntaxError ? 'invalid_json_frame'
+        : error instanceof UpstreamError ? error.code ?? `provider_${error.status}`
+        : error instanceof Error && error.name === 'AbortError' ? 'upstream_abort'
+        : failure.status === 504 ? 'upstream_timeout' : 'stream_read_error';
+    }
+    return failure;
+  };
 }
 
 function errorCode(status: number, raw: string | null) {
@@ -58,6 +73,8 @@ export async function executeProvider(
   const signals = [clientSignal, controller.signal];
   if (call.input.stream) signals.push(AbortSignal.timeout(STREAM_TIMEOUT_MS));
   const signal = AbortSignal.any(signals);
+  const metrics = options?.stream?.metrics;
+  const classify = streamFailure(signal,clientSignal,metrics);
   const timeout = setTimeout(() => controller.abort(), adapter.requestTimeoutMs ?? START_TIMEOUT_MS);
   const secrets = [apiKey, ...(adapter.errorSecrets ?? [])];
   const send = (upstream: ReturnType<ProviderAdapter["request"]>) => {
@@ -65,6 +82,7 @@ export async function executeProvider(
     if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     if (!headers.has("Accept")) headers.set("Accept", call.input.stream ? "text/event-stream" : "application/json");
     const body = JSON.stringify(upstream.body);
+    if (metrics) metrics.requestBytes = encoder.encode(body).byteLength;
     options?.onSanitizedRequestBody?.(redact(body, secrets));
     const init: ProxiedFetchInit = { method: "POST", headers, signal, body };
     options?.onSend?.();
@@ -98,6 +116,8 @@ export async function executeProvider(
         : false;
       if (!endpointMismatch || !recovered) throw new UpstreamError(response.status, response.headers.get("Retry-After"), code);
       options?.onEndpointMismatch?.(sanitized);
+      // Stream retries belong to the router: never hide a third send or replay the same account.
+      if (call.input.stream) throw new UpstreamError(response.status, response.headers.get('Retry-After'), code);
       upstream = adapter.request(call, apiKey);
       response = await send(upstream);
     }
@@ -128,7 +148,7 @@ export async function executeProvider(
       includeUsage: call.input.stream_options?.include_usage === true,
       keepAliveMs: options?.stream?.keepAliveMs,
       output: options?.output?.stream(input),
-      onFailure: streamFailure(signal),
+      metrics, onFailure: classify,
       onFinish: options?.stream?.onFinish,
     };
     const stream = nativeMessages ? await passthroughStream(response.body, streamOptions, adapter.inspectNativeStream?.())
@@ -137,7 +157,7 @@ export async function executeProvider(
     return sseResponse(stream);
   } catch (error) {
     console.error(JSON.stringify({ message: "upstream_execute_error", detail: redact(error instanceof Error ? error.message : String(error), secrets) }));
-    const failure = upstreamError(error, signal);
+    const failure = classify(error);
     controller.abort(); // also discards bodies of unsuccessful upstream responses
     throw failure;
   } finally {

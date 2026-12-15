@@ -153,5 +153,5 @@ export const fetchAccountModels = (id: string, signal?: AbortSignal, options?: {
 export type SaveAccountModelsPayload = { enable: string[]; disable: string[] } | { models: { id: string; enabled: boolean }[] };
 export const saveAccountModels = (id: string, payload: SaveAccountModelsPayload) =>
   request<{ ok: boolean; count: number; enabledCount: number }>(`/accounts/${encodeURIComponent(id)}/models`, { method: "PUT", body: payload });
-export const resetAccountCooldown = (id: string) => request<{ ok: boolean }>(`/accounts/${encodeURIComponent(id)}/reset-cooldown`, { method: "POST", body: {} });
+export const resetAccountCooldown = (id: string, credentialsOnly = false) => request<{ ok: boolean }>(`/accounts/${encodeURIComponent(id)}/reset-cooldown${credentialsOnly ? '?scope=credentials' : ''}`, { method: "POST", body: {} });
 export const remove = (resource: "accounts" | "combos" | "keys", id: string) => request<void>(`/${resource}/${encodeURIComponent(id)}`, { method: "DELETE" });

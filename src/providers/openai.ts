@@ -37,6 +37,7 @@ export function createOpenAICompatibleAdapter(
             !Array.isArray(chunk.choices)) throw new UpstreamError();
         const { usage, ...output } = chunk;
         return {
+          chatCompletion: true,
           chunks: chunk.choices.length ? [{ ...output, model: input.model }] : [],
           usage: isRecord(usage) ? usage as UpstreamUsage : undefined,
           terminal: chunk.choices.some((choice) => isRecord(choice) && typeof choice.finish_reason === "string"),

@@ -11,6 +11,7 @@
   import Traffic from "./Traffic.svelte";
   import RangeSwitch from "./RangeSwitch.svelte";
   import { chart, matches, type Filter } from "./traffic";
+  import { rejected, unavailable } from '../../src/admin/contracts';
 
   let { config, header, onNavigate }: { config: AdminConfig; header: HeaderProps; onNavigate: (page: PageId) => void } = $props();
   let range = $state<TrafficRange>("1h");
@@ -22,7 +23,7 @@
   let refresh = $state(0);
   const summary = $derived(data && chart(data,filter,"status").summary);
   const period = $derived(m.traffic_period({range}));
-  const labels = $derived(new Map(config.accounts.map(a => [a.id,a.label])));
+  const labels = $derived(new Map(config.accounts.map(a => [a.id,a.label])).set(unavailable,m.traffic_unavailable()).set(rejected,m.traffic_rejected()));
   const logs = $derived(data?.logs.filter(entry => matches(entry,filter) && (!errors || entry.httpStatus >= 400) &&
     `${entry.requestedModel} ${entry.upstreamModel ?? ""}`.toLowerCase().includes(model.trim().toLowerCase())) ?? []);
 </script>
@@ -37,7 +38,7 @@
   <section class="stats-grid" aria-label={m.dashboard_aria_telemetry()}>
     <StatTile label={m.dashboard_requests()} value={summary?.count} caption={period}/>
     <StatTile label={m.dashboard_avg_latency()} value={summary?.count ? formatLatency(summary.latency/summary.count) : null} caption={period}/>
-    <StatTile label={m.dashboard_errors()} value={summary?.count ? formatRate(100*summary.errors/summary.count)+"%" : null} caption={m.dashboard_failed_count({count:summary?.errors ?? 0})}/>
+    <StatTile label={m.dashboard_errors()} value={summary?.count ? formatRate(100*summary.errors/summary.count)+"%" : null} caption={`${m.dashboard_failed_count({count:summary?.errors ?? 0})} · Router ${summary?.routerErrors ?? 0}`}/>
     <StatTile label={m.dashboard_est_spend()} value={summary?.priced ? formatUsd(summary.cost) : null} caption={m.traffic_priced({count:formatNumber(summary?.priced ?? 0)})}/>
   </section>
   <div class="scope">{summary?.saved ? `${period} · ${m.dashboard_tokens_saved()} ${formatNumber(summary.saved)}` : period}
@@ -57,17 +58,26 @@
       <button class="trace" aria-label={m.trace_label({model:entry.requestedModel})} aria-expanded={trace === entry.requestId}
         onclick={() => trace = trace === entry.requestId ? null : entry.requestId}>
         <code>{entry.requestedModel}</code>
-        <span class={`status-chip ${entry.httpStatus < 400 ? "ok" : entry.httpStatus === 429 ? "warn" : "dead"}`}>{entry.httpStatus}</span>
-        <span class="meta">{labels.get(entry.accountId ?? "") ?? entry.provider ?? "—"} · {formatTime(entry.createdAt)} · {formatLatency(entry.latencyMs)}</span>
+        <span class={`status-chip ${entry.httpStatus < 400 ? "ok" : entry.terminalId ? "dead" : "warn"}`}>{entry.httpStatus >= 400 ? entry.terminalId ? 'Router ' : entry.httpStatus===499 ? 'Client ' : 'Upstream ' : ''}<span>{entry.httpStatus}</span></span>
+        <span class="meta">{labels.get(entry.terminalId ?? entry.accountId ?? "") ?? entry.provider ?? "—"} · {formatTime(entry.createdAt)} · {formatLatency(entry.latencyMs)}
+          {#if entry.attempts?.some(a=>a.cooldownOverride)} · {m.traffic_override()}{/if}
+          {#if entry.reason}<br/>{entry.reason}{/if}
+        </span>
       </button>
       {#if trace === entry.requestId}
         <div class="detail">
           {#if entry.endpointDetail || entry.errorCode}
             <div>{entry.endpointDetail ? m.endpoint_disabled() : entry.httpStatus === 429 ? m.rate_limited_label() : m.request_failed()} · {entry.endpointDetail ?? entry.errorCode}</div>
+            <button class="button quiet" onclick={() => onNavigate('accounts')}>{m.sidebar_providers()} →</button>
           {/if}
           <code>{entry.requestId}</code> · {entry.keyName ?? "—"} · {entry.upstreamModel ?? "—"} {entry.streamed ? "SSE" : ""}<br/>
           {m.dashboard_col_tokens()} {entry.promptTokens ?? "—"} → {entry.completionTokens ?? "—"} · {m.dashboard_col_cost()} {entry.costUsdMicros == null ? "—" : formatUsd(entry.costUsdMicros)}
-          {#each entry.attempts ?? [] as attempt}<div>{labels.get(attempt.accountId) ?? attempt.accountId} · {attempt.status} · {formatLatency(attempt.latencyMs)}</div>{/each}
+          {#each entry.attempts ?? [] as attempt}
+            {@const s = attempt.stream}
+            <div>{labels.get(attempt.accountId) ?? attempt.accountId} · {attempt.status} · {formatLatency(attempt.latencyMs)} {attempt.cooldownOverride ? m.traffic_override() : ''}
+              {#if s}<br/>{s.abortSide ?? 'SSE'} {s.subtype ?? ''} · ↑{s.requestBytes} B (~{s.estimatedPromptTokens} tokens) · ↓{s.bytesStreamed} B · {s.durationMs} ms{/if}
+            </div>
+          {/each}
           <button class="button quiet" onclick={() => trace = null}>{m.dashboard_clear_trace()}</button>
         </div>
       {/if}

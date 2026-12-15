@@ -30,7 +30,7 @@ beforeEach(async () => {
     throw new Error("Unexpected upstream URL");
   });
   vi.stubGlobal("fetch", fetchMock);
-  await env.DB.batch(["provider_models", "models", "provider_accounts", "router_keys"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
+  await env.DB.batch(["traffic_minutes", "usage_logs", "provider_models", "models", "provider_accounts", "router_keys"].map((table) => env.DB.prepare(`DELETE FROM ${table}`)));
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -59,6 +59,12 @@ async function config() {
 }
 
 describe("admin dashboard", () => {
+  it('keeps a cancelled stream in request totals without charging its latency to the provider', async () => {
+    await env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,http_status,error_code,streamed,latency_ms,attempts)
+      VALUES('cancel','test',499,'client_disconnected',1,6000,?)`).bind(JSON.stringify([{ accountId:'x',status:499,latencyMs:5900 }])).run();
+    const data = await (await exports.default.fetch(`${origin}/admin/api/traffic?range=1h`, {headers:{Authorization:validAuth,'X-Traffic-Cursor':'0'}})).json<import('../src/admin/contracts').TrafficData>();
+    expect(data.rows[0]).toMatchObject({providerId:'x',errors:1,cancellations:1,providerLatency:0,latency:6000});
+  });
   it("expires stale stream hints and removes finished streams", async () => {
     const tracker = env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT);
     const stream = { requestId: "open", keyId: "key", providerId: "provider", startedAt: Date.now() };
@@ -85,6 +91,14 @@ describe("admin dashboard", () => {
       expect(data.events).toHaveLength(2);
       expect(data.logs).toHaveLength(total);
     }
+  });
+  it('preserves zero attempts, route and reason in traffic without a provider edge',async()=>{
+    await env.DB.prepare(`INSERT INTO usage_logs(request_id,requested_model,http_status,streamed,latency_ms,attempts,error_code,error_reason)
+      VALUES('unsent','combo',503,0,7,'[]','no_provider','Check enabled accounts.')`).run();
+    const data=await (await exports.default.fetch(`${origin}/admin/api/traffic`,{headers:{Authorization:validAuth,'X-Traffic-Cursor':'0'}})).json<import('../src/admin/contracts').TrafficData>();
+    expect(data.events.find(e=>e.requestId==='unsent')).toMatchObject({terminalId:'@no-provider',attempts:[]});
+    expect(data.rows.filter(r=>r.providerId.startsWith('@'))).toMatchObject([{target:'combo',providerId:'@no-provider',count:1,errors:1,reason:'Check enabled accounts.'}]);
+    expect(data.logs.find(l=>l.requestId==='unsent')).toMatchObject({terminalId:'@no-provider',errorCode:'no_provider',reason:'Check enabled accounts.'});
   });
   it('pages new traffic by insertion order independently of the newest 20 log timestamps', async () => {
     const poll = async (cursor:number) => (await exports.default.fetch(`${origin}/admin/api/traffic`, {

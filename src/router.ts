@@ -1,4 +1,4 @@
-import { STREAM_OBJECT, type RoutingKey, type TargetHealth } from "./account-cooldown";
+import { overrideWindow, type RoutingKey, type TargetHealth } from "./account-cooldown";
 import { isCustomProviderType, type ComboStrategy } from "./admin/contracts";
 import type { ChatOutput } from "./api/chat-output";
 import type { ChatRequest } from "./api/chat-schema";
@@ -23,7 +23,7 @@ import { routingHealth, routingKeyId } from "./routing-health";
 import { findTargets, readProviderKeys, type RouteTarget } from "./storage";
 import { applyTokenSaver, readTokenSaverSettings } from "./token-saver";
 import { enqueueUsageLog, extractUsageMetrics } from "./usage";
-import type { TrafficAttempt } from "./admin/contracts";
+import type { StreamMetrics, TrafficAttempt } from "./admin/contracts";
 
 function retryAfterUntil(value: string | null): number {
   const now = Date.now();
@@ -216,6 +216,8 @@ export async function routeChat(
   let endpointDetail: string | undefined;
   let endpointAccount: string | undefined;
   const attempts: TrafficAttempt[] = [];
+  let reason: string | undefined;
+  let intendedTarget = input.model;
   const { routerKeyId, waitUntil } = meta;
   const { model: requestedModel, stream: streamed } = input;
   const record = (fields: {
@@ -239,6 +241,8 @@ export async function routeChat(
       upstreamModel: fields.upstreamModel,
       httpStatus: fields.httpStatus,
       errorCode: fields.errorCode,
+      reason: reason ?? (fields.httpStatus >= 400 && [401,403].includes(attempts.at(-1)?.status ?? 0)
+        ? 'Provider credentials rejected. Verify credentials in Providers, then choose Retry now.' : undefined), intendedTarget,
       endpointDetail: fields.accountId === endpointAccount ? endpointDetail : undefined,
       streamed: Boolean(streamed),
       latencyMs: Date.now() - startedAt,
@@ -279,6 +283,7 @@ export async function routeChat(
     if (requiresVision && target.metadata?.supportsVision === false) continue;
     if (fitsContext(target, providerInput, promptTokens)) capable.push(target);
   }
+  if (targets.length === 1) intendedTarget = `${targets[0]!.provider}/${targets[0]!.upstream_model}`;
   if (!capable.length) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 400, errorCode: "no_capable_target" });
     return errorResponse(400, "no_capable_target", "No target supports the requested input and context length");
@@ -329,15 +334,17 @@ export async function routeChat(
     } else if (state?.state === "open" && state.open_until > now) {
       blocked(state.status, state.open_until);
       missingModel ||= state.status === 404;
-      if (state.hard_until <= now) softOpen.push({ target, until: state.open_until });
+      if (state.hard_until <= now && state.open_until-now <= overrideWindow(env.COOLDOWN_OVERRIDE_MS)) softOpen.push({ target, until: state.open_until });
     } else if (state?.state === "half_open" && state.probe_until > now) {
       blocked(state.status, now + 1000);
     } else {
       ready.push(target);
     }
   }
-  const emergency = !ready.length ? softOpen.sort((a, b) => a.until - b.until)[0]?.target : undefined;
-  const orderedTargets = emergency ? [emergency] : await rankTargets(ready, input, strategy, snapshot.targets, snapshot.turn);
+  // Exhaust ordinary fallbacks first. A denied lease must not strand other probes.
+  const orderedTargets = await rankTargets(ready, input, strategy, snapshot.targets, snapshot.turn);
+  const overrides = new Set(softOpen.sort((a,b) => a.until - b.until).map(entry => entry.target));
+  orderedTargets.push(...overrides);
   const failedAccounts = new Set<string>();
   let incomplete: { target: RouteTarget; usage: UpstreamUsage | undefined } | undefined;
   let attempted = false;
@@ -345,6 +352,7 @@ export async function routeChat(
   const created = Math.floor(Date.now() / 1000);
 
   for (let i = 0; i < orderedTargets.length; i++) {
+    if (streamed && attempts.length >= 2) break;
     const target = orderedTargets[i]!;
     const onEndpointMismatch = (detail: string) => {
       endpointAccount = target.account_id;
@@ -369,13 +377,15 @@ export async function routeChat(
     const key = targetKey(target);
     const state = snapshot.targets.get(routingKeyId(key));
     let probeId: string | null = null;
+    let cooldownOverride = false;
     if (state && state.state !== "closed") {
-      const claim = await health.claim(key, requestId, target === emergency);
+      const claim = await health.claim(key, requestId, overrides.has(target));
       if (!claim?.admitted) {
         blocked(claim?.account?.status ?? claim?.target?.status ?? state.status, now + 1000);
         continue;
       }
       if (claim.probe) probeId = requestId;
+      cooldownOverride = !!claim.override;
     }
     const startedAt = Date.now();
     const neutral = () => {
@@ -393,7 +403,8 @@ export async function routeChat(
         missingModel ||= kind === "missing";
         const retryUntil = kind === "transient" ? retryAfterUntil(failure.retryAfter) : 0;
         if (retryUntil) earliest = Math.min(earliest, retryUntil);
-        health.report(key, { startedAt, probeId, outcome: { kind, status: failure.status, retryUntil } });
+        const loneIncomplete = configured.length === 1 && (phase === 'stream' || failure instanceof StreamIncompleteError);
+        health.report(key, { startedAt, probeId, loneIncomplete, outcome: { kind, status: failure.status, retryUntil } });
       } else {
         neutral();
       }
@@ -404,11 +415,23 @@ export async function routeChat(
     const account = { accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model };
     let ttfbMs: number | undefined;
     let sentAt: number | undefined;
+    const metrics: StreamMetrics | undefined = streamed ? {
+      requestBytes:0, estimatedPromptTokens:promptTokens, bytesStreamed:0, durationMs:0,
+    } : undefined;
     const onSend = () => { sentAt ??= Date.now(); };
     const finishAttempt = (status: number) => {
-      if (sentAt !== undefined) attempts.push({ accountId: target.account_id, latencyMs: Date.now() - sentAt, status });
+      if (sentAt === undefined) return;
+      const latencyMs = Date.now() - sentAt;
+      if (metrics) {
+        metrics.durationMs = latencyMs;
+        metrics.firstByteMs = ttfbMs;
+        if (status === 499) { metrics.abortSide = 'client'; metrics.subtype = 'client_abort'; }
+        if (status >= 400) console.warn(JSON.stringify({message:'stream_failure', ...logFields,status,...metrics}));
+      }
+      attempts.push({ accountId: target.account_id, latencyMs, status, stream:metrics,
+        ...(cooldownOverride ? { cooldownOverride } : {}) });
     };
-    const onTtfb = (ms: number) => { ttfbMs ??= ms; };
+    const onTtfb = (ms: number) => { ttfbMs ??= ms; if (metrics) metrics.firstByteMs = ttfbMs; };
     const success = () => health.report(key, { startedAt, probeId, outcome: { kind: "success", ttfbMs: ttfbMs ?? 1 } });
     try {
       const provider = target.provider;
@@ -427,23 +450,24 @@ export async function routeChat(
       const transport = transportFor(await resolveTargetProxy(env, target, proxies));
       if (input.stream) {
         let finished = false;
-        let tracking: ReturnType<typeof env.ACCOUNT_COOLDOWN.getByName> | undefined;
+        let tracking = false;
         return withSavedHeader(await executeProvider(adapter, limitCall(call, target, promptTokens), apiKey, signal, {
           transport,
           output: meta.output, onEndpointMismatch, onSend,
           onTtfb(ms) {
             onTtfb(ms);
             if (finished || !waitUntil) return;
-            tracking = env.ACCOUNT_COOLDOWN.getByName(STREAM_OBJECT);
-            waitUntil(Promise.resolve(tracking.trackStream(requestId, {
+            tracking = true;
+            health.track(requestId, {
               requestId, keyId: routerKeyId ?? "", providerId: target.account_id, startedAt: Date.now(),
-            })).catch(() => undefined));
+            });
           },
           stream: {
+            metrics,
             keepAliveMs: Number(env.SSE_KEEP_ALIVE_MS),
             onFinish: (usage, failure) => {
               finished = true;
-              if (tracking) waitUntil?.(Promise.resolve(tracking.trackStream(requestId)).catch(() => undefined));
+              if (tracking) health.track(requestId,null);
               finishAttempt(failure?.status ?? 200);
               if (!failure) success();
               else if (failure.status === 499) neutral();
@@ -452,7 +476,7 @@ export async function routeChat(
                 ...account,
                 httpStatus: failure?.status ?? 200,
                 errorCode: failure ? (failure.status === 499 ? "client_disconnected" : STREAM_INCOMPLETE) : null,
-                ...extractUsageMetrics(usage, target.upstream_model),
+                ...extractUsageMetrics(usage, target.upstream_model, target.metadata),
               });
             },
           },
@@ -473,11 +497,15 @@ export async function routeChat(
       }
       finishAttempt(response.status);
       success();
-      record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model) });
+      record({ ...account, httpStatus: response.status, errorCode: null, ...extractUsageMetrics(usage, target.upstream_model, target.metadata) });
       return withSavedHeader(response);
     } catch (error) {
       if (signal.aborted) {
         neutral();
+        if (streamed && sentAt !== undefined) {
+          finishAttempt(499);
+          record({...account,httpStatus:499,errorCode:'client_disconnected'});
+        }
         return clientDisconnected();
       }
       if (error instanceof StreamIncompleteError) incomplete = { target, usage: error.usage };
@@ -492,11 +520,12 @@ export async function routeChat(
           // Prefer larger windows without discarding lower-ranked or unmeasured targets.
           const pending = orderedTargets.splice(i + 1);
           const isLarger = (next: RouteTarget) => (next.metadata?.contextLength ?? 0) > contextLength;
-          orderedTargets.push(...pending.filter(isLarger), ...pending.filter((next) => !isLarger(next)));
+          const normal = pending.filter(next => !overrides.has(next));
+          orderedTargets.push(...normal.filter(isLarger), ...normal.filter(next => !isLarger(next)), ...pending.filter(next => overrides.has(next)));
         }
         continue;
       }
-      if (kind === "client") {
+      if (kind === "client" && !(streamed && attempts.length < 2 && i+1 < orderedTargets.length)) {
         record({ ...account, httpStatus: failure.status, errorCode: "provider_rejected_request" });
         return errorResponse(failure.status, "provider_rejected_request", failure.status === 413
           ? "Request is too large for the upstream provider" : "Upstream provider rejected these chat parameters");
@@ -510,13 +539,20 @@ export async function routeChat(
     const { target, usage } = incomplete;
     record({
       accountId: target.account_id, provider: target.provider, upstreamModel: target.upstream_model,
-      httpStatus: 502, errorCode: STREAM_INCOMPLETE, ...extractUsageMetrics(usage, target.upstream_model),
+      httpStatus: 502, errorCode: STREAM_INCOMPLETE, ...extractUsageMetrics(usage, target.upstream_model, target.metadata),
     });
     return meta.output ? errorResponse(502, STREAM_INCOMPLETE, STREAM_INCOMPLETE_MESSAGE) : withSavedHeader(sseResponse(INCOMPLETE_FRAME));
   }
   const headers = Number.isFinite(earliest)
     ? { "Retry-After": String(Math.max(1, Math.ceil((earliest - Date.now()) / 1000))) }
     : undefined;
+  if (!attempted) {
+    const seconds = headers?.['Retry-After'];
+    reason = !seconds ? 'Check provider credentials and enabled routes.'
+      : configured.every(t => (snapshot.accounts.get(t.account_id)?.open_until ?? 0) > now)
+        ? 'Provider credentials rejected. Reconnect the accounts in Providers.'
+        : `Targets cooling down or being probed. Retry in ~${seconds}s.`;
+  }
   if (failures.length && failures.every((status) => status === 429)) {
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 429, errorCode: "rate_limit_exceeded" });
     return errorResponse(429, "rate_limit_exceeded", "All available providers are rate limited", { headers });

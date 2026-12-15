@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { TrafficData } from "../../src/admin/contracts";
+  import type { TrafficData, ProviderAccount } from "../../src/admin/contracts";
   import { other, connectionFlow, snap, pillHeight, type Point, type Positions } from "./connection-flow";
   import { animation } from './flow-animation';
   import { streamTrails, type Filter, type Side, type newDots } from "./traffic";
@@ -8,7 +8,12 @@
   import Modal from "./Modal.svelte";
   import * as m from "./paraglide/messages.js";
 
-  let { data, dots, label, filter = $bindable(null), motion, reduced }: {
+  import { terminal } from '../../src/admin/contracts';
+  import { providerLabels } from './health';
+  let { data, dots, label, filter = $bindable(null), motion, reduced, onManage, reset = $bindable(), accounts = [] }: {
+    accounts?: ProviderAccount[];
+    reset?:()=>void;
+    onManage?:()=>void;
     data: TrafficData; dots: ReturnType<typeof newDots>; label: (side:Side,id:string) => string;
     filter: Filter; motion: boolean; reduced:boolean;
   } = $props();
@@ -28,6 +33,10 @@
 
   type Pill = Point & {key:string; w:number};
   let saved = $state.raw<Positions>({});
+  $effect(() => {
+    reset = Object.keys(saved).length ? () => save({}) : undefined;
+    return () => { reset = undefined; };
+  });
   let drag = $state<{node:Pill; name:string; pointer?:number; origin:Point; at?:Point}>();
   let announce = $state('');
   let suppress = false;
@@ -92,6 +101,15 @@
   let picked = $state<string>();
   const graph = $derived(connectionFlow(data,width || 320,filter,drag?.at ? {...saved,[drag.node.key]:drag.at} : saved,pending));
   const current = $derived(graph.curves.find(l => l.id === picked));
+  function failure(id:string,key?:string) {
+    const source = (k:string) => key===undefined || (key===other ? graph.hidden.keyId.some(n=>n.id===k) : key===k);
+    const row = data.rows.findLast(r=>r.providerId===id && source(r.keyId) && r.errors);
+    const raw = row?.target;
+    const prefix = raw?.split('/')[0];
+    const target = raw && raw!=='—' ? m.traffic_target({name:prefix && Object.hasOwn(providerLabels,prefix) && raw.includes('/') ? providerLabels[prefix]+' · '+raw.slice(prefix.length+1) : raw}) : '';
+    const log = data.logs.find(l=>source(l.routerKeyId ?? '') && (l.attempts?.some(a=>a.accountId===id && a.status>=400) || l.accountId===id && l.httpStatus>=400));
+    return {target,reason:row?.reason ?? log?.reason ?? m.traffic_check_provider()};
+  }
   const trails = $derived(motion ? streamTrails(data) : []);
   const name = (side:Side,id:string) => id === other ? m.traffic_more({count:graph.hidden[side].length}) : label(side,id);
   const avg = (n:{count:number; latency:number}) => n.count ? formatLatency(n.latency/n.count) : "—";
@@ -111,17 +129,18 @@
 <span class="visually-hidden" id="flow-help">{m.traffic_move()}</span>
 {#if import.meta.env.DEV && new URLSearchParams(location.search).get('debug')==='1'}<aside bind:this={debug}></aside>{/if}
 <div class="flow" bind:clientWidth={width} style:height={`${graph.height}px`}>
-  {#if Object.keys(saved).length}<button class="reset" title={m.traffic_reset()} aria-label={m.traffic_reset()} onclick={() => save({})}>↺</button>{/if}
   <button class="background" aria-label={m.traffic_clear()} onclick={() => { picked = undefined; filter = null; }}></button>
   {#each sides as side}
     {@const provider = side === "providerId"}
     <div class="nodes" class:left={!provider}>
       {#each graph[side] as node (node.id)}
-        {@const failing = node.errors/node.count >= .1}
-        {@const slow = !failing && node.latency/node.count >= 1500}
-        {@const status = failing ? m.status_failing() : slow ? m.status_slow() : m.health_healthy()}
+        {@const router = provider && terminal(node.id)}
+        {@const degraded = provider && accounts.some(a=>a.id===node.id && a.degraded)}
+        {@const failing = !degraded && node.errors/node.count >= .1}
+        {@const slow = degraded || (!failing && node.latency/node.count >= 1500)}
+        {@const status = degraded ? m.providers_degraded() : failing ? m.status_failing() : slow ? m.status_slow() : m.health_healthy()}
         {@const title = name(side,node.id)}
-        <button style:top={`${node.y}px`} style:left={`${node.x}px`} style:width={`${node.w}px`} style:height={`${pillHeight}px`} {title}
+        <button class:router style:top={`${node.y}px`} style:left={`${node.x}px`} style:width={`${node.w}px`} style:height={`${pillHeight}px`} {title}
           class:dragging={drag?.node.key===node.key && (!!drag.at || drag.pointer===undefined)} aria-describedby="flow-help"
           onpointerdown={e => start(e,node,title)} onpointermove={track}
           onpointerup={e => { if (drag?.pointer===e.pointerId) finish(); }}
@@ -132,11 +151,11 @@
           aria-haspopup={node.id === other ? "dialog" : undefined} onclick={e => { if (!suppress || !e.detail) choose(side,node.id); }}>
           <span class="grip" aria-hidden="true">⠿</span>
           <span class="heading">
-            {#if provider}<i class:failing class:slow title={status}></i>{/if}
+            {#if provider && !router}<i class:failing class:slow title={status}></i>{/if}
             <span>{title}</span>
           </span>
-          <small><span class="count">{formatNumber(node.count)}</span> {m.traffic_short()}{provider ? ` · ${avg(node)}` : ""}</small>
-          {#if provider && node.id !== other && (failing || slow)}<span class="badge" class:danger={failing} class:warn={slow}>{status}</span>{/if}
+          <small><span class="count">{formatNumber(node.count)}</span> {router ? failure(node.id).target : m.traffic_short()+(provider ? ` · ${avg(node)}` : '')}</small>
+          {#if provider && !router && node.id !== other && (failing || slow)}<span class="badge" class:danger={failing} class:warn={slow}>{status}</span>{/if}
         </button>
       {/each}
     </div>
@@ -148,8 +167,9 @@
             {@const highlight = current ? line === current : filter && line[filter.side] === filter.id}
             {@const streaming = trails.some(t => graph.connections.get(t.line) === line.id)}
             {@const chipWidth = 14+formatNumber(line.count).length*7}
-            <g opacity={highlight ? 1 : current || filter ? .24 : 1} color={highlight || streaming ? "var(--accent)" : "var(--muted)"}>
-              <path class="curve" class:streaming d={line.path} fill="none" stroke="currentColor" stroke-width={line.thickness} opacity={highlight || streaming ? 1 : .4+line.share*.4}/>
+            {@const router = terminal(line.providerId)}
+            <g opacity={highlight ? 1 : current || filter ? .24 : 1} color={router ? 'var(--danger)' : line.errors ? 'var(--warn)' : highlight || streaming ? "var(--accent)" : "var(--muted)"}>
+              <path class="curve" class:streaming stroke-dasharray={router?'5 4':undefined} d={line.path} fill="none" stroke="currentColor" stroke-width={line.thickness} opacity={router || highlight || streaming ? 1 : .4+line.share*.4}/>
               <path class="hit" role="button" tabindex="0" aria-label={`${pair(line)} · ${details(line)}`} aria-pressed={current === line}
                 d={line.path} fill="none" stroke="transparent" stroke-width="22"
                 onkeydown={e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inspect(line.id); } }} onclick={() => inspect(line.id)}/>
@@ -168,9 +188,12 @@
     {/if}
   {/each}
   {#if current}
-    <button class="popover" class:bottom={current.chip.y < graph.height/2} onclick={() => picked = undefined}>
-      <strong>{pair(current)} ×</strong>{details(current)}
-    </button>
+    {@const info = failure(current.providerId,current.keyId)}
+    {#await import('./TrafficDetail.svelte') then {default:Detail}}
+      <div class="popover" class:bottom={current.chip.y < graph.height/2}>
+        <Detail title={pair(current)} text={details(current)} target={info.target} reason={current.errors ? info.reason : ''} close={() => picked=undefined} {onManage}/>
+      </div>
+    {/await}
   {:else if filter && !drag}
     <span class="popover" role="tooltip">{name(filter.side,filter.id)}</span>
   {/if}
@@ -195,11 +218,11 @@
   .nodes button { position:absolute; z-index:1; text-align:left; padding:0 5px; border:1px solid var(--control-border); background:var(--surface-raised); }
   .nodes button.dragging { z-index:3; box-shadow:0 4px 14px #0003; border-color:var(--accent); cursor:grabbing; }
   .grip { float:right; display:grid; place-items:center; width:24px; height:36px; margin-right:-5px; touch-action:none; user-select:none; cursor:grab; color:var(--muted); font-size:17px; }
-  .flow .reset { position:absolute; top:-42px; left:26%; height:44px; width:44px; font-size:20px; }
   aside { position:absolute; z-index:5; background:var(--surface); font:12px var(--font-mono); pointer-events:none; }
   .nodes button:is(:hover,[aria-pressed=true]) { background:var(--accent-pale); color:var(--accent-text); border-color:var(--accent); }
   .heading { display:flex; gap:4px; align-items:center; }
-  .heading span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden; overflow-wrap:anywhere; line-height:15px; }
+  .heading span { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; line-height:16px; }
+  .router .heading span { white-space:normal; overflow-wrap:anywhere; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; }
   small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   small { display:block; font:11px var(--font-ui); font-variant-numeric:tabular-nums; color:var(--secondary); margin-top:2px; }
   i { flex:none; width:7px; height:7px; border-radius:50%; background:var(--ok); }
@@ -210,7 +233,7 @@
   g:has(> .hit:is(:hover,:focus-visible)) > .curve { opacity:1; stroke:var(--accent); }
   text { font:500 11px var(--font-mono); fill:var(--ink); }
   .flow .popover { position:absolute; inset:4px 0 auto; margin:auto; width:fit-content; max-width:100%; padding:10px 14px; background:var(--surface); border:1px solid var(--control-border); font:12px var(--font-ui); overflow-wrap:anywhere; }
-  .popover strong { display:block; margin-bottom:4px; }
+  .flow button.router { color:var(--danger); border:1px dashed currentColor; }
   .flow .bottom { top:auto; bottom:4px; }
   .flow .popover { z-index:2; }
   [role=tooltip] { pointer-events:none; }

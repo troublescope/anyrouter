@@ -196,6 +196,40 @@ async function scenario(name: string, fn: () => Promise<void>): Promise<void> {
   }
 }
 
+if (process.env.DO_LOAD) for (const [concurrency,delay] of [[1,0],[20,0],[20,100]] as const) {
+  await scenario(`DO load: 1000 requests at concurrency ${concurrency}, stream hold ${delay}ms`, async () => {
+    const counts: Record<string,number> = {};
+    const get = ctx.cooldowns.getByName;
+    ctx.cooldowns.getByName = function(name) {
+      return new Proxy(get.call(this,name), {get(object,method) {
+        return (...args:unknown[]) => {
+          const key=String(method);
+          counts[key]=(counts[key] ?? 0)+1;
+          return Reflect.apply(Reflect.get(object,method),object,args);
+        };
+      }});
+    };
+    ctx.env.RATE_LIMIT_RPM='5000';
+    try {
+      for (let i=0;i<1000;i+=concurrency) {
+        await Promise.all(Array.from({length:concurrency},async(_,j)=>{
+          const stream=(i+j)%2===0;
+          const response=await chat('openai-only',{stream});
+          if (delay && stream) await new Promise(resolve=>setTimeout(resolve,delay));
+          const body=await response.text();
+          assert(response.ok && (!stream || body.includes('[DONE]')), 'load request failed');
+        }));
+      }
+      await ctx.flush();
+      assert(usageRows().length===1000,'lost usage rows');
+      realLog('DO RPC calls',concurrency,delay,counts,Object.values(counts).reduce((a,b)=>a+b,0));
+    } finally {
+      ctx.cooldowns.getByName=get;
+      delete ctx.env.RATE_LIMIT_RPM;
+    }
+  });
+}
+
 await scenario("auth: either router-key header works; invalid or conflicting keys return 401", async () => {
   const wrong = `ar_${"02".repeat(32)}`;
   for (const headers of [
@@ -317,7 +351,7 @@ await scenario("sse: records usage for all adapters; only explicit true receives
   }
 }));
 
-await scenario("sse: premature EOF or [DONE] is an exact error and logs a failed request", () => withStreamingAccounts(async () => {
+await scenario("sse: only an explicit chat [DONE] can recover missing finish_reason", () => withStreamingAccounts(async () => {
   for (const model of streamModels) {
     for (const mode of ["unfinished-eof", "unfinished-done"] as const) {
       mockProvider.reset(mode);
@@ -326,6 +360,11 @@ await scenario("sse: premature EOF or [DONE] is an exact error and logs a failed
       const text = await res.text();
       const first = packets(text)[0];
       assert(first !== "[DONE]" && first?.choices?.length === 1, `${model}: expected partial output before the error`);
+      if (mode === 'unfinished-done' && (model === 'openai-only' || model === agentChat)) {
+        await ctx.flush();
+        assert(packets(text).at(-1) === '[DONE]' && usageRows().at(-1).http_status === 200, 'chat completion must be repaired');
+        continue;
+      }
       assertIncomplete(text);
       assert(mockProvider.calls.length === 1, `${model}: committed output must not fall back`);
       await ctx.flush();
@@ -627,10 +666,11 @@ await scenario("breaker: transient failures open it, a failed probe backs off, a
     assert(await accepted() === "openai,anthropic", "first failure should fall back");
     const first = targetHealth();
     assert(first?.state === "closed" && first.consecutive_failures === 1, "first failure should count without opening");
+    for (let i=1;i<4;i++) assert(await accepted() === 'openai,anthropic' && targetHealth()?.state === 'closed', 'minimum sample size');
     const beforeOpen = Date.now();
-    assert(await accepted() === "openai,anthropic", "second failure should fall back");
+    assert(await accepted() === "openai,anthropic", "fifth failure should fall back");
     const open = targetHealth();
-    assert(open?.state === "open" && open.backoff_level === 0, "second failure opens base breaker");
+    assert(open?.state === "open" && open.backoff_level === 0, "fifth failure opens base breaker");
     assert(open.open_until >= beforeOpen + 10_000 && open.open_until <= Date.now() + 12_000, "first open should be 10s plus jitter");
     assert(await accepted() === "anthropic", "open target must be skipped while fallback is healthy");
     assert(await accepted("openai/other") === "openai", "health must be scoped by account and model");
@@ -681,7 +721,7 @@ await scenario("breaker: when all targets are open, probe the one that reopens s
     mockProvider.setMode("network-error");
     // Open the second-priority target first so this cannot pass by just using priority order.
     for (const alias of ["claude-only", "openai-only"]) {
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < 5; i++) {
         const response = await chat(alias);
         assert(response.status === 502 && !(await response.text()).includes("raw-upstream-secret"), "network errors should be sanitized 502s");
         await ctx.flush();
@@ -700,7 +740,7 @@ await scenario("breaker: when all targets are open, probe the one that reopens s
 await scenario("breaker: exponential backoff caps at ten minutes but accepts a longer HTTP-date Retry-After", async () => {
   await withClock(async (advance) => {
     mockProvider.setMode("500");
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 11; i++) {
       const started = Date.now();
       const response = await chat("openai-only");
       assert(response.status === 502, "expected sanitized transient failure");
@@ -709,7 +749,7 @@ await scenario("breaker: exponential backoff caps at ten minutes but accepts a l
       const state = targetHealth();
       if (state?.state === "open") {
         assert(state.open_until - Date.now() <= 600_000, "exponential backoff must never exceed ten minutes");
-        if (i === 7) assert(state.open_until >= started + 600_000, "backoff must reach the ten-minute cap");
+        if (i === 10) assert(state.open_until >= started + 600_000, "backoff must reach the ten-minute cap");
         advance(state.open_until - Date.now() + 1);
       }
     }
@@ -925,6 +965,9 @@ await scenario("dropped: mid-stream drop → partial text + stream_incomplete, n
   assert(text.includes('"content":"mock "'), "expected first chunk to reach client");
   assertIncomplete(text);
   assert(mockProvider.calls.length === 1, "committed stream cannot fall back");
+  await ctx.flush();
+  const stream = JSON.parse(usageRows().at(-1).attempts)[0].stream;
+  assert(stream.abortSide === 'upstream' && stream.bytesStreamed > 0 && stream.requestBytes > 0, 'expected stream diagnostics');
 });
 
 await scenario("validation: bad JSON, unknown/disabled/empty model, search=native, unknown params", async () => {

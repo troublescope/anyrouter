@@ -1,7 +1,35 @@
 import type { UpstreamUsage } from "./providers/types";
-import type { TrafficAttempt } from "./admin/contracts";
+import type { ModelMetadata, TrafficAttempt } from "./admin/contracts";
+import { rejected, unavailable } from './admin/contracts';
+
+type Outcome = Pick<UsageLogInput, 'attempts'|'httpStatus'|'errorCode'|'provider'> & { accountId?:string|null };
+export function terminalId(row:Outcome) {
+  if (row.httpStatus < 400 || row.attempts?.length) return undefined;
+  if (row.errorCode === 'no_provider') return unavailable;
+  if (row.attempts || !row.accountId && !row.provider && !row.errorCode?.startsWith('upstream_') && row.errorCode !== 'stream_incomplete') return rejected;
+}
+
+export function failureReason(code:string|null, router:boolean) {
+  switch (code) {
+    case 'client_disconnected': return 'Client stopped the stream. Check client cancellation or timeout.';
+    case 'no_provider': return 'Check enabled routes, credentials and cooldowns in Providers.';
+    case 'invalid_api_key': return 'Check the router API key and its expiry.';
+    case 'invalid_json': return 'Send a valid JSON request body.';
+    case 'firecrawl_not_configured': return 'Configure Firecrawl or disable search.';
+    case 'unsupported_parameter': return 'Check search and streaming parameters.';
+    case 'rate_limit_exceeded': return router ? 'Router rate limit reached. Reduce the request rate.' : 'Provider rate limit reached. Retry later or add a fallback.';
+    case 'model_not_found': return 'Verify the model alias and key scope.';
+    case 'server_busy': return 'Large request slots are busy. Retry shortly.';
+    case 'stream_incomplete': return 'Provider stream ended early. Retry or switch providers.';
+    case 'upstream_timeout': return 'Provider timed out. Retry or add a fallback.';
+    case 'body_too_large': return 'Reduce the request body to 1 MiB or less.';
+    default: return router ? 'Check request parameters and model support.' : 'Check provider availability and request limits.';
+  }
+}
 
 export interface UsageLogInput {
+  reason?: string;
+  intendedTarget?: string;
   attempts?: TrafficAttempt[];
   requestId: string;
   routerKeyId: string | null;
@@ -47,6 +75,7 @@ export function usageCounters(): { rejected_busy: number; large_requests: number
 export function extractUsageMetrics(
   usage: UpstreamUsage | undefined,
   upstreamModel: string | null,
+  rates?: ModelMetadata,
 ): { promptTokens: number | null; completionTokens: number | null; cachedTokens: number | null; costUsdMicros: number | null } {
   if (!usage) return { promptTokens: null, completionTokens: null, cachedTokens: null, costUsdMicros: null };
   const promptTokens = typeof usage.prompt_tokens === "number" && usage.prompt_tokens >= 0 ? Math.round(usage.prompt_tokens) : null;
@@ -57,45 +86,31 @@ export function extractUsageMetrics(
   const cacheCreationTokens = typeof rawCreation === "number" && rawCreation >= 0 ? Math.round(rawCreation) : 0;
 
   let costUsdMicros: number | null = null;
-  if (typeof usage.buyer_cost_micro === "number" && usage.buyer_cost_micro >= 0) {
+  if (typeof usage.buyer_cost_micro === "number" && Number.isFinite(usage.buyer_cost_micro) && usage.buyer_cost_micro >= 0) {
     costUsdMicros = Math.round(usage.buyer_cost_micro);
-  } else if (typeof usage.cost === "number" && usage.cost >= 0) {
+  } else if (typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
     costUsdMicros = Math.round(usage.cost * 1_000_000);
-  } else if (promptTokens !== null || completionTokens !== null) {
-    costUsdMicros = estimateCostMicros(upstreamModel, promptTokens ?? 0, completionTokens ?? 0, cachedTokens ?? 0, cacheCreationTokens);
+  } else if (upstreamModel?.toLowerCase().endsWith(':free')) {
+    costUsdMicros = 0;
+  } else if (rates && promptTokens !== null && completionTokens !== null && promptTokens+completionTokens > 0) {
+    const cached = cachedTokens ?? 0;
+    const free = rates.promptPricePerM === 0 && rates.completionPricePerM === 0;
+    // USD per million tokens is numerically micro-USD per token. Round once.
+    const charge = (tokens:number, rate?:number) => tokens === 0 ? 0 :
+      tokens > 0 && rate !== undefined && rate >= 0 ? tokens * rate : NaN;
+    const amount = charge(promptTokens-cached-cacheCreationTokens, rates.promptPricePerM)
+      + charge(cached,rates.cacheReadPricePerM ?? (free ? 0 : undefined))
+      + charge(cacheCreationTokens,rates.cacheWritePricePerM ?? (free ? 0 : undefined))
+      + charge(completionTokens,rates.completionPricePerM);
+    if (Number.isFinite(amount)) costUsdMicros = Math.round(amount);
   }
   return { promptTokens, completionTokens, cachedTokens, costUsdMicros };
-}
-
-function modelRates(model: string | null): [number, number, boolean] {
-  const name = (model ?? "").toLowerCase();
-  if (name.endsWith(":free")) return [0, 0, false];
-  const isAnthropic = /claude|opus|sonnet|haiku/.test(name);
-  const [inRate, outRate] = /opus|gpt-5|gpt-4\.5|o1|o3(?!-mini)/.test(name) ? [15, 75]
-    : /sonnet|gpt-4o(?!-mini)|pro|5\.4/.test(name) ? [3, 15]
-    : [0.15, 0.6];
-  return [inRate, outRate, isAnthropic];
-}
-
-function estimateCostMicros(model: string | null, prompt: number, completion: number, cached: number, cacheCreation = 0): number {
-  const [inRate, outRate, isAnthropic] = modelRates(model);
-  if (inRate === 0 && outRate === 0) return 0;
-  // Anthropic bills cache_read at 10% and cache_creation at 125%; OpenAI/others bill cached at 25%.
-  const cacheReadMultiplier = isAnthropic ? 0.1 : 0.25;
-  const uncachedPrompt = Math.max(0, prompt - cached - cacheCreation);
-  const usd = (
-    uncachedPrompt * inRate +
-    cached * inRate * cacheReadMultiplier +
-    cacheCreation * inRate * 1.25 +
-    completion * outRate
-  ) / 1_000_000;
-  return Math.max(0, Math.round(usd * 1_000_000));
 }
 
 const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   request_id, router_key_id, account_id, requested_model, provider, upstream_model,
   http_status, error_code, streamed, latency_ms, prompt_tokens, completion_tokens, cached_tokens, cost_usd_micros,
-  saved_tokens, saved_chars, compression_failures, endpoint_detail, attempts
+  saved_tokens, saved_chars, compression_failures, endpoint_detail, attempts, error_reason, intended_target
 ) SELECT json_extract(entry.value, '$.requestId'),
   (SELECT id FROM router_keys WHERE id = json_extract(entry.value, '$.routerKeyId')),
   (SELECT id FROM provider_accounts WHERE id = json_extract(entry.value, '$.accountId')),
@@ -108,13 +123,16 @@ const INSERT_USAGE = `INSERT OR IGNORE INTO usage_logs (
   COALESCE(json_extract(entry.value, '$.savedTokens'), 0),
   COALESCE(json_extract(entry.value, '$.savedChars'), 0),
   COALESCE(json_extract(entry.value, '$.compressionFailures'), 0),
-  json_extract(entry.value, '$.endpointDetail'), json_extract(entry.value, '$.attempts') FROM json_each(?) entry`;
+  json_extract(entry.value, '$.endpointDetail'), json_extract(entry.value, '$.attempts'),
+  json_extract(entry.value, '$.reason'), json_extract(entry.value, '$.intendedTarget') FROM json_each(?) entry`;
 
 const pendingUsage = new WeakMap<D1Database, UsageLogInput[]>();
 const MAX_BATCH_ROWS = 32;
 const BATCH_WINDOW_MS = 25;
 
 export function enqueueUsageLog(db: D1Database, entry: UsageLogInput, waitUntil?: (promise: Promise<unknown>) => void): void {
+  if (entry.httpStatus >= 400) entry.reason ??= failureReason(entry.errorCode, !!terminalId(entry));
+  if (!terminalId(entry)) entry.intendedTarget = undefined;
   const pending = pendingUsage.get(db);
   if (pending && pending.length < MAX_BATCH_ROWS) {
     pending.push(entry);

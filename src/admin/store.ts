@@ -1,4 +1,4 @@
-import { ROUTING_OBJECT } from "../account-cooldown";
+import { ROUTING_OBJECT, breakerPolicy } from "../account-cooldown";
 import type { AdminConfig, Combo, ProviderAccount, RouterKey, TopologyData, UsageSummary } from "./contracts";
 import { logQuery, readLog, type LogRow } from "./traffic";
 import { publicCustomProvider, readCustomProvider } from "../providers/custom";
@@ -90,7 +90,9 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
       ROUND(AVG(latency_ms)) AS avgLatencyMs,
       SUM(CASE WHEN http_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) * 1.0 / COUNT(*) AS successRate,
       COUNT(*) AS sampleCount
-      FROM (SELECT account_id, latency_ms, http_status FROM usage_logs ORDER BY created_at DESC LIMIT 1000) WHERE account_id IS NOT NULL GROUP BY account_id`)
+      FROM (SELECT account_id, latency_ms, http_status FROM usage_logs
+        WHERE http_status != 499 AND (attempts IS NULL OR json_array_length(attempts)>0) AND error_code IS NOT 'no_provider'
+        ORDER BY created_at DESC LIMIT 1000) WHERE account_id IS NOT NULL GROUP BY account_id`)
       .all<{ accountId: string; avgLatencyMs: number; successRate: number; sampleCount: number }>()),
     readTokenSaverSettings(env.DB, true),
     env.DB.prepare(`SELECT (SELECT tokens FROM token_savings WHERE bucket = -1) AS total,
@@ -200,6 +202,7 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
     combos: [...byModel.keys()],
   };
   return {
+    breaker: breakerPolicy(env),
     accounts: accounts.results.map(({ id, label, provider, enabled, secret_ref, encrypted, custom_config, model_prefix, proxy_url }) => {
       const custom = readCustomProvider(custom_config);
       const state = health.get(id);
@@ -208,7 +211,8 @@ export async function listAdminConfig(env: Env, options: { refreshModels?: boole
         prefix: model_prefix ?? custom?.prefix,
         hasProxy: proxy_url !== null,
         credentialSource: encrypted ? "encrypted" : legacy.has(secret_ref) ? "worker-secret" : "missing",
-        cooldownUntilMs: state?.open_until ?? null,
+        ...(state?.open_until === 0 ? { degraded:true } : {}),
+        cooldownUntilMs: state?.open_until || null,
         cooldownStatus: state?.status ?? null,
         needsReauth: state?.needsReauth === 1,
         ...(custom ? { custom: publicCustomProvider(custom) } : {}),

@@ -34,6 +34,7 @@ export interface UpstreamUsage {
 }
 
 export interface StreamPacket {
+  chatCompletion?: boolean;
   chunks: Record<string, unknown>[];
   usage?: UpstreamUsage;
   /** The provider confirmed completion; usage may still follow. */

@@ -214,7 +214,8 @@ export async function routePassthrough(
     record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 503, errorCode: "no_provider" });
     return errorResponse(503, "no_provider", "No provider with a passthrough surface is enabled for this model");
   }
-  record({ accountId: null, provider: null, upstreamModel: null, httpStatus: 502, errorCode: "upstream_unavailable" });
+  record({ accountId: null, provider: null, upstreamModel: null, httpStatus: lastStatus === 429 ? 429 : 502,
+    errorCode: lastStatus === 429 ? 'rate_limit_exceeded' : 'upstream_unavailable' });
   return errorResponse(lastStatus === 429 ? 429 : 502, lastStatus === 429 ? "rate_limit_exceeded" : "upstream_unavailable",
     lastStatus === 429 ? "All available providers are rate limited" : "No provider completed the request");
 }

@@ -4,6 +4,7 @@
   import { loadTraffic } from "./api";
   import { chart, newDots, streamTrails, type Filter, type Side, type Split } from "./traffic";
   import ConnectionFlow from "./ConnectionFlow.svelte";
+  import { rejected, unavailable, terminal } from '../../src/admin/contracts';
   import { formatNumber, formatLatency, formatRate, intlLocale } from "./locale";
   import * as m from "./paraglide/messages.js";
   import RangeSwitch from "./RangeSwitch.svelte";
@@ -13,6 +14,7 @@
     config: AdminConfig; filter?: Filter; live?: boolean; onAgents: () => void;
   } = $props();
   let card: HTMLElement;
+  let reset = $state<(() => void) | undefined>();
   let active = $state(false);
   let reduced = $state(false);
   let failed = $state(false);
@@ -24,7 +26,11 @@
   let cursor:number|undefined, previous:TrafficRange|undefined;
   const seen = new Set<string>();
   const names = $derived({ keyId: new Map(config.keys.map(k => [k.id,k.label])), providerId: new Map(config.accounts.map(a => [a.id,a.label])) });
-  function label(side: Side, id: string) { return names[side].get(id) || id || m.traffic_unknown(); }
+  function label(side: Side, id: string) {
+    if (id===unavailable) return m.traffic_unavailable();
+    if (id===rejected) return m.traffic_rejected();
+    return names[side].get(id) || id || m.traffic_unknown();
+  }
   onMount(() => {
     const media = matchMedia("(prefers-reduced-motion: reduce)");
     let visible = false;
@@ -84,6 +90,7 @@
 
 <section class="traffic" bind:this={card} aria-label={m.traffic_title()}>
   <header><h2>{m.traffic_title()}</h2>
+    {#if reset}<button class="reset" title={m.traffic_reset()} aria-label={m.traffic_reset()} onclick={reset}>↺</button>{/if}
     {#if onManage}<button class="manage" onclick={onManage}>{m.traffic_manage()} →</button>
     {:else}<RangeSwitch {range} change={value => { range = value; data = undefined; failed = false; filter = null; selected = undefined; }}/>{/if}
   </header>
@@ -98,9 +105,9 @@
     <div class="empty-flow" aria-hidden="true"><span>{m.traffic_key()}</span><hr/><span>{m.traffic_provider()}</span></div>
     <p class="empty-copy">{m.traffic_none()} · <button class="link" onclick={onAgents}>{m.setup_title()} →</button></p>
   {:else}
-    <ConnectionFlow {data} {dots} {label} bind:filter motion={live && active && !reduced} {reduced}/>
+    <ConnectionFlow {data} {dots} {label} {onManage} accounts={config.accounts} bind:reset bind:filter motion={live && active && !reduced} {reduced}/>
     <div class="metrics">
-      <div>{filter?.side === "providerId" ? m.traffic_attempts() : m.dashboard_requests()}<b>{formatNumber(plot.summary.count)}</b></div>
+      <div>{filter?.side === "providerId" && !terminal(filter.id) ? m.traffic_attempts() : m.dashboard_requests()}<b>{formatNumber(plot.summary.count)}</b></div>
       <div>{m.traffic_rate()}<b>{plot.summary.count ? formatRate(100*plot.summary.errors/plot.summary.count)+"%" : "—"}</b></div>
       <div>{m.dashboard_avg_latency()}<b>{avg(plot.summary)}</b></div>
       <div class="segments" role="group" aria-label={m.traffic_split()}>
@@ -129,7 +136,9 @@
         onfocus={() => selected ??= plot!.bars.length-1} onblur={() => selected = undefined} onkeydown={e => { if (e.key === "Escape") selected = undefined; }}/>
       {#if tip}
         <div class="cursor" style:left={`${((selected ?? 0)+.5)*100/data.size}%`}></div>
-        <output>{stamp(tip.time,true)} – {stamp(tip.time+data.step,true)} · {m.traffic_count({count:tip.count})} · {m.dashboard_errors()} {tip.errors} · {m.dashboard_avg_latency()} {avg(tip)}</output>
+        {#await import('./TrafficDetail.svelte') then {default:Detail}}
+          <Detail text={`${stamp(tip.time,true)} – ${stamp(tip.time+data.step,true)} · ${m.traffic_count({count:tip.count})} · ${m.dashboard_errors()} ${tip.errors} · ${m.dashboard_avg_latency()} ${avg(tip)}`}/>
+        {/await}
       {/if}
     </div>
     <div class="axis">{#each [0,.5,1] as fraction}<span>{stamp(data.start+fraction*data.step*data.size)}</span>{/each}</div>
@@ -146,6 +155,7 @@
   .empty-copy { text-align:center; color:var(--muted); }
   button:not(.segments button) { cursor: pointer; font: inherit; background: transparent; color: var(--secondary); border: 0; border-radius: 8px; padding: 4px; overflow-wrap: anywhere; }
   header button.manage { color: var(--accent-text); }
+  header button.reset { margin-right:auto; width:44px; height:44px; font-size:20px; }
   svg { display: block; width: 100%; height: 100%; min-height: 0; }
   i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 4px; }
   .axis, .legend, .metrics { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
@@ -158,9 +168,8 @@
   .maximum { position: absolute; right: calc(100% + 4px); top: -6px; font: 11px var(--font-mono); color: var(--muted); }
   .plot:has(:focus-visible) { outline: 2px solid var(--accent-text); }
   input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: crosshair; }
-  output, .cursor { position: absolute; pointer-events: none; top: 0; }
+  .cursor { position: absolute; pointer-events: none; top: 0; }
   .cursor { border-left: 1px solid var(--ink); height: 100%; }
-  output { left: 0; background: var(--surface); padding: 8px; border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
   .axis { font-family: var(--font-mono); margin: 8px 0 0 32px; }
   @container (width < 520px) {
     .metrics { justify-content: space-between; gap: 16px 4px; }

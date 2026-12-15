@@ -22,7 +22,7 @@ import { apiKeyRateLimitPerMinute, checkFixedWindow } from "./rate-limit";
 import { routeChat, type RouteChatMeta } from "./router";
 import { findRouterKey, listModels } from "./storage";
 import { refreshCatalogBatch } from "./catalog";
-import { bumpCounter, bumpSizeBucket } from "./usage";
+import { bumpCounter, bumpSizeBucket, enqueueUsageLog } from "./usage";
 
 export { AccountCooldown } from "./account-cooldown";
 
@@ -40,7 +40,7 @@ async function scheduledCatalogRefresh(env: Env, ctx: ExecutionContext): Promise
 }
 
 const MAX_CHAT_BYTES = 1024 * 1024;
-type GatewayEnv = { Bindings: Env; Variables: { requestId: string; routerKeyId: string | null; routerKeyScope: string[] | null; routerHop: RouterHop } };
+type GatewayEnv = { Bindings: Env; Variables: { rejection?:string; requestId: string; routerKeyId: string | null; routerKeyScope: string[] | null; routerHop: RouterHop } };
 const app = new Hono<GatewayEnv>();
 
 function routingMeta(c: Context<GatewayEnv>): RouteChatMeta {
@@ -90,6 +90,25 @@ const v1Cors = cors({
 });
 app.use("/v1/*", v1Cors);
 app.use("/v1beta/*", v1Cors);
+// Preserve the internal code even for protocols that omit it from the response.
+function reject(c:Context<GatewayEnv>):typeof errorResponse {
+  return (status,code,message,options) => {
+    c.set('rejection',code);
+    return errorForPath(c.req.path)(status,code,message,options);
+  };
+}
+const logRejection = async (c:Context<GatewayEnv>,next:Next) => {
+  const start = Date.now();
+  await next();
+  const errorCode = c.var.rejection;
+  if (c.req.method !== 'POST' || !errorCode) return;
+  const httpStatus = c.res.status;
+  enqueueUsageLog(c.env.DB, {requestId:c.var.requestId,routerKeyId:c.var.routerKeyId ?? null,requestedModel:'—',
+    attempts:[],accountId:null,provider:null,upstreamModel:null,httpStatus,errorCode,streamed:false,
+    latencyMs:Date.now()-start,promptTokens:null,completionTokens:null,cachedTokens:null,costUsdMicros:null},routingMeta(c).waitUntil);
+};
+app.use('/v1/*',logRejection);
+app.use('/v1beta/*',logRejection);
 app.use("/v1/*", guardRouterHop);
 app.use("/v1beta/*", guardRouterHop);
 
@@ -100,14 +119,14 @@ const v1Auth = async (c: Context<GatewayEnv>, next: Next) => {
     c.req.header("x-api-key") ?? c.req.header("x-goog-api-key") ?? c.req.query("key"),
   );
   if (!key) {
-    return errorForPath(c.req.path)(401, "invalid_api_key", "Missing or invalid router API key", {
+    return reject(c)(401, "invalid_api_key", "Missing or invalid router API key", {
       headers: { "WWW-Authenticate": 'Bearer realm="anyrouter"' },
     });
   }
   c.set("routerKeyId", key.id);
   c.set("routerKeyScope", key.allowedModels);
   if (c.req.method === "POST" && Number(c.req.header("content-length")) > MAX_CHAT_BYTES) {
-    return errorForPath(c.req.path)(413, "body_too_large", "Maximum request body is 1 MiB");
+    return reject(c)(413, "body_too_large", "Maximum request body is 1 MiB");
   }
   const verdict = await checkFixedWindow(
     c.env.SEARCH_CACHE,
@@ -115,7 +134,7 @@ const v1Auth = async (c: Context<GatewayEnv>, next: Next) => {
     apiKeyRateLimitPerMinute(c.env),
   );
   if (!verdict.allowed) {
-    return errorForPath(c.req.path)(429, "rate_limit_exceeded", "Router API key rate limit exceeded", {
+    return reject(c)(429, "rate_limit_exceeded", "Router API key rate limit exceeded", {
       headers: { "Retry-After": String(verdict.retryAfterSeconds) },
     });
   }
@@ -137,7 +156,7 @@ const v1LargeSlot = async (c: Context<GatewayEnv>, next: Next) => {
   }
   if (!granted) {
     bumpCounter("rejected_busy");
-    return errorForPath(c.req.path)(503, "server_busy", "Server is busy handling large requests; retry shortly", {
+    return reject(c)(503, "server_busy", "Server is busy handling large requests; retry shortly", {
       headers: { "Retry-After": "1" },
     });
   }
@@ -181,6 +200,7 @@ app.get("/v1/models", async (c) => {
 });
 
 app.post("/v1/chat/completions", async (c) => {
+  const errorResponse = reject(c);
   let body: unknown;
   try {
     body = await readJson(c.req.raw.body, MAX_CHAT_BYTES);
@@ -210,7 +230,7 @@ app.post("/v1/chat/completions", async (c) => {
 });
 
 app.post("/v1/messages", async (c) => {
-  const input = await parseCodingRequest(c.req.raw, messagesSchema, anthropicErrorResponse);
+  const input = await parseCodingRequest(c.req.raw, messagesSchema, reject(c));
   if (input instanceof Response) return input;
   return routeChat(c.env, messagesToChat(input), c.req.raw.signal, c.var.requestId, {
     ...routingMeta(c), output: messagesOutput,
@@ -225,16 +245,17 @@ app.post("/v1/messages/count_tokens", async (c) => {
 });
 
 app.post("/v1/responses", async (c) => {
-  const input = await parseCodingRequest(c.req.raw, responsesSchema, errorResponse);
+  const input = await parseCodingRequest(c.req.raw, responsesSchema, reject(c));
   if (input instanceof Response) return input;
   const chat = responsesToChat(input);
-  if (!chat.messages.length) return errorResponse(400, "invalid_request", "Provide a message or tool item in input", { param: "input" });
+  if (!chat.messages.length) return reject(c)(400, "invalid_request", "Provide a message or tool item in input", { param: "input" });
   return routeChat(c.env, chat, c.req.raw.signal, c.var.requestId, { ...routingMeta(c), output: responsesOutput });
 });
 
 // Gemini native surface: /v1/models/{model}:generateContent (+v1beta). The
 // model and action share one path segment, split on the last ":".
 async function handleGemini(c: Context<GatewayEnv>, rawParam: string) {
+  const geminiErrorResponse = reject(c);
   const separator = rawParam.lastIndexOf(":");
   if (separator <= 0) return geminiErrorResponse(404, "not_found", "Unknown Gemini model action");
   const model = rawParam.slice(0, separator);
@@ -306,7 +327,7 @@ const imagesSchema = z.looseObject({
 });
 
 app.post("/v1/embeddings", async (c) => {
-  const input = await parseCodingRequest(c.req.raw, embeddingsSchema, errorResponse);
+  const input = await parseCodingRequest(c.req.raw, embeddingsSchema, reject(c));
   if (input instanceof Response) return input;
   return routePassthrough(c.env, "embeddings", input.model, input, c.req.raw.signal, c.var.requestId, {
     ...routingMeta(c), origin: new URL(c.req.url).origin,
@@ -314,7 +335,7 @@ app.post("/v1/embeddings", async (c) => {
 });
 
 app.post("/v1/images/generations", async (c) => {
-  const input = await parseCodingRequest(c.req.raw, imagesSchema, errorResponse);
+  const input = await parseCodingRequest(c.req.raw, imagesSchema, reject(c));
   if (input instanceof Response) return input;
   return routePassthrough(c.env, "images", input.model, input, c.req.raw.signal, c.var.requestId, {
     ...routingMeta(c), origin: new URL(c.req.url).origin,

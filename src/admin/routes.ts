@@ -159,8 +159,8 @@ function invalidateProviderAccountConfig(env: Env, provider: string, id: string)
   return invalidateAccountModelCache(env, provider, id);
 }
 
-async function clearRoutingAccount(env: Env, id: string): Promise<void> {
-  await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).clearAccount(id);
+async function clearRoutingAccount(env: Env, id: string, credentialsOnly = false): Promise<void> {
+  await env.ACCOUNT_COOLDOWN.getByName(ROUTING_OBJECT).clearAccount(id, credentialsOnly);
   invalidateRoutingHealth(env);
 }
 
@@ -633,7 +633,7 @@ admin.post("/api/accounts/:id/reset-cooldown", async (c) => {
   const id = c.req.param("id");
   const exists = await c.env.DB.prepare("SELECT id FROM provider_accounts WHERE id = ?").bind(id).first<string>("id");
   if (!exists) return notFound("Provider account not found");
-  await clearRoutingAccount(c.env, id);
+  await clearRoutingAccount(c.env, id, c.req.query('scope') === 'credentials');
   return c.json({ ok: true });
 });
 

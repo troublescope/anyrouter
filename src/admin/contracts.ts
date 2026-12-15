@@ -32,6 +32,7 @@ export interface CustomProviderSettings {
 }
 
 export interface ProviderAccount {
+  degraded?: boolean;
   prefix?: string;
   id: string;
   label: string;
@@ -96,12 +97,26 @@ export interface UsageSummary {
   savedTokensTotal: number;
 }
 
-export interface TrafficAttempt { accountId: string; latencyMs: number; status: number }
+export interface StreamMetrics {
+  requestBytes: number;
+  estimatedPromptTokens: number;
+  bytesStreamed: number;
+  durationMs: number;
+  firstByteMs?: number;
+  abortSide?: 'client' | 'upstream' | 'worker';
+  subtype?: string;
+}
+export interface TrafficAttempt { accountId: string; latencyMs: number; status: number; cooldownOverride?: boolean; stream?: StreamMetrics }
+export const unavailable = '@no-provider';
+export const rejected = '@router';
+export const terminal = (id:string) => id === unavailable || id === rejected;
 export interface TrafficStream { requestId: string; keyId: string; providerId: string; startedAt: number }
 export type TrafficRange = "1h" | "24h" | "7d";
 export interface TrafficRow {
+  target?: string; reason?: string;
   bucket: number; keyId: string; providerId: string; final: number;
   count: number; errors: number; latency: number; providerLatency: number;
+  cancellations?: number;
   cost: number; priced: number; saved: number;
 }
 export interface TrafficData {
@@ -109,10 +124,13 @@ export interface TrafficData {
   streams?: TrafficStream[];
   start: number; step: number; size: number; rows: TrafficRow[];
   logs: UsageLogEntry[];
-  events: { requestId: string; keyId: string; attempts: TrafficAttempt[] }[];
+  events: { requestId: string; keyId: string; attempts: TrafficAttempt[]; terminalId?:string }[];
 }
 
 export interface UsageLogEntry {
+  reason?: string | null;
+  intendedTarget?: string | null;
+  terminalId?: string;
   attempts?: TrafficAttempt[];
   requestId: string;
   accountId?: string | null;
@@ -137,6 +155,8 @@ export interface UsageLogEntry {
 }
 
 export interface ModelMetadata {
+  cacheReadPricePerM?: number;
+  cacheWritePricePerM?: number;
   contextLength?: number;
   promptPricePerM?: number;
   completionPricePerM?: number;
@@ -193,6 +213,7 @@ export interface FirecrawlKeyEntry {
 }
 
 export interface AdminConfig {
+  breaker?: {window:number;minimum:number;percent:number};
   accounts: ProviderAccount[];
   providers: string[];
   combos: Combo[];

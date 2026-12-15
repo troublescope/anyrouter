@@ -2,10 +2,28 @@ import { expect, it } from "vitest";
 import { matches, newDots, chart, flow, streamTrails } from "../admin/src/traffic";
 import { bezier, connectionFlow, other, pillHeight, snap } from "../admin/src/connection-flow";
 import { populated } from "../admin/test/fixture";
+import { terminalId } from '../src/usage';
+import { unavailable, rejected } from '../src/admin/contracts';
 
 const event = { requestId: "one", keyId: "k", attempts: [{ accountId: "x", status: 503, latencyMs: 200 }, { accountId: "y", status: 200, latencyMs: 80 }] };
 const rows = event.attempts.map((a,i) => ({ bucket: 1, keyId: "k", providerId: a.accountId, count: 1, errors: 1-i, final: i, latency: 280, providerLatency: a.latencyMs }));
 const data = { start: 0, size: 2, step: 60, rows:rows.map(row => ({...row,cost:0,priced:0,saved:0})), logs:[], events: [event] };
+it('classifies failures by origin, including both meanings of 429',()=>{
+  for (const errorCode of ['invalid_api_key','invalid_request','rate_limit_exceeded','no_provider']) {
+    expect(terminalId({httpStatus:429,errorCode,provider:null,attempts:[]})).toBe(errorCode==='no_provider'?unavailable:rejected);
+  }
+  for (const [status,errorCode] of [[429,'rate_limit_exceeded'],[504,'upstream_timeout'],[502,'upstream_unavailable']] as const) {
+    expect(terminalId({httpStatus:status,errorCode,provider:null,attempts:[{accountId:'x',status,latencyMs:1}]})).toBeUndefined();
+  }
+});
+it('counts routing failures once overall and never against the intended account',()=>{
+  const failed = {...data,rows:[...data.rows,{...data.rows[1]!,providerId:unavailable,errors:1,target:'y'}]};
+  expect(chart(failed,null,'status').summary).toMatchObject({count:2,errors:1,routerErrors:1});
+  expect(chart(failed,{side:'providerId',id:'y'},'status').summary).toMatchObject({count:1,errors:0,routerErrors:0});
+  const graph = connectionFlow(failed,390);
+  const [dot]=newDots([{...event,attempts:[],terminalId:unavailable}],new Set());
+  expect(graph.curves.find(l=>l.id===dot!.line)).toMatchObject({providerId:unavailable,errors:1});
+});
 it("maps attempts to real lines, deduplicates and spreads complete batches over four seconds", () => {
   const graph = flow(data.rows);
   const [failed,success] = newDots([event],new Set());

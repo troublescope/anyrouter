@@ -25,6 +25,7 @@
     "verify": "npm test && npm run typecheck && npm run lint && npm run check:bundle",
     "verify:full": "npm run verify && npm run test:e2e",
     "deploy": "npm run admin:build && wrangler deploy",
+    "monitor:router": "node scripts/monitor-router.mjs",
     "key:generate": "node scripts/generate-key.mjs"
   },
   "dependencies": {
