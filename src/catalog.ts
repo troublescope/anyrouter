@@ -203,7 +203,7 @@ async function filterAndCache(
   const keptMeta: CatalogMetadata = Object.create(null);
   for (const id of ids) {
     const fullId = `${provider}/${id}`;
-    const enriched = classifyOffering(fullId, provider, meta[id], settings);
+    const enriched = classifyOffering(fullId, provider, meta[id], settings, id);
     if (!enriched) continue;
     keptIds.push(id);
     keptMeta[id] = enriched;

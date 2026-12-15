@@ -7,6 +7,7 @@ export function effortHints(model: string, provider?: string): string[] | undefi
   // requests, so do not advertise levels that the upstream currently ignores.
   if (provider === 'jarvis' && id === 'gpt-6.1-sol') return ['high'];
   if (id === 'deepseek-v4.1-flash') return ['none', 'low', 'high', 'max'];
+  if (provider === 'jarvis' && /^gpt-6\.3-astra$/.test(id ?? '')) return ['high'];
   if (id && /^(?:o3(?:-mini)?|o4-mini|gpt-(?:5\.[245](?:-mini)?|5\.3-codex(?:-spark)?|5\.6(?:-luna|-terra|-sol)?|6(?:\.1|\.2|\.3)?(?:-astra|-terra|-sol|-luna)?))$/.test(id)) {
     return ['low', 'medium', 'high'];
   }
@@ -14,7 +15,7 @@ export function effortHints(model: string, provider?: string): string[] | undefi
 }
 
 export function withEffortHints(id: string, meta: ModelMetadata, provider?: string): ModelMetadata {
-  if (provider === 'jarvis' && id.split('/').at(-1) === 'gpt-6.1-sol') {
+  if (provider === 'jarvis' && id.split('/').at(-1) === 'gpt-6.1-sol' && !meta.reasoningEfforts) {
     return { ...meta, supportsReasoning: true, reasoningEfforts: ['high'], reasoningInferred: true, strictReasoningEfforts: true };
   }
   if (meta.supportsReasoning === false || meta.reasoningEfforts || (meta.kind && meta.kind !== 'chat')) return meta;

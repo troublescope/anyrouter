@@ -40,6 +40,7 @@ it('does not advertise Jarvis effort choices its live Responses API reports as h
   expect(meta?.reasoningInferred).toBe(true);
   expect(acceptsEffort(meta ?? undefined, 'low')).toBe(false);
   expect(acceptsEffort(meta ?? undefined, 'high')).toBe(true);
+  expect(classifyOffering('ja/gpt-6.3-astra', 'jarvis', undefined, settings)?.reasoningEfforts).toEqual(['high']);
 });
 
 it('translates nested chat effort and preserves Responses reasoning token usage', () => {
