@@ -48,9 +48,9 @@ function isBlockedHostname(hostname: string): boolean {
     if (a === 192 && b === 168) return true;
     if (a === 100 && b !== undefined && b >= 64 && b <= 127) return true;
   }
-  if (host === "::1" || host === "::" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) {
-    return true;
-  }
+  // Only global-unicast IPv6 literals are public. This also blocks IPv4-mapped
+  // and compatible forms such as ::ffff:7f00:1 (loopback), which bypass IPv4 checks.
+  if (host.includes(":") && (!/^[23][0-9a-f]{3}:/i.test(host) || host.startsWith("2002:"))) return true;
   return false;
 }
 

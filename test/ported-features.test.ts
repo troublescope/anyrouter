@@ -6,6 +6,7 @@ import { parseProxyUrl, proxyLabel, readProxyConfig, resolveProxy } from "../src
 import { parseAllowedModels, toModelOutput } from "../src/storage";
 import { parseProxyEnvelope, resolveTargetProxy } from "../src/net/target-proxy";
 import { encryptCredential } from "../src/credentials";
+import { validatePublicUrl } from "../src/firecrawl";
 
 describe("proxy URL parsing", () => {
   it("parses http, https, socks5 and trojan URLs with defaults", () => {
@@ -121,6 +122,19 @@ describe("router key model scope parsing", () => {
     expect(parseAllowedModels("not json")).toEqual([]);
     expect(parseAllowedModels('{"a":1}')).toEqual([]);
     expect(parseAllowedModels('[1,"ok",null]')).toEqual(["ok"]);
+  });
+});
+
+describe("public web-fetch URL validation", () => {
+  it.each([
+    "https://[::1]", "https://[::ffff:127.0.0.1]", "https://[::ffff:7f00:1]",
+    "https://[::7f00:1]", "https://[fc00::1]", "https://[2002:7f00:1::1]",
+  ])("rejects non-public IPv6 address %s", (url) => {
+    expect(() => validatePublicUrl(url)).toThrow(/Private or local/);
+  });
+
+  it("allows a global-unicast IPv6 address", () => {
+    expect(validatePublicUrl("https://[2606:4700:4700::1111]")).toBe("https://[2606:4700:4700::1111]/");
   });
 });
 
