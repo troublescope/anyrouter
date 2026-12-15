@@ -78,7 +78,7 @@ export interface ProviderAdapter {
   stream(call: ProviderCall): EventMapper;
 }
 
-type UpstreamErrorCode = "content_blocked" | "model_not_found" | "context_length_exceeded" | "unsupported_max_tokens";
+type UpstreamErrorCode = "content_blocked" | "model_not_found" | "model_unavailable" | "context_length_exceeded" | "unsupported_max_tokens";
 
 const CONTEXT_OVERFLOW_CODES = new Set([
   "context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded", "context_overflow", "prompt_too_long", "input_too_long",
@@ -110,6 +110,9 @@ export function providerErrorCode(status: number, body: unknown): UpstreamErrorC
   const message = typeof body === "string" ? body : [error.message, error.error, error.detail].find((text) => typeof text === "string") ?? "";
   if (status === 400) {
     if (labels.includes("content_blocked")) return "content_blocked";
+    // A paused/temporarily unavailable model must fall back, not fail the request as a client error.
+    if (/(?:temporarily unavailable|is paused|暂时不可用|model (?:is )?(?:paused|disabled|unavailable))/i.test(message) ||
+        labels.includes("model_unavailable") || labels.includes("model_paused")) return "model_unavailable";
     if (labels.some((label) => CONTEXT_OVERFLOW_CODES.has(label))) return "context_length_exceeded";
     if ((labels.includes("unsupported_parameter") && error.param === "max_tokens") ||
         (labels.includes("missing_required_parameter") && error.param === "max_completion_tokens") ||

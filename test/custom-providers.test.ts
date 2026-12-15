@@ -171,6 +171,28 @@ it("discovers Jarvis models, forces Responses streaming and collects JSON comple
   }
 });
 
+it("falls back when Jarvis pauses a model instead of rejecting the request", async () => {
+  const jarvisId = await add({ provider: "jarvis", label: "Jarvis AI", apiKey });
+  const paused = () => Response.json({ error: { code: "invalid_request_error",
+    message: "gpt-6.3-astra is paused for about two days; please switch to gpt-6.1-sol." } }, { status: 400 });
+  upstream.mockImplementationOnce(async () => paused());
+  const single = await chat("jarvis/gpt-6.3-astra", { stream: true });
+  expect(single.status).toBe(502);
+  expect(await single.json()).toMatchObject({ error: { code: "upstream_unavailable" } });
+
+  const fallbackId = await add(openaiConfig);
+  const created = await admin("/combos", "POST", { id: "jarvis-fallback", enabled: true,
+    routes: [{ accountId: jarvisId, upstreamModel: "gpt-6.3-astra" }, { accountId: fallbackId, upstreamModel: "short" }] });
+  expect(created.status).toBe(201);
+  await created.text();
+  upstream.mockImplementationOnce(async () => paused()).mockImplementationOnce(async () => completion());
+  const response = await chat("jarvis-fallback");
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ model: "jarvis-fallback", choices: [{ message: { content: "ok" } }] });
+  expect(call(1).url).toBe("https://jarvisai.to/v1/responses");
+  expect(call(2).url).toBe(`${openaiBase}/chat/completions`);
+});
+
 it.each([[400, "/v1/chat/completions is disabled upstream and /v1/responses (Responses API) must be used instead"],
   [404, "Use Responses API"]] as const)("recovers Sewaan HTTP %i once and persists for Messages", async (status, message) => {
   const id = await add({ ...openaiConfig, name: "Sewaan" });

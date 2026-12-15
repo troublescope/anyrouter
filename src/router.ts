@@ -40,6 +40,7 @@ function classifyFailure({ status, code }: UpstreamError) {
   if (status === 404 && code === "model_not_found") return "missing";
   if (status === 400 && code === "content_blocked") return "content";
   if (status === 400 && code === "context_length_exceeded") return "context";
+  if (status === 400 && code === "model_unavailable") return "transient";
   if (status === 400 || status === 413 || status === 422) return "client";
   return "other";
 }
@@ -513,7 +514,7 @@ export async function routeChat(
       const kind = recordFailure(failure, "initial");
       finishAttempt(failure.status);
       // Keep provider 400s caused by context out of the content-blocked aggregate.
-      failures.push(kind === "context" ? 502 : failure.status);
+      failures.push(kind === "context" || failure.code === "model_unavailable" ? 502 : failure.status);
       if (kind === "context") {
         const contextLength = target.metadata?.contextLength;
         if (contextLength !== undefined) {
